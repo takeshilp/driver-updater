@@ -1,0 +1,5 @@
+**/bin/
+**/obj/
+.local/
+.vs/
+*.user

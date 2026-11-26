@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <Version>0.1.0</Version>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>DriverUpdater.App</AssemblyName>
+    <RootNamespace>DriverUpdater.App</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../DriverUpdater.Inventory/DriverUpdater.Inventory.csproj" />
+    <ProjectReference Include="../DriverUpdater.Updates/DriverUpdater.Updates.csproj" />
+    <ProjectReference Include="../DriverUpdater.Packages/DriverUpdater.Packages.csproj" />
+  </ItemGroup>
+</Project>
