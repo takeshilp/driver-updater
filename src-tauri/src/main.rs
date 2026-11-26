@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod installation;
 mod inventory;
 mod packages;
 mod self_update;
@@ -15,19 +16,26 @@ use std::{
 use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 struct AppState {
-    inventory: Mutex<Option<Arc<inventory::InventorySnapshot>>>,
+    view: Mutex<CheckedView>,
     work: PathBuf,
     update_cancel: Mutex<Option<Arc<AtomicBool>>>,
     package_cancel: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+#[derive(Default)]
+struct CheckedView {
+    snapshot: Option<Arc<inventory::InventorySnapshot>>,
+    package: Option<Arc<packages::PackageReport>>,
 }
 
 type AppResult<T> = Result<T, String>;
 
 impl AppState {
     fn snapshot(&self) -> AppResult<Arc<inventory::InventorySnapshot>> {
-        self.inventory
+        self.view
             .lock()
             .map_err(|error| error.to_string())?
+            .snapshot
             .clone()
             .ok_or_else(|| "Сначала просканируйте устройства.".into())
     }
@@ -46,8 +54,12 @@ async fn scan_inventory(
     state: State<'_, AppState>,
 ) -> AppResult<Arc<inventory::InventorySnapshot>> {
     cancel_search(state.clone())?;
+    cancel_package(state.clone())?;
     let snapshot = Arc::new(blocking(inventory::scan).await?);
-    *state.inventory.lock().map_err(|error| error.to_string())? = Some(snapshot.clone());
+    *state.view.lock().map_err(|error| error.to_string())? = CheckedView {
+        snapshot: Some(snapshot.clone()),
+        package: None,
+    };
     Ok(snapshot)
 }
 
@@ -144,7 +156,7 @@ async fn inspect_package(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     url: Option<String>,
-) -> AppResult<Option<packages::PackageReport>> {
+) -> AppResult<Option<Arc<packages::PackageReport>>> {
     let snapshot = state.snapshot()?;
     let work = state.work.join("packages");
     let token = Arc::new(AtomicBool::new(false));
@@ -158,7 +170,10 @@ async fn inspect_package(
         }
         *active = Some(token.clone());
     }
+    let checked_snapshot = snapshot.clone();
+    let worker_cancel = token.clone();
     let result = blocking(move || {
+        let token = worker_cancel;
         if let Some(url) = url {
             return packages::download_and_inspect_cancellable(&url, &work, &snapshot, &token)
                 .map(Some);
@@ -178,8 +193,84 @@ async fn inspect_package(
         .package_cancel
         .lock()
         .map_err(|error| error.to_string())? = None;
-    result
+    let Some(package) = result? else {
+        return Ok(None);
+    };
+    if token.load(Ordering::Relaxed) {
+        return Err("Проверка пакета отменена.".into());
+    }
+    let mut view = state.view.lock().map_err(|error| error.to_string())?;
+    if !view
+        .snapshot
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &checked_snapshot))
+    {
+        return Err("Список устройств изменился. Проверьте пакет повторно.".into());
+    }
+    let package = Arc::new(package);
+    view.package = Some(package.clone());
+    Ok(Some(package))
 }
+
+#[tauri::command]
+async fn preview_installation(
+    state: State<'_, AppState>,
+    package_sha256: String,
+    inf_path: String,
+    instance_id: String,
+) -> AppResult<installation::InstallationPreview> {
+    let (snapshot, package) = {
+        let view = state.view.lock().map_err(|error| error.to_string())?;
+        let snapshot = view
+            .snapshot
+            .clone()
+            .ok_or("Сначала просканируйте устройства.")?;
+        let package = view
+            .package
+            .as_ref()
+            .filter(|report| report.sha256 == package_sha256)
+            .cloned()
+            .ok_or("Проверьте этот пакет повторно.")?;
+        (snapshot, package)
+    };
+    let preview = {
+        let inspected = package.clone();
+        blocking(move || {
+            let driver = inspected
+                .drivers
+                .iter()
+                .find(|driver| driver.inf_path == inf_path)
+                .ok_or("Этот INF отсутствует в проверенном пакете.")?;
+            let evidence = driver
+                .candidates
+                .iter()
+                .find(|item| item.instance_id.eq_ignore_ascii_case(&instance_id))
+                .ok_or("Пакет не сопоставлен с выбранным устройством.")?;
+            let fresh = inventory::scan()?;
+            let device = fresh
+                .devices
+                .iter()
+                .find(|item| item.instance_id.eq_ignore_ascii_case(&instance_id))
+                .ok_or("Устройство отсутствует. Повторите сканирование.")?;
+            installation::preview(device, driver, evidence, &inspected)
+        })
+        .await?
+    };
+    let view = state.view.lock().map_err(|error| error.to_string())?;
+    if !view
+        .snapshot
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &snapshot))
+        || !view
+            .package
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &package))
+    {
+        return Err("Результаты изменились. Запросите план повторно.".into());
+    }
+    Ok(preview)
+}
+
 fn main() {
     let portable_root = self_update::root();
     if portable_root
@@ -205,7 +296,7 @@ fn main() {
             let work = std::path::absolute(work)?;
             let webview_data = work.join("webview");
             app.manage(AppState {
-                inventory: Mutex::new(None),
+                view: Mutex::new(CheckedView::default()),
                 work,
                 update_cancel: Mutex::new(None),
                 package_cancel: Mutex::new(None),
@@ -238,7 +329,8 @@ fn main() {
             cancel_search,
             open_catalog,
             inspect_package,
-            cancel_package
+            cancel_package,
+            preview_installation
         ])
         .run(tauri::generate_context!())
         .expect("Driver Updater failed to start");

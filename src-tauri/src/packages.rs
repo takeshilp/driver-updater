@@ -32,6 +32,9 @@ pub struct PackageReport {
 pub struct DriverReport {
     pub inf_path: String,
     pub catalog_name: Option<String>,
+    pub driver_version: Option<String>,
+    pub driver_provider: Option<String>,
+    pub class_guid: Option<String>,
     pub files_verified: bool,
     pub verified_files: usize,
     pub file_count: usize,
@@ -168,6 +171,9 @@ fn inspect_inf(
     let mut report = DriverReport {
         inf_path: relative,
         catalog_name: None,
+        driver_version: None,
+        driver_provider: None,
+        class_guid: None,
         files_verified: false,
         verified_files: 0,
         file_count: 1,
@@ -199,6 +205,9 @@ fn inspect_inf_files(
             return Ok(());
         }
     };
+    report.driver_version = inf.package_driver_version()?;
+    report.driver_provider = inf.value("Version", "Provider");
+    report.class_guid = inf.value("Version", "ClassGuid");
     let layout = inf.layout()?;
     check_cancel(cancel)?;
     if layout.firmware {

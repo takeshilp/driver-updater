@@ -17,6 +17,7 @@ let inventory = null;
 let devices = [];
 let selectedDeviceId = null;
 let packageReport = null;
+let planControls = null;
 let busy = false;
 let searchPending = false;
 let searchCancelRequested = false;
@@ -47,6 +48,26 @@ const issueLabels = {
   notincatalog: "Файл не подтверждён каталогом",
   unsupportedlayout: "Структура пакета не поддерживается для полной проверки",
   devicematchunavailable: "Сопоставление с устройствами недоступно"
+};
+const rollbackLabels = {
+  no_current_package: "Текущий пакет не определён",
+  inbox_package: "Текущий драйвер входит в состав Windows",
+  source_available: "Файлы текущего пакета доступны для резервного копирования",
+  source_unavailable: "Файлы текущего пакета недоступны"
+};
+const blockerLabels = {
+  package_unverified: "В пакете есть файлы, подлинность которых не подтверждена каталогом CAT.",
+  compatible_id_only: "Пакет совпал только по совместимому ИД устройства.",
+  no_current_package: "Не определён текущий пакет для отката.",
+  inbox_package: "Текущий драйвер входит в состав Windows. Для него не предусмотрено резервное копирование в этом приложении.",
+  source_unavailable: "Не найдены исходные файлы текущего пакета для резервного копирования.",
+  backup_not_created: "Резервная копия текущего драйвера ещё не создана.",
+  version_unknown: "Недостаточно данных для сравнения версий драйверов.",
+  same_or_older_version: "Версия предлагаемого драйвера совпадает с текущей или предшествует ей.",
+  class_mismatch: "Класс предлагаемого драйвера отличается от класса устройства.",
+  class_unknown: "Недостаточно данных для проверки класса драйвера.",
+  device_problem: "Windows сообщает о проблеме с устройством.",
+  lab_only: "Установка на обычном компьютере в этой сборке недоступна."
 };
 
 function element(tag, className, text) {
@@ -272,12 +293,98 @@ function issueTitle(issue) {
   return [issueLabels[keyOf(issue.code)] ?? String(issue.code || "Ошибка проверки пакета"), parts("\n", issue.item, nativeCode)];
 }
 
+function appendInstallationPlan(parent, report, driver, matches) {
+  const distinct = new Map();
+  for (const match of matches) {
+    if (match.instanceId) distinct.set(match.instanceId.toLowerCase(), match);
+  }
+  if (!distinct.size || !report.sha256) return;
+
+  const section = detailGroup(parent, "План установки");
+  const form = element("form", "plan-form");
+  const label = element("label", "label", "Устройство для предпросмотра");
+  label.htmlFor = "plan-device";
+  const select = element("select", "plan-device");
+  select.id = "plan-device";
+  const names = new Map();
+  for (const match of distinct.values()) names.set(match.deviceName, (names.get(match.deviceName) ?? 0) + 1);
+  for (const match of distinct.values()) {
+    const name = match.deviceName || match.instanceId;
+    const option = element("option", "", names.get(match.deviceName) > 1 && match.deviceName
+      ? name + " • " + match.instanceId : name);
+    option.value = match.instanceId;
+    select.append(option);
+  }
+  const submit = element("button", "button", "Показать план");
+  submit.type = "submit";
+  const status = element("p", "status");
+  status.id = "plan-status";
+  status.setAttribute("role", "status");
+  const output = element("div", "plan-result");
+  form.append(label, select, submit);
+  section.append(form, status, output);
+
+  const controls = { select, submit, output };
+  planControls = controls;
+  updatePlanActions();
+  select.addEventListener("change", () => {
+    output.replaceChildren();
+    setStatus("plan-status", "");
+  });
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    if (!select.value || planControls !== controls) return;
+    const instanceId = select.value;
+    operation(async () => {
+      output.replaceChildren();
+      setStatus("plan-status", "Подготовка плана…", "busy");
+      const plan = await invoke("preview_installation", {
+        packageSha256: report.sha256, infPath: driver.infPath, instanceId
+      });
+      if (planControls !== controls || select.value !== instanceId) return;
+      renderInstallationPlan(output, plan);
+      setStatus("plan-status", "План сформирован. Это предпросмотр.", "ok");
+    }, error => {
+      if (planControls === controls && select.value === instanceId) {
+        setStatus("plan-status", parts(" ", "Не удалось подготовить план.", errorDetails(error)), "error");
+      }
+    });
+  });
+}
+
+function renderInstallationPlan(output, plan) {
+  const comparison = element("div", "plan-comparison");
+  appendFields(detailGroup(comparison, "Текущий драйвер"), [
+    ["INF", plan.currentInf], ["Поставщик", plan.currentProvider], ["Версия", plan.currentVersion]
+  ]);
+  appendFields(detailGroup(comparison, "Предлагаемый драйвер"), [
+    ["INF", plan.proposedInf], ["Поставщик", plan.proposedProvider], ["Версия", plan.proposedVersion]
+  ]);
+  output.append(comparison);
+
+  const matchReason = matchReasons[keyOf(plan.matchKind)];
+  appendFields(output, [
+    ["Устройство", parts("\n", plan.deviceName, plan.instanceId)],
+    ["Совпадение", parts(" • ", matchReason, plan.matchedId)],
+    ["SHA-256 пакета", plan.packageSha256],
+    ["Сверка с CAT", plan.filesVerified ? "Подтверждена" : "Не подтверждена"],
+    ["Источник для отката", rollbackLabels[plan.rollbackState] ?? "Не определён"]
+  ]);
+  if (plan.blockers?.length) {
+    const section = detailGroup(output, "Что мешает установке");
+    const list = element("ul", "plan-blockers");
+    for (const code of plan.blockers) list.append(element("li", "", blockerLabels[code] ?? String(code)));
+    section.append(list);
+  }
+}
+
 const packageResults = resultList("package", driver => ({
   title: driver.infPath,
   subtitle: parts(" • ", "Сверено " + verifiedCounts(driver),
     driver.issues?.length ? "Замечаний " + numberFormat.format(driver.issues.length) : "")
 }), driver => {
   const details = byId("package-details");
+  planControls = null;
   details.replaceChildren();
   details.scrollTop = 0;
   if (!packageReport) {
@@ -298,6 +405,7 @@ const packageResults = resultList("package", driver => ({
       hardwareIdentifier: candidate.matchedId,
       kind: candidate.matchKind
     }));
+    appendInstallationPlan(details, packageReport, driver, matches);
     appendMatches(details, matches,
       (driver.issues ?? []).some(issue => ["invalidinf", "devicematchunavailable"].includes(keyOf(issue.code)))
         ? "Сопоставить INF с устройствами не удалось." : undefined);
@@ -305,12 +413,19 @@ const packageResults = resultList("package", driver => ({
   appendFields(detailGroup(details, "Исходный пакет"), [["Имя", packageReport.name], ["SHA-256", packageReport.sha256]]);
 });
 
+function updatePlanActions() {
+  if (!planControls) return;
+  planControls.select.disabled = busy;
+  planControls.submit.disabled = busy;
+}
+
 function updateActions() {
   byId("scan").disabled = busy;
   for (const id of ["export-report", "open-catalog", "search-updates", "open-package", "download-package"]) {
     byId(id).disabled = busy || !inventory;
   }
   packageAddress.readOnly = busy;
+  updatePlanActions();
 }
 
 async function operation(work, onError) {

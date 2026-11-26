@@ -311,7 +311,21 @@ impl Inf {
         }
     }
 
-    fn value(&self, section: &str, key: &str) -> Option<String> {
+    pub(super) fn package_driver_version(&self) -> Result<Option<String>, String> {
+        for section in self.sections()? {
+            if !section.eq_ignore_ascii_case("Version")
+                && self.value(&section, "DriverVer").is_some()
+            {
+                // A per-install section may set a different version for a specific device.
+                return Ok(None);
+            }
+        }
+        Ok(self
+            .find("Version", Some("DriverVer"))
+            .and_then(|line| field(&line, 2)))
+    }
+
+    pub(super) fn value(&self, section: &str, key: &str) -> Option<String> {
         self.find(section, Some(key))
             .and_then(|context| field(&context, 1))
     }
