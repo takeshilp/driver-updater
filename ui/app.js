@@ -1,0 +1,587 @@
+const byId = id => document.getElementById(id);
+const invoke = (command, args) => {
+  const core = window.__TAURI__?.core;
+  if (!core) throw new Error("Запустите приложение в Tauri.");
+  return core.invoke(command, args);
+};
+
+const ru = new Intl.Collator("ru", { sensitivity: "base", numeric: true });
+const timeFormat = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short" });
+const numberFormat = new Intl.NumberFormat("ru");
+const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+const deviceFilter = byId("filter");
+const problemsOnly = byId("problems-only");
+const packageAddress = byId("package-url");
+
+let inventory = null;
+let devices = [];
+let selectedDeviceId = null;
+let packageReport = null;
+let busy = false;
+let searchPending = false;
+let searchCancelRequested = false;
+let pendingPackage = null;
+
+const packageStartListener = window.__TAURI__?.event?.listen("package-inspection-started", () => {
+  if (pendingPackage && !pendingPackage.started) startPackageInspection(pendingPackage);
+}).then(() => true, () => false) ?? Promise.resolve(false);
+
+const iconByClass = {
+  DISPLAY: "\uE7F4", MONITOR: "\uE7F4", NET: "\uE968", MEDIA: "\uE8D6",
+  AUDIOENDPOINT: "\uE8D6", DISKDRIVE: "\uEDA2", VOLUME: "\uEDA2",
+  KEYBOARD: "\uE765", MOUSE: "\uE962", BLUETOOTH: "\uE702", USB: "\uE88E", USBDEVICE: "\uE88E"
+};
+const matchReasons = {
+  hardwareid: "Точное совпадение по ИД оборудования",
+  hardware: "Точное совпадение по ИД оборудования",
+  compatibleid: "Совпадение по совместимому ИД",
+  compatible: "Совпадение по совместимому ИД",
+  windowsmatch: "Сопоставлено Windows"
+};
+const issueLabels = {
+  invalidinf: "Ошибка чтения INF",
+  firmware: "Пакет прошивки",
+  missingcatalog: "Каталог CAT отсутствует",
+  cataloguntrusted: "Подпись каталога не подтверждена",
+  missingfile: "Файл из INF отсутствует в пакете",
+  notincatalog: "Файл не подтверждён каталогом",
+  unsupportedlayout: "Структура пакета не поддерживается для полной проверки",
+  devicematchunavailable: "Сопоставление с устройствами недоступно"
+};
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function parts(separator, ...values) {
+  return [...new Set(values.filter(value => value != null && String(value).trim()))].join(separator);
+}
+
+function readable(value) {
+  return value == null || String(value).trim() === "" ? "—" : value;
+}
+
+function dateOnly(value) {
+  const parts = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value ?? ""));
+  return parts ? [parts[3], parts[2], parts[1]].join(".") : value;
+}
+
+function keyOf(value) {
+  return String(value ?? "").toLowerCase().replaceAll(/[^a-z]/g, "");
+}
+
+function setStatus(id, text, tone = "") {
+  const node = byId(id);
+  node.textContent = text;
+  node.dataset.tone = tone;
+}
+
+function appendFields(parent, fields) {
+  const list = element("dl");
+  for (const [name, value] of fields) {
+    const field = element("div", "field");
+    field.append(element("dt", "", name), element("dd", "", readable(value)));
+    list.append(field);
+  }
+  parent.append(list);
+}
+
+function detailGroup(parent, heading) {
+  const section = element("section", "detail-group");
+  section.append(element("h3", "", heading));
+  parent.append(section);
+  return section;
+}
+
+function appendMatches(parent, matches, emptyMessage = "Совпадений с устройствами из списка нет.") {
+  const section = detailGroup(parent, "Совпадения с устройствами");
+  const devices = new Map();
+  for (const match of matches) {
+    const key = match.instanceId?.toLowerCase() || match.deviceName;
+    if (!devices.has(key)) devices.set(key, { name: match.deviceName, id: match.instanceId, reasons: new Set() });
+    const reason = matchReasons[keyOf(match.kind)] ?? "Совпадение";
+    devices.get(key).reasons.add(parts(" • ", reason, match.hardwareIdentifier));
+  }
+  if (!devices.size) {
+    section.append(element("p", "label", emptyMessage));
+    return;
+  }
+  for (const device of devices.values()) {
+    const item = element("div", "detail-item");
+    appendFields(item, [[device.name || "Устройство", parts("\n", ...device.reasons, device.id)]]);
+    section.append(item);
+  }
+}
+
+function resultList(prefix, describe, show) {
+  const list = byId(prefix + "-list");
+  const empty = byId(prefix + "-empty");
+  let rows = [];
+  let selected = -1;
+
+  function choose(index, focus = false) {
+    if (!rows.length) {
+      show(null);
+      return;
+    }
+    selected = index;
+    Array.from(list.children).forEach((row, rowIndex) => {
+      const active = rowIndex === index;
+      row.tabIndex = active ? 0 : -1;
+      row.setAttribute("aria-selected", String(active));
+    });
+    if (focus) list.children[index].focus();
+    show(rows[index]);
+  }
+
+  list.addEventListener("click", event => {
+    const row = event.target.closest(".row");
+    if (row && list.contains(row)) choose(Number(row.dataset.index));
+  });
+  list.addEventListener("keydown", event => {
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || !rows.length) return;
+    event.preventDefault();
+    const forward = Math.min(selected + 1, rows.length - 1);
+    const back = Math.max(selected - 1, 0);
+    const index = { ArrowDown: forward, ArrowUp: back, Home: 0, End: rows.length - 1 }[event.key];
+    choose(index, true);
+  });
+
+  return {
+    set(items, message, selection = 0) {
+      rows = items;
+      const buttons = items.map((item, index) => {
+        const data = describe(item);
+        const button = element("button", "row");
+        button.type = "button";
+        button.setAttribute("role", "option");
+        button.dataset.index = index;
+        if (data.icon) {
+          const icon = element("span", "tile", data.icon);
+          icon.setAttribute("aria-hidden", "true");
+          button.append(icon);
+        }
+        const body = element("span", "body");
+        body.append(element("strong", "", data.title), element("span", "label", data.subtitle));
+        button.append(body);
+        if (data.badge) button.append(element("span", data.warning ? "badge warning" : "badge", data.badge));
+        return button;
+      });
+      list.replaceChildren(...buttons);
+      list.hidden = items.length === 0;
+      empty.hidden = items.length > 0;
+      empty.textContent = message;
+      choose(Math.max(0, Math.min(selection, items.length - 1)));
+    }
+  };
+}
+
+function deviceStatus(device) {
+  if (!device.isPresent) return "Не подключено";
+  if (device.problemCode === 22) return "Отключено";
+  if (device.problemCode === 28) return "Драйвер отсутствует";
+  return device.problemCode > 0 ? "Код " + device.problemCode : "";
+}
+
+const deviceResults = resultList("device", device => ({
+  title: device.name,
+  subtitle: parts(" • ", device.className, device.driverVersion),
+  icon: iconByClass[device.className?.toUpperCase()] || "\uE950",
+  badge: deviceStatus(device),
+  warning: device.isPresent && device.problemCode > 0
+}), device => {
+  const details = byId("device-details");
+  details.replaceChildren();
+  details.scrollTop = 0;
+  selectedDeviceId = device?.instanceId ?? null;
+  const catalog = byId("open-catalog");
+  const hardwareId = device?.hardwareIds?.find(id => id?.trim());
+  catalog.hidden = !hardwareId;
+  catalog.title = hardwareId ? "Открыть браузер и найти ИД оборудования " + hardwareId : "";
+  if (!device) {
+    details.append(element("p", "empty", "Выберите устройство в списке"));
+    return;
+  }
+  details.append(element("h3", "detail-title", device.name));
+  appendFields(detailGroup(details, "Драйвер"), [
+    ["Поставщик", device.driverProvider], ["Версия", device.driverVersion],
+    ["Дата", dateOnly(device.driverDate)], ["Файл INF", device.driverInfPath]
+  ]);
+  appendFields(detailGroup(details, "Устройство"), [
+    ["Состояние", deviceStatus(device) || (device.problemCode === 0 ? "Подключено" : "Подключено, код состояния недоступен")],
+    ["Производитель", device.manufacturer], ["Класс", device.className],
+    ["Служба", device.service], ["GUID класса", device.classGuid]
+  ]);
+  appendFields(detailGroup(details, "Идентификаторы"), [
+    ["Экземпляр устройства", device.instanceId], ["Родительский экземпляр", device.parentInstanceId],
+    ["ИД оборудования", (device.hardwareIds ?? []).join("\n")],
+    ["Совместимые ИД", (device.compatibleIds ?? []).join("\n")]
+  ]);
+});
+
+function filterDevices() {
+  if (!inventory) return;
+  const query = deviceFilter.value.trim().toLocaleLowerCase("ru");
+  const onlyProblems = problemsOnly.checked;
+  const visible = devices.filter(device => {
+    if (onlyProblems && !(device.isPresent && device.problemCode > 0)) return false;
+    if (!query) return true;
+    const parts = [device.name, device.className, device.manufacturer, device.driverProvider, device.driverVersion,
+      device.driverInfPath, device.instanceId, device.service, ...(device.hardwareIds ?? []), ...(device.compatibleIds ?? [])];
+    return parts.some(value => value?.toLocaleLowerCase("ru").includes(query));
+  });
+  byId("device-count").textContent = visible.length === devices.length
+    ? numberFormat.format(devices.length)
+    : numberFormat.format(visible.length) + " из " + numberFormat.format(devices.length);
+  const message = devices.length ? "Ничего не найдено по выбранным условиям" : "Список устройств пуст";
+  deviceResults.set(visible, message, visible.findIndex(device => device.instanceId === selectedDeviceId));
+}
+
+const updateResults = resultList("update", candidate => ({
+  title: candidate.title,
+  subtitle: parts(" • ", candidate.provider, candidate.version, candidate.driverClass)
+}), candidate => {
+  const details = byId("update-details");
+  details.replaceChildren();
+  details.scrollTop = 0;
+  if (!candidate) {
+    details.append(element("p", "empty", "Выберите результат проверки"));
+    return;
+  }
+  details.append(element("h3", "detail-title", candidate.title));
+  const fields = [
+    ["Источник", "Windows Update"], ["Поставщик", candidate.provider], ["Версия", candidate.version],
+    ["Дата", dateOnly(candidate.date)], ["Класс", candidate.driverClass]
+  ];
+  if (typeof candidate.isOptional === "boolean") fields.push(["Необязательное обновление", candidate.isOptional ? "Да" : "Нет"]);
+  appendFields(details, fields);
+  appendMatches(details, candidate.matches ?? []);
+});
+
+function verifiedCounts(driver) {
+  return numberFormat.format(driver.verifiedFiles ?? 0) + " из " + numberFormat.format(driver.fileCount ?? 0);
+}
+
+function issueTitle(issue) {
+  const nativeCode = Number.isInteger(issue.nativeCode)
+    ? "Код Windows 0x" + (issue.nativeCode >>> 0).toString(16).padStart(8, "0").toUpperCase()
+    : "";
+  return [issueLabels[keyOf(issue.code)] ?? String(issue.code || "Ошибка проверки пакета"), parts("\n", issue.item, nativeCode)];
+}
+
+const packageResults = resultList("package", driver => ({
+  title: driver.infPath,
+  subtitle: parts(" • ", "Сверено " + verifiedCounts(driver),
+    driver.issues?.length ? "Замечаний " + numberFormat.format(driver.issues.length) : "")
+}), driver => {
+  const details = byId("package-details");
+  details.replaceChildren();
+  details.scrollTop = 0;
+  if (!packageReport) {
+    details.append(element("p", "empty", "Выберите INF, ZIP или CAB для проверки"));
+    return;
+  }
+  details.append(element("h3", "detail-title", driver?.infPath || packageReport.name));
+  if (driver) {
+    appendFields(details, [
+      ["Каталог CAT", driver.catalogName || "Не указан"],
+      ["Сверено файлов с каталогом", verifiedCounts(driver)],
+      ["Проверка содержимого", driver.filesVerified ? "Файлы подтверждены каталогом" : "Файлы подтверждены не полностью"]
+    ]);
+    if (driver.issues?.length) appendFields(detailGroup(details, "Замечания"), driver.issues.map(issueTitle));
+    const matches = (driver.candidates ?? []).map(candidate => ({
+      instanceId: candidate.instanceId,
+      deviceName: candidate.name,
+      hardwareIdentifier: candidate.matchedId,
+      kind: candidate.matchKind
+    }));
+    appendMatches(details, matches,
+      (driver.issues ?? []).some(issue => ["invalidinf", "devicematchunavailable"].includes(keyOf(issue.code)))
+        ? "Сопоставить INF с устройствами не удалось." : undefined);
+  }
+  appendFields(detailGroup(details, "Исходный пакет"), [["Имя", packageReport.name], ["SHA-256", packageReport.sha256]]);
+});
+
+function updateActions() {
+  byId("scan").disabled = busy;
+  for (const id of ["export-report", "open-catalog", "search-updates", "open-package", "download-package"]) {
+    byId(id).disabled = busy || !inventory;
+  }
+  packageAddress.readOnly = busy;
+}
+
+async function operation(work, onError) {
+  if (busy) return;
+  busy = true;
+  updateActions();
+  try {
+    await work();
+  } catch (error) {
+    onError(error);
+  } finally {
+    busy = false;
+    updateActions();
+  }
+}
+
+function errorDetails(error) {
+  return typeof error === "string" ? error : typeof error?.message === "string" ? error.message : "";
+}
+
+function resetChecks() {
+  byId("update-count").textContent = "";
+  byId("package-count").textContent = "";
+  packageReport = null;
+  updateResults.set([], "Запустите поиск в Windows Update");
+  packageResults.set([], "Здесь появятся INF из пакета");
+  setStatus("update-status", "");
+  setStatus("package-status", "");
+}
+
+function scan() {
+  operation(async () => {
+    const wasUninitialized = !inventory;
+    setStatus("inventory-status", "Сканирование устройств…", "busy");
+    if (wasUninitialized) byId("device-empty").textContent = "Чтение списка устройств Windows…";
+    inventory = await invoke("scan_inventory");
+    devices = [...inventory.devices].sort((a, b) =>
+      Number(b.isPresent) - Number(a.isPresent) || ru.compare(a.name, b.name) || ru.compare(a.instanceId, b.instanceId));
+    const computer = inventory.computer;
+    byId("computer").textContent = readable(parts(" ", computer.manufacturer, computer.model, computer.systemSku));
+    byId("system").textContent = readable(parts(" • ", computer.windowsVersion, computer.architecture));
+    const date = new Date(inventory.capturedAt);
+    const time = byId("scan-time");
+    if (!Number.isNaN(date.getTime())) {
+      time.dateTime = date.toISOString();
+      time.textContent = "Сканирование " + timeFormat.format(date);
+    }
+    filterDevices();
+    resetChecks();
+    setStatus("inventory-status", "Сканирование завершено", "ok");
+  }, error => {
+    if (inventory) {
+      setStatus("inventory-status", "Не удалось завершить сканирование. Показаны предыдущие результаты.", "error");
+      return;
+    }
+    byId("computer").textContent = "Модель неизвестна";
+    byId("system").textContent = "Версия неизвестна";
+    byId("device-empty").textContent = "Не удалось получить список устройств";
+    setStatus("update-status", "Список устройств недоступен.");
+    setStatus("package-status", "Список устройств недоступен.");
+    setStatus("inventory-status", parts(" ", "Не удалось получить список устройств.", errorDetails(error)), "error");
+  });
+}
+
+function saveReport() {
+  if (!inventory) return;
+  const previous = byId("inventory-status").textContent;
+  operation(async () => {
+    setStatus("inventory-status", "Сохранение отчёта…", "busy");
+    const path = await invoke("save_report");
+    setStatus("inventory-status", path ? "Отчёт сохранён • " + path.split(/[\\/]/).at(-1) : previous, path ? "ok" : "");
+  }, () => setStatus("inventory-status", "Не удалось сохранить отчёт. Проверьте доступ к выбранной папке.", "error"));
+}
+
+function searchUpdates() {
+  if (!inventory) return;
+  operation(async () => {
+    searchPending = true;
+    searchCancelRequested = false;
+    const cancel = byId("cancel-search");
+    cancel.hidden = false;
+    cancel.disabled = false;
+    setStatus("update-status", "Поиск в Windows Update…", "busy");
+    try {
+      const result = await invoke("search_updates");
+      const candidates = result.candidates ?? [];
+      byId("update-count").textContent = numberFormat.format(candidates.length);
+      const message = result.isPartial ? "Windows Update вернул только часть результатов." : "Windows Update не нашёл обновлений.";
+      updateResults.set(candidates, message);
+      setStatus("update-status", result.isPartial ? message : "Поиск завершён", result.isPartial ? "warning" : "ok");
+    } finally {
+      searchPending = false;
+      cancel.hidden = true;
+    }
+  }, error => {
+    if (searchCancelRequested) {
+      setStatus("update-status", "Поиск отменён.");
+      return;
+    }
+    setStatus("update-status", parts(" ", "Не удалось выполнить поиск в Windows Update.", errorDetails(error)), "error");
+  });
+}
+
+async function cancelSearch() {
+  if (!searchPending || searchCancelRequested) return;
+  searchCancelRequested = true;
+  byId("cancel-search").disabled = true;
+  setStatus("update-status", "Остановка поиска…", "busy");
+  try {
+    await invoke("cancel_search");
+  } catch (error) {
+    if (!searchPending) return;
+    searchCancelRequested = false;
+    byId("cancel-search").disabled = false;
+    setStatus("update-status", parts(" ", "Не удалось остановить поиск.", errorDetails(error)), "error");
+  }
+}
+
+function openCatalog() {
+  if (!selectedDeviceId) return;
+  const instanceId = selectedDeviceId;
+  operation(() => invoke("open_catalog", { instanceId }), error => setStatus("inventory-status",
+    parts(" ", "Не удалось открыть каталог Microsoft.", errorDetails(error)), "error"));
+}
+
+function inspectPackage(url) {
+  if (!inventory) return;
+  const request = { url, started: false, cancelRequested: false };
+  operation(async () => {
+    pendingPackage = request;
+    const status = byId("package-status");
+    const previousText = status.textContent;
+    const previousTone = status.dataset.tone;
+    const cancel = byId("cancel-package");
+    try {
+      setStatus("package-status", "Выберите файл в открывшемся окне…", "busy");
+      if (url || !(await packageStartListener)) startPackageInspection(request);
+      const result = await invoke("inspect_package", { url });
+      if (!result) {
+        if (request.cancelRequested) setStatus("package-status", "Подготовка пакета отменена.");
+        else setStatus("package-status", previousText, previousTone);
+        return;
+      }
+      packageReport = result;
+      const drivers = result.drivers ?? [];
+      byId("package-count").textContent = numberFormat.format(drivers.length);
+      packageResults.set(drivers, "В пакете нет файлов INF");
+      const warning = !drivers.length || drivers.some(driver => !driver.filesVerified || driver.issues?.length);
+      setStatus("package-status", warning && drivers.length ? "Проверка завершена. Подробности в отчётах INF." : "Проверка завершена",
+        warning ? "warning" : "ok");
+    } finally {
+      pendingPackage = null;
+      cancel.hidden = true;
+    }
+  }, error => {
+    if (request.cancelRequested) setStatus("package-status", "Подготовка пакета отменена.");
+    else setStatus("package-status", parts(" ", "Не удалось проверить пакет.", errorDetails(error)), "error");
+  });
+}
+
+function startPackageInspection(request) {
+  request.started = true;
+  const cancel = byId("cancel-package");
+  cancel.disabled = false;
+  cancel.hidden = false;
+  setStatus("package-status", request.url ? "Загрузка и проверка пакета…" : "Проверка пакета…", "busy");
+}
+
+async function cancelPackage() {
+  const request = pendingPackage;
+  if (!request?.started || request.cancelRequested) return;
+  request.cancelRequested = true;
+  byId("cancel-package").disabled = true;
+  setStatus("package-status", "Остановка подготовки пакета…", "busy");
+  try {
+    await invoke("cancel_package");
+  } catch (error) {
+    if (pendingPackage !== request) return;
+    request.cancelRequested = false;
+    byId("cancel-package").disabled = false;
+    setStatus("package-status", parts(" ", "Не удалось остановить подготовку пакета.", errorDetails(error)), "error");
+  }
+}
+
+function selectTab(tab, focus = false) {
+  for (const other of tabs) {
+    const active = other === tab;
+    other.tabIndex = active ? 0 : -1;
+    other.setAttribute("aria-selected", String(active));
+    byId(other.getAttribute("aria-controls")).hidden = !active;
+  }
+  if (focus) tab.focus();
+}
+
+function bindWindowControls() {
+  const appWindow = window.__TAURI__?.window?.getCurrentWindow();
+  if (!appWindow) return;
+
+  const maximize = byId("window-maximize");
+  async function syncMaximizeButton() {
+    const maximized = await appWindow.isMaximized();
+    const label = maximized ? "Восстановить размер окна" : "Развернуть";
+    maximize.setAttribute("aria-label", label);
+    maximize.title = label;
+    byId("maximize-icon").textContent = maximized ? "\uE923" : "\uE922";
+  }
+
+  const notifyWindowError = () =>
+    setStatus("inventory-status", "Не удалось изменить состояние окна.", "error");
+  byId("window-minimize").addEventListener("click", () => appWindow.minimize().catch(notifyWindowError));
+  byId("window-close").addEventListener("click", () => appWindow.close().catch(notifyWindowError));
+  maximize.addEventListener("click", () => appWindow.toggleMaximize().then(syncMaximizeButton).catch(notifyWindowError));
+  appWindow.onResized(() => syncMaximizeButton().catch(notifyWindowError)).catch(notifyWindowError);
+  syncMaximizeButton().catch(notifyWindowError);
+}
+
+for (const [index, tab] of tabs.entries()) {
+  tab.addEventListener("click", () => selectTab(tab));
+  tab.addEventListener("keydown", event => {
+    const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length,
+      ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+    if (next == null) return;
+    event.preventDefault();
+    selectTab(tabs[next], true);
+  });
+}
+
+byId("scan").addEventListener("click", scan);
+byId("export-report").addEventListener("click", saveReport);
+byId("open-catalog").addEventListener("click", openCatalog);
+deviceFilter.addEventListener("input", filterDevices);
+problemsOnly.addEventListener("change", filterDevices);
+byId("search-updates").addEventListener("click", searchUpdates);
+byId("cancel-search").addEventListener("click", cancelSearch);
+byId("open-package").addEventListener("click", () => inspectPackage(null));
+byId("cancel-package").addEventListener("click", cancelPackage);
+byId("package-form").addEventListener("submit", event => {
+  event.preventDefault();
+  let url;
+  try {
+    url = new URL(packageAddress.value.trim());
+  } catch {
+    url = null;
+  }
+  if (url?.protocol !== "https:" || url.username || url.password) {
+    setStatus("package-status", "Укажите прямую HTTPS-ссылку на пакет из разрешённого источника.", "error");
+    packageAddress.focus();
+    return;
+  }
+  inspectPackage(url.href);
+});
+
+document.addEventListener("keydown", event => {
+  const key = event.key.toLowerCase();
+  if (key === "f5" && !event.ctrlKey && !event.altKey) {
+    event.preventDefault();
+    scan();
+  } else if (event.ctrlKey && !event.altKey && !event.shiftKey && key === "f") {
+    event.preventDefault();
+    selectTab(tabs[0]);
+    deviceFilter.focus();
+    deviceFilter.select();
+  } else if (event.ctrlKey && event.shiftKey && !event.altKey && key === "s") {
+    event.preventDefault();
+    saveReport();
+  }
+});
+
+deviceResults.set([], "Ожидание сканирования…");
+resetChecks();
+setStatus("update-status", "Ожидание списка устройств…");
+setStatus("package-status", "Ожидание списка устройств…");
+bindWindowControls();
+scan();

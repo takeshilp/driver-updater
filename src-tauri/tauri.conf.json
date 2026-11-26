@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Driver Updater",
+  "version": "0.2.0",
+  "identifier": "io.github.takeshilp.driver-updater",
+  "build": { "frontendDist": "../ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": { "csp": "default-src 'self' ipc: http://ipc.localhost; script-src 'self'; style-src 'self'; img-src 'self' data:" }
+  },
+  "bundle": { "active": false, "icon": ["icons/icon.ico"] }
+}

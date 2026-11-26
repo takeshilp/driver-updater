@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Драйверы Windows</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="window-bar" data-tauri-drag-region="deep">
+    <div class="window-brand">
+      <span class="brand-icon" aria-hidden="true">&#xE950;</span>
+      <span>Драйверы Windows</span>
+    </div>
+    <div class="window-controls" role="group" aria-label="Управление окном">
+      <button type="button" id="window-minimize" aria-label="Свернуть" title="Свернуть"><span aria-hidden="true">&#xE921;</span></button>
+      <button type="button" id="window-maximize" aria-label="Развернуть" title="Развернуть"><span id="maximize-icon" aria-hidden="true">&#xE922;</span></button>
+      <button type="button" id="window-close" aria-label="Закрыть" title="Закрыть"><span aria-hidden="true">&#xE8BB;</span></button>
+    </div>
+  </header>
+  <main class="app">
+    <header class="header">
+      <div>
+        <h1>Драйверы Windows</h1>
+        <p>Устройства и установленные драйверы</p>
+      </div>
+      <div class="actions">
+        <button id="export-report" class="button" type="button" disabled title="Сохранить отчёт в JSON (Ctrl+Shift+S)">Экспорт отчёта</button>
+        <button id="scan" class="button primary" type="button" title="Повторное сканирование (F5)">Сканировать</button>
+      </div>
+    </header>
+
+    <section class="computer card" aria-label="Компьютер и система">
+      <span class="tile" aria-hidden="true">&#xE7F4;</span>
+      <div><span class="label">Компьютер</span><strong id="computer">Определение модели…</strong></div>
+      <div><span class="label">Система</span><strong id="system">Определение версии…</strong></div>
+    </section>
+
+    <div class="tabs" role="tablist" aria-label="Разделы">
+      <button type="button" id="devices-tab" role="tab" aria-controls="devices" aria-selected="true">Устройства</button>
+      <button type="button" id="updates-tab" role="tab" aria-controls="updates" aria-selected="false" tabindex="-1">Обновления</button>
+      <button type="button" id="packages-tab" role="tab" aria-controls="packages" aria-selected="false" tabindex="-1">Пакеты</button>
+    </div>
+
+    <section id="devices" class="page" role="tabpanel" aria-labelledby="devices-tab">
+      <div class="split">
+        <section class="card list-card" aria-labelledby="devices-title">
+          <div class="card-header"><h2 id="devices-title">Устройства</h2><span id="device-count" class="label"></span></div>
+          <label class="search">
+            <span class="icon" aria-hidden="true">&#xE721;</span>
+            <input type="search" id="filter" aria-label="Поиск устройств" placeholder="Имя, класс, версия или идентификатор" autocomplete="off" spellcheck="false">
+          </label>
+          <label class="check"><input id="problems-only" type="checkbox">Только с проблемами</label>
+          <div id="device-list" role="listbox" aria-labelledby="devices-title" class="result-list" hidden></div>
+          <p id="device-empty" class="empty">Ожидание сканирования…</p>
+        </section>
+        <section class="card detail-card" aria-labelledby="device-details-title">
+          <h2 id="device-details-title">Сведения об устройстве</h2>
+          <button id="open-catalog" class="button catalog-button" type="button" hidden>Поиск в каталоге Microsoft</button>
+          <div id="device-details" class="details" tabindex="0"></div>
+        </section>
+      </div>
+    </section>
+
+    <section id="updates" role="tabpanel" aria-labelledby="updates-tab" class="page" hidden>
+      <div class="tools">
+        <button id="search-updates" class="button primary" type="button" disabled>Поиск в Windows Update</button>
+        <button id="cancel-search" class="button" type="button" hidden>Отменить поиск</button>
+      </div>
+      <p class="hint">Windows Update показывает возможные обновления для устройств из текущего списка.</p>
+      <p id="update-status" class="status" role="status">Ожидание списка устройств…</p>
+      <div class="split">
+        <section class="card list-card" aria-labelledby="update-list-title">
+          <div class="card-header"><h2 id="update-list-title">Результаты проверки</h2><span id="update-count" class="label"></span></div>
+          <div id="update-list" role="listbox" aria-labelledby="update-list-title" class="result-list" hidden></div>
+          <p id="update-empty" class="empty">Запустите поиск в Windows Update</p>
+        </section>
+        <section class="card detail-card" aria-labelledby="update-details-title">
+          <h2 id="update-details-title">Сведения о драйвере</h2>
+          <div id="update-details" class="details" tabindex="0"></div>
+        </section>
+      </div>
+    </section>
+
+    <section id="packages" role="tabpanel" aria-labelledby="packages-tab" class="page" hidden>
+      <div class="tools package-tools">
+        <button id="open-package" class="button" type="button" disabled>Открыть INF, ZIP или CAB</button>
+        <form id="package-form">
+          <label for="package-url" class="sr-only">Прямая HTTPS-ссылка на пакет</label>
+          <input type="url" id="package-url" placeholder="Прямая HTTPS-ссылка на пакет" spellcheck="false" autocomplete="off" maxlength="4096" required>
+          <button id="download-package" class="button primary" type="submit" disabled>Скачать и проверить</button>
+        </form>
+      </div>
+      <p class="hint">Проверка сверяет файлы с каталогом CAT и ищет совпадения с устройствами.</p>
+      <div class="tools">
+        <p id="package-status" class="status" role="status">Ожидание списка устройств…</p>
+        <button id="cancel-package" class="button" type="button" hidden>Отменить подготовку</button>
+      </div>
+      <div class="split">
+        <section class="card list-card" aria-labelledby="package-list-title">
+          <div class="card-header"><h2 id="package-list-title">Файлы INF</h2><span id="package-count" class="label"></span></div>
+          <div id="package-list" role="listbox" aria-labelledby="package-list-title" class="result-list" hidden></div>
+          <p id="package-empty" class="empty">Здесь появятся INF из пакета</p>
+        </section>
+        <section class="card detail-card" aria-labelledby="package-details-title">
+          <h2 id="package-details-title">Отчёт о проверке</h2>
+          <div id="package-details" class="details" tabindex="0"></div>
+        </section>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span id="inventory-status" class="status" role="status">Подготовка к сканированию…</span>
+      <time id="scan-time"></time>
+    </footer>
+  </main>
+</body>
+</html>

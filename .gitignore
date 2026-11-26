@@ -3,3 +3,5 @@
 .local/
 .vs/
 *.user
+/src-tauri/gen/
+/src-tauri/target/

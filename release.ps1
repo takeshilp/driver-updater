@@ -1,19 +1,14 @@
 param(
     [Parameter(Mandatory = $true)]
-    [string]$Dotnet,
+    [string]$RustBinary,
     [Parameter(Mandatory = $true)]
-    [string]$Project,
+    [ValidatePattern('\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z')]
+    [string]$Version,
     [Parameter(Mandatory = $true)]
     [string]$LocalState
 )
 
 $ErrorActionPreference = 'Stop'
-$projectXml = [xml][IO.File]::ReadAllText($Project)
-$version = $projectXml.Project.PropertyGroup.Version
-if ($version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
-    throw 'Expected a three-part release version in DriverUpdater.App.csproj.'
-}
-
 $openssl = Get-Command openssl -ErrorAction SilentlyContinue
 $signer = if ($openssl) { $openssl.Source } else { 'C:/Program Files/Git/usr/bin/openssl.exe' }
 $key = Join-Path $LocalState 'signing/update-key.pem'
@@ -37,19 +32,8 @@ $partialManifest = "$manifest.tmp"
 $partialSignature = "$signature.tmp"
 
 try {
-    & $Dotnet publish $Project --configuration Release --runtime win-x64 --self-contained true --output $staging
-    if ($LASTEXITCODE -ne 0) { throw '.NET publish failed.' }
-
-    [IO.File]::WriteAllText((Join-Path $staging 'portable-release.flag'), "$version`n")
-    $executable = Join-Path $staging 'DriverUpdater.App.exe'
-    if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
-        throw 'The portable release executable was not built.'
-    }
-    $productVersion = (Get-Item -LiteralPath $executable).VersionInfo.ProductVersion
-    if ($productVersion -notmatch ('^' + [regex]::Escape($version) + '(?:\+.*)?$')) {
-        throw "Build version does not match $version."
-    }
-
+    & (Join-Path $PSScriptRoot 'migration/New-LegacyCompatiblePayload.ps1') `
+        -RustExecutable $RustBinary -OutputDirectory $staging -Version $Version
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $zip = [IO.Compression.ZipFile]::Open($partialArchive, [IO.Compression.ZipArchiveMode]::Create)
     try {

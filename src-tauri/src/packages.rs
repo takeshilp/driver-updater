@@ -1,0 +1,512 @@
+mod archive;
+mod download;
+mod inf;
+
+use crate::inventory::InventorySnapshot;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
+const MAX_INF: u64 = 8 * 1024 * 1024;
+const MAX_EXTRACTED: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_DIRECT_PAYLOAD: u64 = 1024 * 1024 * 1024;
+const MAX_ENTRIES: usize = 20_000;
+const REPARSE_POINT: u32 = 0x400;
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageReport {
+    pub name: String,
+    pub sha256: String,
+    pub drivers: Vec<DriverReport>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverReport {
+    pub inf_path: String,
+    pub catalog_name: Option<String>,
+    pub files_verified: bool,
+    pub verified_files: usize,
+    pub file_count: usize,
+    pub issues: Vec<PackageIssue>,
+    pub files: Vec<FileEvidence>,
+    pub candidates: Vec<DeviceMatch>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageIssue {
+    pub code: &'static str,
+    pub item: Option<String>,
+    pub native_code: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEvidence {
+    pub path: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceMatch {
+    pub instance_id: String,
+    pub name: String,
+    pub matched_id: String,
+    pub match_kind: &'static str,
+}
+
+#[allow(dead_code)]
+pub fn inspect(
+    path: &Path,
+    work: &Path,
+    snapshot: &InventorySnapshot,
+) -> Result<PackageReport, String> {
+    inspect_cancellable(path, work, snapshot, &AtomicBool::new(false))
+}
+
+pub fn inspect_cancellable(
+    path: &Path,
+    work: &Path,
+    snapshot: &InventorySnapshot,
+    cancel: &AtomicBool,
+) -> Result<PackageReport, String> {
+    check_cancel(cancel)?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Invalid package file name")?;
+    check_component(name)?;
+    let source = fs::canonicalize(path).map_err(error)?;
+    if checked_metadata(path)?.is_none() {
+        return Err("Package source is missing".into());
+    }
+    let direct = extension(&source, "inf");
+    if !direct && !extension(&source, "zip") && !extension(&source, "cab") {
+        return Err("Select an INF, ZIP or CAB file".into());
+    }
+
+    let work = work_directory(work)?;
+    let temp = tempfile::Builder::new()
+        .prefix("inspect-")
+        .tempdir_in(work)
+        .map_err(error)?;
+    let content = temp.path().join("files");
+    fs::create_dir(&content).map_err(error)?;
+    let staged = if direct {
+        content.join(name)
+    } else {
+        temp.path().join(name)
+    };
+    let (sha256, _) = copy_file(
+        &source,
+        &staged,
+        if direct { MAX_INF } else { MAX_PACKAGE },
+        cancel,
+    )?;
+    let source_root = direct.then(|| source.parent()).flatten();
+    let mut infs = if direct {
+        vec![staged]
+    } else {
+        archive::extract(&staged, &content, cancel)?
+    };
+    if infs.is_empty() || infs.len() > 128 {
+        return Err("The package must contain between one and 128 INF files".into());
+    }
+    infs.sort_by_cached_key(|path| path.to_string_lossy().to_lowercase());
+    let mut drivers = Vec::with_capacity(infs.len());
+    for inf in &infs {
+        check_cancel(cancel)?;
+        drivers.push(inspect_inf(inf, &content, source_root, snapshot, cancel));
+    }
+    check_cancel(cancel)?;
+    Ok(PackageReport {
+        name: name.to_owned(),
+        sha256,
+        drivers,
+    })
+}
+
+#[allow(dead_code)]
+pub fn download_and_inspect(
+    url: &str,
+    work: &Path,
+    snapshot: &InventorySnapshot,
+) -> Result<PackageReport, String> {
+    download_and_inspect_cancellable(url, work, snapshot, &AtomicBool::new(false))
+}
+
+pub fn download_and_inspect_cancellable(
+    url: &str,
+    work: &Path,
+    snapshot: &InventorySnapshot,
+    cancel: &AtomicBool,
+) -> Result<PackageReport, String> {
+    download::download_and_inspect(url, work, snapshot, cancel)
+}
+
+fn inspect_inf(
+    path: &Path,
+    content: &Path,
+    direct_source: Option<&Path>,
+    snapshot: &InventorySnapshot,
+    cancel: &AtomicBool,
+) -> DriverReport {
+    let relative = path
+        .strip_prefix(content)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned();
+    let mut report = DriverReport {
+        inf_path: relative,
+        catalog_name: None,
+        files_verified: false,
+        verified_files: 0,
+        file_count: 1,
+        issues: Vec::new(),
+        files: Vec::new(),
+        candidates: Vec::new(),
+    };
+    if let Err(err) = inspect_inf_files(path, direct_source, snapshot, &mut report, cancel) {
+        report.issue("unsupported_layout", Some(err), None);
+    }
+    report
+}
+
+fn inspect_inf_files(
+    path: &Path,
+    direct_source: Option<&Path>,
+    snapshot: &InventorySnapshot,
+    report: &mut DriverReport,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let metadata = fs::metadata(path).map_err(error)?;
+    if metadata.len() > MAX_INF {
+        return Err("The INF exceeds the configured size limit".into());
+    }
+    let inf = match inf::Inf::open(path) {
+        Ok(inf) => inf,
+        Err(status) => {
+            report.issue("invalid_inf", Some(report.inf_path.clone()), Some(status));
+            return Ok(());
+        }
+    };
+    let layout = inf.layout()?;
+    check_cancel(cancel)?;
+    if layout.firmware {
+        report.issue("firmware", Some(report.inf_path.clone()), None);
+        return Ok(());
+    }
+    report.candidates = match_devices(snapshot, &layout.ids);
+    if layout.unsupported {
+        report.issue("unsupported_layout", Some(report.inf_path.clone()), None);
+    }
+    report.catalog_name = layout.catalog;
+    let catalog_name = report.catalog_name.clone();
+    let root = path.parent().ok_or("Invalid INF path")?;
+    let inf_name = path
+        .file_name()
+        .and_then(|item| item.to_str())
+        .ok_or("Invalid INF name")?;
+    let mut remaining = MAX_DIRECT_PAYLOAD - metadata.len();
+
+    let catalog = match catalog_name.as_deref() {
+        Some(name) => materialize(root, direct_source, Path::new(name), &mut remaining, cancel)?,
+        None => None,
+    };
+    if catalog.is_none() {
+        report.issue("missing_catalog", catalog_name.clone(), None);
+    }
+    let mut members = vec![path.to_path_buf()];
+    for name in layout.payload {
+        check_cancel(cancel)?;
+        let display = name.to_string_lossy();
+        if display.eq_ignore_ascii_case(inf_name)
+            || catalog_name
+                .as_ref()
+                .is_some_and(|catalog| display.eq_ignore_ascii_case(catalog))
+        {
+            continue;
+        }
+        report.file_count += 1;
+        match materialize(root, direct_source, &name, &mut remaining, cancel)? {
+            Some(path) => members.push(path),
+            None => report.issue("missing_file", Some(display.into_owned()), None),
+        };
+    }
+    for member in members.iter().chain(catalog.iter()) {
+        report.files.push(FileEvidence {
+            path: member
+                .strip_prefix(root)
+                .unwrap_or(member)
+                .to_string_lossy()
+                .into_owned(),
+            sha256: digest_file(member, cancel)?,
+        });
+    }
+    if let Some(catalog) = catalog {
+        let trust = match inf::CatalogTrust::new() {
+            Ok(value) => value,
+            Err(status) => {
+                report.issue("catalog_untrusted", catalog_name, Some(status));
+                return Ok(());
+            }
+        };
+        if let Err(status) =
+            inf::verify_inf(path, &catalog).and_then(|_| trust.verify_member(&catalog, path))
+        {
+            report.issue("catalog_untrusted", catalog_name, Some(status));
+            return Ok(());
+        }
+        report.verified_files = 1;
+        for member in &members[1..] {
+            check_cancel(cancel)?;
+            match trust.verify_member(&catalog, member) {
+                Ok(()) => report.verified_files += 1,
+                Err(status) => report.issue(
+                    "not_in_catalog",
+                    Some(
+                        member
+                            .strip_prefix(root)
+                            .unwrap_or(member)
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    Some(status),
+                ),
+            }
+        }
+        report.files_verified =
+            report.issues.is_empty() && report.verified_files == report.file_count;
+    }
+    Ok(())
+}
+
+impl DriverReport {
+    fn issue(&mut self, code: &'static str, item: Option<String>, native_code: Option<i32>) {
+        self.issues.push(PackageIssue {
+            code,
+            item,
+            native_code,
+        });
+    }
+}
+
+fn match_devices(
+    snapshot: &InventorySnapshot,
+    models: &HashMap<String, String>,
+) -> Vec<DeviceMatch> {
+    snapshot
+        .devices
+        .iter()
+        .filter(|device| device.is_present)
+        .filter_map(|device| {
+            let (kind, id) = device
+                .hardware_ids
+                .iter()
+                .find_map(|id| models.get(&id.to_ascii_uppercase()))
+                .map(|id| ("hardware", id))
+                .or_else(|| {
+                    device
+                        .compatible_ids
+                        .iter()
+                        .find_map(|id| models.get(&id.to_ascii_uppercase()))
+                        .map(|id| ("compatible", id))
+                })?;
+            Some(DeviceMatch {
+                instance_id: device.instance_id.clone(),
+                name: device.name.clone(),
+                matched_id: id.clone(),
+                match_kind: kind,
+            })
+        })
+        .collect()
+}
+
+fn materialize(
+    root: &Path,
+    direct_source: Option<&Path>,
+    relative: &Path,
+    remaining: &mut u64,
+    cancel: &AtomicBool,
+) -> Result<Option<PathBuf>, String> {
+    let target = root.join(relative);
+    if regular_file_within(root, relative)? {
+        return Ok(Some(target));
+    }
+    if let Some(source) = direct_source.filter(|_| *remaining > 0) {
+        if regular_file_within(source, relative)? {
+            fs::create_dir_all(target.parent().ok_or("Invalid payload path")?).map_err(error)?;
+            let (_, length) = copy_file(&source.join(relative), &target, *remaining, cancel)?;
+            *remaining -= length;
+            return Ok(Some(target));
+        }
+    }
+    Ok(None)
+}
+
+fn regular_file_within(root: &Path, relative: &Path) -> Result<bool, String> {
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err("Unsafe package path".into());
+        };
+        path.push(part);
+        if checked_metadata(&path)?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(checked_metadata(&path)?.is_some_and(|metadata| metadata.is_file()))
+}
+
+fn checked_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_attributes() & REPARSE_POINT != 0 => {
+            Err("The package path refers to a reparse point".into())
+        }
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(error(err)),
+    }
+}
+
+fn work_directory(work: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(work).map_err(error)?;
+    checked_metadata(work)?;
+    fs::canonicalize(work).map_err(error)
+}
+
+fn copy_file(
+    source: &Path,
+    target: &Path,
+    limit: u64,
+    cancel: &AtomicBool,
+) -> Result<(String, u64), String> {
+    let mut input = File::open(source).map_err(error)?;
+    if input.metadata().map_err(error)?.len() > limit {
+        return Err("The package exceeds the configured size limit".into());
+    }
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(error)?;
+    read_digest(&mut input, Some(&mut output), limit, cancel)
+}
+
+fn digest_file(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
+    let (sha256, _) = read_digest(
+        &mut File::open(path).map_err(error)?,
+        None,
+        MAX_EXTRACTED,
+        cancel,
+    )?;
+    Ok(sha256)
+}
+
+fn read_digest(
+    input: &mut impl Read,
+    mut output: Option<&mut dyn Write>,
+    limit: u64,
+    cancel: &AtomicBool,
+) -> Result<(String, u64), String> {
+    let mut buffer = vec![0u8; 128 * 1024];
+    let mut hash = Sha256::new();
+    let mut total = 0;
+    loop {
+        check_cancel(cancel)?;
+        let read = input.read(&mut buffer).map_err(error)?;
+        if read == 0 {
+            return Ok((hex::encode_upper(hash.finalize()), total));
+        }
+        if read as u64 > limit - total {
+            return Err("The package exceeds the configured size limit".into());
+        }
+        total += read as u64;
+        hash.update(&buffer[..read]);
+        if let Some(file) = &mut output {
+            file.write_all(&buffer[..read]).map_err(error)?;
+        }
+    }
+}
+
+fn check_component(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.encode_utf16().count() > 255
+        || name.ends_with(['.', ' '])
+        || name
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        return Err("Unsafe Windows file name in package".into());
+    }
+    let device = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        device.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        device.strip_prefix(prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "0" | "1"
+                    | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
+    }) {
+        return Err("Reserved Windows device name in package".into());
+    }
+    Ok(())
+}
+
+fn checked_relative(name: &str) -> Result<PathBuf, String> {
+    let mut path = PathBuf::new();
+    for part in name.split(['/', '\\']) {
+        check_component(part)?;
+        path.push(part);
+    }
+    if name.encode_utf16().count() >= 260 {
+        return Err("The package path is too long".into());
+    }
+    Ok(path)
+}
+
+fn extension(path: &Path, kind: &str) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case(kind))
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        Err("Операция отменена.".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn error(error: impl std::fmt::Display) -> String {
+    error.to_string()
+}
