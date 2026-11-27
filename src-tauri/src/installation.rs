@@ -512,6 +512,9 @@ fn backup_hashes(
 }
 
 #[cfg(test)]
+mod binding_sandbox;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

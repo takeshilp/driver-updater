@@ -24,3 +24,6 @@ p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 windows-core = "0.62.2"
 tauri-plugin-opener = "2"
 getrandom = "0.4"
+
+[dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_WindowsProgramming"] }

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Build', 'Test', 'Run', 'Check', 'Publish')]
+    [ValidateSet('Build', 'Test', 'Run', 'Check', 'Publish', 'TestBinding')]
     [string]$Action = 'Build'
 )
 
@@ -33,6 +33,15 @@ try {
     switch ($Action) {
         'Build' { cargo build --locked --manifest-path $manifest }
         'Test' { cargo test --locked --manifest-path $manifest }
+        'TestBinding' {
+            $artifacts = cargo test --locked --manifest-path $manifest --no-run --message-format=json
+            if ($LASTEXITCODE -ne 0) { throw 'Rust sandbox test build failed.' }
+            $binary = ($artifacts | ConvertFrom-Json | Where-Object {
+                $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'driver-updater' -and $_.profile.test
+            }).executable
+            if (-not $binary -or @($binary).Count -ne 1) { throw 'Rust sandbox test executable was not found.' }
+            & (Join-Path $PSScriptRoot 'tests/Invoke-SandboxBinding.ps1') -Binary $binary -LocalState $local
+        }
         'Run' { cargo run --locked --manifest-path $manifest }
         'Check' { cargo check --locked --manifest-path $manifest }
         'Publish' {
