@@ -191,6 +191,7 @@ input[type="search"] { padding-left: 38px; }
 }
 .plan-form + .status:not(:empty) { margin-top: 8px; }
 .plan-result:not(:empty) { margin-top: 10px; }
+.plan-result .status:not(:empty) { margin: 6px 0; }
 .plan-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .plan-blockers { margin: 0; padding-left: 19px; }
 .plan-blockers li + li { margin-top: 4px; }

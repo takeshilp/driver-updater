@@ -3,7 +3,7 @@ use crate::packages::{DeviceMatch, DriverReport, PackageReport};
 use serde::Serialize;
 use std::fs::File;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::SetupGetInfDriverStoreLocationW;
 
@@ -12,9 +12,9 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::SetupGetInfDriverS
 pub struct InstallationPreview {
     device_name: String,
     instance_id: String,
-    current_inf: Option<String>,
+    pub current_inf: Option<String>,
     current_provider: Option<String>,
-    current_version: Option<String>,
+    pub current_version: Option<String>,
     proposed_inf: String,
     proposed_provider: Option<String>,
     proposed_version: Option<String>,
@@ -156,6 +156,10 @@ fn rollback_state(
 }
 
 fn oem_source_is_readable(published_name: &str) -> bool {
+    oem_source(published_name).is_some()
+}
+
+fn oem_source(published_name: &str) -> Option<PathBuf> {
     let name: Vec<_> = published_name.encode_utf16().chain(Some(0)).collect();
     let mut path = [0u16; 260];
     let success = unsafe {
@@ -169,14 +173,162 @@ fn oem_source_is_readable(published_name: &str) -> bool {
         )
     };
     if success == 0 {
-        return false;
+        return None;
     }
     let Some(end) = path.iter().position(|item| *item == 0) else {
-        return false;
+        return None;
     };
     let path = PathBuf::from(std::ffi::OsString::from_wide(&path[..end]));
-    path.is_absolute()
-        && File::open(path).is_ok_and(|file| file.metadata().is_ok_and(|info| info.is_file()))
+    (path.is_absolute()
+        && File::open(&path).is_ok_and(|file| file.metadata().is_ok_and(|info| info.is_file())))
+    .then_some(path)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriverBackup {
+    directory: String,
+    published_inf: String,
+    sha256: String,
+    file_count: usize,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub fn backup_current(
+    work: &Path,
+    instance_id: &str,
+    expected_inf: &str,
+    expected_version: &str,
+) -> Result<DriverBackup, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let inventory = crate::inventory::scan()?;
+    let device = current_binding(&inventory, instance_id, expected_inf, expected_version)?;
+    if rollback_state(Some(expected_inf), |_| true) != "source_available" {
+        return Err("Для копии требуется установленный пакет OEM.".into());
+    }
+    let source =
+        oem_source(expected_inf).ok_or("Исходный пакет OEM недоступен в хранилище Windows.")?;
+    let source_folder = source
+        .parent()
+        .ok_or("Не удалось определить папку драйвера.")?;
+    let name = source
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or("Не удалось определить имя INF.")?;
+    let root = crate::packages::work_directory(&work.join("backups"))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".pending-")
+        .tempdir_in(&root)
+        .map_err(backup_io)?;
+    let files = staging.path().join("package");
+    std::fs::create_dir(&files).map_err(backup_io)?;
+
+    let report = crate::packages::inspect(&source, &work.join("packages"), &inventory)?;
+    let driver = report
+        .drivers
+        .first()
+        .ok_or("В источнике отсутствует пакет драйвера.")?;
+    if !driver.files_verified
+        || !driver.issues.is_empty()
+        || parse_version(expected_version).is_none()
+        || parse_version(expected_version)
+            != driver.driver_version.as_deref().and_then(parse_version)
+        || !driver
+            .class_guid
+            .as_deref()
+            .is_some_and(|id| same_class(id, &device.class_guid))
+        || !driver.candidates.iter().any(|candidate| {
+            candidate.match_kind == "hardware"
+                && candidate.instance_id.eq_ignore_ascii_case(instance_id)
+        })
+    {
+        return Err("Пакет текущего драйвера не прошёл проверку файлов, класса, аппаратного ID или версии. Копия не сохранена.".into());
+    }
+
+    crate::packages::copy_backup_files(source_folder, &files, driver)?;
+    let after = crate::inventory::scan()?;
+    let now = current_binding(&after, instance_id, expected_inf, expected_version)?;
+    if !same_class(&now.class_guid, &device.class_guid)
+        || now.hardware_ids != device.hardware_ids
+        || now.driver_provider != device.driver_provider
+        || oem_source(expected_inf).as_ref() != Some(&source)
+    {
+        return Err(
+            "Привязка драйвера изменилась во время копирования. Копия не сохранена.".into(),
+        );
+    }
+
+    let created_at = chrono::Utc::now();
+    let manifest = serde_json::to_vec_pretty(&serde_json::json!({
+        "schemaVersion": 1,
+        "createdAt": created_at,
+        "instanceId": device.instance_id,
+        "classGuid": device.class_guid,
+        "hardwareIds": device.hardware_ids,
+        "publishedInf": expected_inf,
+        "driverVersion": expected_version,
+        "driverProvider": device.driver_provider,
+        "inf": name,
+        "catalog": driver.catalog_name,
+        "files": driver.files,
+    }))
+    .map_err(backup_io)?;
+    let hash = hex::encode_upper(Sha256::digest(&manifest));
+    let mut saved = File::create(staging.path().join("manifest.json")).map_err(backup_io)?;
+    saved.write_all(&manifest).map_err(backup_io)?;
+    saved.sync_all().map_err(backup_io)?;
+    drop(saved);
+
+    let id = staging
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(".pending-"))
+        .ok_or("Не удалось назначить имя резервной копии.")?;
+    let destination = root.join(format!("backup-{id}"));
+    std::fs::rename(staging.path(), &destination).map_err(backup_io)?;
+    Ok(DriverBackup {
+        directory: destination.display().to_string(),
+        published_inf: expected_inf.to_owned(),
+        sha256: hash,
+        file_count: driver.files.len(),
+        created_at,
+    })
+}
+
+fn current_binding<'a>(
+    snapshot: &'a crate::inventory::InventorySnapshot,
+    instance_id: &str,
+    expected_inf: &str,
+    expected_version: &str,
+) -> Result<&'a Device, String> {
+    snapshot
+        .devices
+        .iter()
+        .find(|device| {
+            device.is_present
+                && device.instance_id.eq_ignore_ascii_case(instance_id)
+                && device
+                    .driver_inf_path
+                    .as_deref()
+                    .is_some_and(|inf| inf.eq_ignore_ascii_case(expected_inf))
+                && device.driver_version.as_deref() == Some(expected_version)
+        })
+        .ok_or_else(|| "Текущий драйвер устройства изменился. Откройте план повторно.".into())
+}
+
+fn same_class(left: &str, right: &str) -> bool {
+    present_class_guid(left)
+        && present_class_guid(right)
+        && left
+            .trim_matches(['{', '}'])
+            .eq_ignore_ascii_case(right.trim_matches(['{', '}']))
+}
+
+fn backup_io(error: impl std::fmt::Display) -> String {
+    format!("Не удалось сохранить резервную копию ({error}).")
 }
 
 #[cfg(test)]
@@ -275,5 +427,75 @@ DriverVer=01/02/2025,12.34.56.78
         assert!(plan.blockers.contains(&"package_unverified"));
         assert!(plan.blockers.contains(&"lab_only"));
         assert!(!plan.blockers.contains(&"class_mismatch"));
+    }
+
+    #[test]
+    #[ignore = "requires a locally installed OEM package with a supported CAT/INF layout"]
+    fn saves_an_installed_oem_package_without_changing_the_device() {
+        let inventory = crate::inventory::scan().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let mut errors = Vec::new();
+        for device in inventory.devices.iter().filter(|device| device.is_present) {
+            let (Some(inf), Some(version)) = (&device.driver_inf_path, &device.driver_version)
+            else {
+                continue;
+            };
+            if rollback_state(Some(inf), oem_source_is_readable) != "source_available" {
+                continue;
+            }
+            match backup_current(work.path(), &device.instance_id, inf, version) {
+                Ok(saved) => {
+                    use sha2::{Digest, Sha256};
+                    let path = PathBuf::from(saved.directory);
+                    let manifest = std::fs::read(path.join("manifest.json")).unwrap();
+                    assert_eq!(hex::encode_upper(Sha256::digest(&manifest)), saved.sha256);
+                    let record: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+                    assert_eq!(record["publishedInf"], inf.as_str());
+                    assert_eq!(record["instanceId"], device.instance_id.as_str());
+                    assert_eq!(record["files"].as_array().unwrap().len(), saved.file_count);
+                    for file in record["files"].as_array().unwrap() {
+                        let contents = std::fs::read(
+                            path.join("package").join(file["path"].as_str().unwrap()),
+                        )
+                        .unwrap();
+                        assert_eq!(file["sha256"], hex::encode_upper(Sha256::digest(contents)));
+                    }
+                    assert!(
+                        !std::fs::read_dir(work.path().join("backups"))
+                            .unwrap()
+                            .filter_map(Result::ok)
+                            .any(|item| item
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with(".pending-"))
+                    );
+                    let copied_inf = path.join("package").join(record["inf"].as_str().unwrap());
+                    let rechecked =
+                        crate::packages::inspect(&copied_inf, work.path(), &inventory).unwrap();
+                    assert!(rechecked.drivers[0].files_verified);
+                    assert!(
+                        backup_current(work.path(), &device.instance_id, inf, "0.0.0.0").is_err()
+                    );
+                    assert_eq!(
+                        std::fs::read_dir(work.path().join("backups"))
+                            .unwrap()
+                            .count(),
+                        1
+                    );
+                    println!(
+                        "Verified {} files in backup of {} ({})",
+                        saved.file_count, inf, device.class_name
+                    );
+                    return;
+                }
+                Err(error) => {
+                    errors.push(format!("{inf}: {error}"));
+                    if errors.len() == 20 {
+                        break;
+                    }
+                }
+            }
+        }
+        panic!("No supported existing OEM package: {errors:?}");
     }
 }

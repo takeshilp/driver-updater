@@ -387,7 +387,7 @@ fn checked_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
     }
 }
 
-fn work_directory(work: &Path) -> Result<PathBuf, String> {
+pub(crate) fn work_directory(work: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(work).map_err(error)?;
     checked_metadata(work)?;
     fs::canonicalize(work).map_err(error)
@@ -409,6 +409,43 @@ fn copy_file(
         .open(target)
         .map_err(error)?;
     read_digest(&mut input, Some(&mut output), limit, cancel)
+}
+
+pub fn copy_backup_files(
+    source: &Path,
+    target: &Path,
+    driver: &DriverReport,
+) -> Result<(), String> {
+    if !driver.files_verified
+        || !driver.issues.is_empty()
+        || driver.files.len() != driver.file_count + 1
+    {
+        return Err("Состав пакета не подтверждён каталогом.".into());
+    }
+    let mut remaining = MAX_DIRECT_PAYLOAD;
+    let cancel = AtomicBool::new(false);
+    for evidence in &driver.files {
+        let relative = checked_relative(&evidence.path)?;
+        if !regular_file_within(source, &relative)? {
+            return Err("Файл текущего пакета исчез из хранилища Windows.".into());
+        }
+        let destination = target.join(&relative);
+        fs::create_dir_all(destination.parent().ok_or("Некорректный путь копии.")?)
+            .map_err(error)?;
+        let (hash, length) = copy_file(&source.join(&relative), &destination, remaining, &cancel)?;
+        if hash != evidence.sha256 || digest_file(&destination, &cancel)? != evidence.sha256 {
+            return Err("Файл пакета изменился во время создания копии.".into());
+        }
+
+        OpenOptions::new()
+            .write(true)
+            .open(&destination)
+            .map_err(error)?
+            .sync_all()
+            .map_err(error)?;
+        remaining -= length;
+    }
+    Ok(())
 }
 
 fn digest_file(path: &Path, cancel: &AtomicBool) -> Result<String, String> {

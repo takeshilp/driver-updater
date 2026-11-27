@@ -328,6 +328,7 @@ function appendInstallationPlan(parent, report, driver, matches) {
   planControls = controls;
   updatePlanActions();
   select.addEventListener("change", () => {
+    controls.backup = null;
     output.replaceChildren();
     setStatus("plan-status", "");
   });
@@ -336,13 +337,15 @@ function appendInstallationPlan(parent, report, driver, matches) {
     if (!select.value || planControls !== controls) return;
     const instanceId = select.value;
     operation(async () => {
+      controls.backup = null;
       output.replaceChildren();
       setStatus("plan-status", "Подготовка плана…", "busy");
-      const plan = await invoke("preview_installation", {
+      const selection = {
         packageSha256: report.sha256, infPath: driver.infPath, instanceId
-      });
+      };
+      const plan = await invoke("preview_installation", selection);
       if (planControls !== controls || select.value !== instanceId) return;
-      renderInstallationPlan(output, plan);
+      renderInstallationPlan(controls, plan, selection);
       setStatus("plan-status", "План сформирован. Это предпросмотр.", "ok");
     }, error => {
       if (planControls === controls && select.value === instanceId) {
@@ -352,7 +355,8 @@ function appendInstallationPlan(parent, report, driver, matches) {
   });
 }
 
-function renderInstallationPlan(output, plan) {
+function renderInstallationPlan(controls, plan, selection) {
+  const { output } = controls;
   const comparison = element("div", "plan-comparison");
   appendFields(detailGroup(comparison, "Текущий драйвер"), [
     ["INF", plan.currentInf], ["Поставщик", plan.currentProvider], ["Версия", plan.currentVersion]
@@ -370,12 +374,64 @@ function renderInstallationPlan(output, plan) {
     ["Сверка с CAT", plan.filesVerified ? "Подтверждена" : "Не подтверждена"],
     ["Источник для отката", rollbackLabels[plan.rollbackState] ?? "Не определён"]
   ]);
+  let missingBackup;
   if (plan.blockers?.length) {
     const section = detailGroup(output, "Что мешает установке");
     const list = element("ul", "plan-blockers");
-    for (const code of plan.blockers) list.append(element("li", "", blockerLabels[code] ?? String(code)));
+    for (const code of plan.blockers) {
+      const item = element("li", "", blockerLabels[code] ?? String(code));
+      if (code === "backup_not_created") missingBackup = item;
+      list.append(item);
+    }
     section.append(list);
   }
+
+  if (plan.rollbackState === "source_available" && plan.currentVersion?.trim() && plan.currentInf?.trim()) {
+    const args = { ...selection, currentInf: plan.currentInf, currentVersion: plan.currentVersion };
+    appendDriverBackup(controls, args, missingBackup);
+  }
+}
+
+function appendDriverBackup(controls, args, missingBackup) {
+  const section = detailGroup(controls.output, "Резервная копия текущего драйвера");
+  const button = element("button", "button", "Создать резервную копию");
+  button.type = "button";
+  const status = element("p", "status");
+  status.id = "backup-status";
+  status.setAttribute("role", "status");
+  section.append(button, status);
+  controls.backup = button;
+  updatePlanActions();
+
+  const isCurrent = () =>
+    planControls === controls && controls.backup === button && controls.select.value === args.instanceId;
+  button.addEventListener("click", () => {
+    if (!isCurrent()) return;
+    operation(async () => {
+      setStatus("backup-status", "Создание и проверка резервной копии…", "busy");
+      const backup = await invoke("create_driver_backup", args);
+      if (!isCurrent()) return;
+
+      button.hidden = true;
+      controls.backup = null;
+      if (missingBackup) {
+        const blockers = missingBackup.parentElement;
+        missingBackup.remove();
+        if (!blockers.childElementCount) blockers.parentElement.remove();
+      }
+      const date = new Date(backup.createdAt);
+      setStatus("backup-status", "Копия создана и проверена. Проверка восстановления остаётся отдельным шагом.", "ok");
+      appendFields(section, [
+        ["Папка резервной копии", backup.directory], ["Текущий INF", backup.publishedInf],
+        ["Проверено файлов", numberFormat.format(backup.fileCount)], ["SHA-256 манифеста", backup.sha256],
+        ["Создана", Number.isNaN(date.getTime()) ? null : timeFormat.format(date)]
+      ]);
+    }, error => {
+      if (isCurrent()) {
+        setStatus("backup-status", parts(" ", "Не удалось создать резервную копию.", errorDetails(error)), "error");
+      }
+    });
+  });
 }
 
 const packageResults = resultList("package", driver => ({
@@ -417,6 +473,7 @@ function updatePlanActions() {
   if (!planControls) return;
   planControls.select.disabled = busy;
   planControls.submit.disabled = busy;
+  if (planControls.backup) planControls.backup.disabled = busy;
 }
 
 function updateActions() {

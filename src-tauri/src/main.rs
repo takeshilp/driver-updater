@@ -271,6 +271,32 @@ async fn preview_installation(
     Ok(preview)
 }
 
+#[tauri::command]
+async fn create_driver_backup(
+    state: State<'_, AppState>,
+    package_sha256: String,
+    inf_path: String,
+    instance_id: String,
+    current_inf: String,
+    current_version: String,
+) -> AppResult<installation::DriverBackup> {
+    let plan =
+        preview_installation(state.clone(), package_sha256, inf_path, instance_id.clone()).await?;
+    if !plan
+        .current_inf
+        .as_deref()
+        .is_some_and(|inf| inf.eq_ignore_ascii_case(&current_inf))
+        || plan.current_version.as_deref() != Some(&current_version)
+    {
+        return Err("Текущий драйвер изменился. Откройте план повторно.".into());
+    }
+    let work = state.work.clone();
+    blocking(move || {
+        installation::backup_current(&work, &instance_id, &current_inf, &current_version)
+    })
+    .await
+}
+
 fn main() {
     let portable_root = self_update::root();
     if portable_root
@@ -330,7 +356,8 @@ fn main() {
             open_catalog,
             inspect_package,
             cancel_package,
-            preview_installation
+            preview_installation,
+            create_driver_backup
         ])
         .run(tauri::generate_context!())
         .expect("Driver Updater failed to start");
