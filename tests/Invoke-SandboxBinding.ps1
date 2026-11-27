@@ -57,6 +57,6 @@ try {
     }
 } finally {
     Get-CimInstance Win32_Process -Filter "Name = 'WindowsSandboxRemoteSession.exe'" | Where-Object {
-        $_.CommandLine.TrimEnd('"').EndsWith($config, [StringComparison]::OrdinalIgnoreCase)
+        $_.CommandLine -and $_.CommandLine.TrimEnd().TrimEnd('"').EndsWith($config, [StringComparison]::OrdinalIgnoreCase)
     } | ForEach-Object { Stop-Process -Id $_.ProcessId -ErrorAction SilentlyContinue }
 }
