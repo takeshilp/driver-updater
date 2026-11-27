@@ -25,6 +25,9 @@ pub struct WindowsUpdateResult {
 #[serde(rename_all = "camelCase")]
 pub struct DriverCandidate {
     pub source: DriverCandidateSource,
+    pub key: Option<String>,
+    pub update_id: Option<String>,
+    pub packages: Vec<UpdatePackage>,
     pub title: String,
     pub provider: Option<String>,
     pub version: Option<String>,
@@ -32,6 +35,13 @@ pub struct DriverCandidate {
     pub driver_class: Option<String>,
     pub is_optional: Option<bool>,
     pub matches: Vec<DriverCandidateMatch>,
+}
+
+#[derive(Serialize)]
+pub struct UpdatePackage {
+    pub name: String,
+    #[serde(skip)]
+    pub url: reqwest::Url,
 }
 
 #[derive(Serialize)]
@@ -223,7 +233,7 @@ fn read_update(
             Some(driver) => optional(driver.BrowseOnly())?.map(|value| value.as_bool()),
             None => None,
         };
-        let matches = snapshot
+        let matches: Vec<_> = snapshot
             .devices
             .iter()
             .filter_map(|device| {
@@ -233,8 +243,23 @@ fn read_update(
             })
             .collect();
 
+        let identity = update.Identity().ok().and_then(|identity| {
+            let id = identity.UpdateID().ok()?.to_string().to_ascii_lowercase();
+            let revision = identity.RevisionNumber().ok()?;
+            valid_update_id(&id).then_some((id, revision))
+        });
+        let packages = if identity.is_some() && !matches.is_empty() {
+            update_packages(update)
+        } else {
+            Vec::new()
+        };
         Ok(Some(DriverCandidate {
             source: DriverCandidateSource::WindowsUpdate,
+            key: identity
+                .as_ref()
+                .map(|(id, revision)| format!("{id}:{revision}")),
+            update_id: identity.map(|(id, _)| id),
+            packages,
             title: update.Title()?.to_string(),
             provider: optional_text(driver.DriverProvider())?,
             // Windows Update reports the date, while the numeric version comes from the INF.
@@ -245,6 +270,57 @@ fn read_update(
             matches,
         }))
     }
+}
+
+fn valid_update_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+fn update_packages(update: &IUpdate) -> Vec<UpdatePackage> {
+    let mut packages = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut updates = vec![update.clone()];
+    if let Ok(children) = unsafe { update.BundledUpdates() } {
+        for index in 0..unsafe { children.Count() }.unwrap_or_default().min(32) {
+            if let Ok(child) = unsafe { children.get_Item(index) } {
+                updates.push(child);
+            }
+        }
+    }
+    for update in updates {
+        let Ok(contents) = (unsafe { update.DownloadContents() }) else {
+            continue;
+        };
+        for index in 0..unsafe { contents.Count() }.unwrap_or_default().min(32) {
+            let Ok(item) = (unsafe { contents.get_Item(index) }) else {
+                continue;
+            };
+            if item
+                .cast::<IUpdateDownloadContent2>()
+                .ok()
+                .and_then(|item| unsafe { item.IsDeltaCompressedContent() }.ok())
+                .is_some_and(|value| value.as_bool())
+            {
+                continue;
+            }
+            let Ok(value) = (unsafe { item.DownloadUrl() }) else {
+                continue;
+            };
+            if let Some((name, url)) = crate::packages::windows_update_package(&value.to_string()) {
+                if visited.insert(url.clone()) {
+                    packages.push(UpdatePackage { name, url });
+                }
+            }
+        }
+    }
+    packages
 }
 
 fn optional<T>(value: windows::core::Result<T>) -> windows::core::Result<Option<T>> {

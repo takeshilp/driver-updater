@@ -356,7 +356,7 @@ struct BackupManifest {
 #[serde(rename_all = "camelCase")]
 pub struct VerifiedBackup {
     published_inf: String,
-    driver_version: String,
+    pub(crate) driver_version: String,
     file_count: usize,
     sha256: String,
     original_hash_checked: bool,
@@ -645,6 +645,7 @@ fn backup_hashes(
 #[cfg(test)]
 mod binding_sandbox;
 
+pub(crate) mod history;
 mod recovery;
 pub(crate) mod restore_process;
 

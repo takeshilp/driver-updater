@@ -190,6 +190,10 @@ pub fn download_and_inspect_cancellable(
     download::download_and_inspect(url, work, snapshot, cancel)
 }
 
+pub(crate) fn windows_update_package(input: &str) -> Option<(String, reqwest::Url)> {
+    download::windows_update_package(input)
+}
+
 fn inspect_inf(
     path: &Path,
     content: &Path,

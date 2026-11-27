@@ -26,6 +26,7 @@ struct AppState {
 struct CheckedView {
     snapshot: Option<Arc<inventory::InventorySnapshot>>,
     package: Option<Arc<packages::PackageReport>>,
+    updates: Option<Arc<updates::WindowsUpdateResult>>,
 }
 
 type AppResult<T> = Result<T, String>;
@@ -58,7 +59,7 @@ async fn scan_inventory(
     let snapshot = Arc::new(blocking(inventory::scan).await?);
     *state.view.lock().map_err(|error| error.to_string())? = CheckedView {
         snapshot: Some(snapshot.clone()),
-        package: None,
+        ..Default::default()
     };
     Ok(snapshot)
 }
@@ -82,7 +83,9 @@ async fn save_report(state: State<'_, AppState>) -> AppResult<Option<String>> {
 }
 
 #[tauri::command]
-async fn search_updates(state: State<'_, AppState>) -> AppResult<updates::WindowsUpdateResult> {
+async fn search_updates(
+    state: State<'_, AppState>,
+) -> AppResult<Arc<updates::WindowsUpdateResult>> {
     let snapshot = state.snapshot()?;
     let token = Arc::new(AtomicBool::new(false));
     {
@@ -95,12 +98,27 @@ async fn search_updates(state: State<'_, AppState>) -> AppResult<updates::Window
         }
         *active = Some(token.clone());
     }
-    let result = blocking(move || updates::search_cancellable(&snapshot, &token)).await;
+    let checked_snapshot = snapshot.clone();
+    let worker_token = token.clone();
+    let result = blocking(move || updates::search_cancellable(&snapshot, &worker_token)).await;
     *state
         .update_cancel
         .lock()
         .map_err(|error| error.to_string())? = None;
-    result
+    let result = Arc::new(result?);
+    if token.load(Ordering::Relaxed) {
+        return Err("Поиск обновлений отменён.".into());
+    }
+    let mut view = state.view.lock().map_err(|error| error.to_string())?;
+    if !view
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &checked_snapshot))
+    {
+        return Err("Список устройств изменился. Запустите поиск повторно.".into());
+    }
+    view.updates = Some(result.clone());
+    Ok(result)
 }
 
 #[tauri::command]
@@ -138,6 +156,46 @@ fn open_catalog(
         .map_err(|error| error.to_string())
 }
 
+fn find_update<'a>(view: &'a CheckedView, key: &str) -> AppResult<&'a updates::DriverCandidate> {
+    view.updates
+        .as_ref()
+        .and_then(|result| {
+            result
+                .candidates
+                .iter()
+                .find(|candidate| candidate.key.as_deref() == Some(key))
+        })
+        .ok_or_else(|| "Запустите поиск Windows Update повторно.".into())
+}
+
+#[tauri::command]
+fn open_update_catalog(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    key: String,
+) -> AppResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let view = state.view.lock().map_err(|error| error.to_string())?;
+    let id = find_update(&view, &key)?
+        .update_id
+        .as_deref()
+        .ok_or("Идентификатор обновления не найден.")?;
+    let mut url =
+        reqwest::Url::parse("https://www.catalog.update.microsoft.com/ScopedViewInline.aspx")
+            .map_err(|error| error.to_string())?;
+    url.query_pairs_mut().append_pair("updateid", id);
+    drop(view);
+    app.opener()
+        .open_url(url.to_string(), None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct UpdateDownload {
+    key: String,
+    index: usize,
+}
+
 #[tauri::command]
 fn cancel_package(state: State<'_, AppState>) -> AppResult<()> {
     if let Some(token) = state
@@ -156,8 +214,34 @@ async fn inspect_package(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     url: Option<String>,
+    update: Option<UpdateDownload>,
 ) -> AppResult<Option<Arc<packages::PackageReport>>> {
-    let snapshot = state.snapshot()?;
+    let (snapshot, linked) = {
+        let view = state.view.lock().map_err(|error| error.to_string())?;
+        let snapshot = view
+            .snapshot
+            .clone()
+            .ok_or("Сначала просканируйте устройства.")?;
+        let linked = update
+            .map(|selection| {
+                if url.is_some() {
+                    return Err("Выберите один источник пакета.".to_owned());
+                }
+                let candidate = find_update(&view, &selection.key)?;
+                let package = candidate
+                    .packages
+                    .get(selection.index)
+                    .ok_or("Ссылка на пакет больше недоступна.")?;
+                let targets: std::collections::HashSet<_> = candidate
+                    .matches
+                    .iter()
+                    .map(|target| target.instance_id.to_ascii_uppercase())
+                    .collect();
+                Ok((package.url.clone(), targets))
+            })
+            .transpose()?;
+        (snapshot, linked)
+    };
     let work = state.work.join("packages");
     let token = Arc::new(AtomicBool::new(false));
     {
@@ -174,6 +258,22 @@ async fn inspect_package(
     let worker_cancel = token.clone();
     let result = blocking(move || {
         let token = worker_cancel;
+        if let Some((url, targets)) = linked {
+            let mut package =
+                packages::download_and_inspect_cancellable(url.as_str(), &work, &snapshot, &token)?;
+            for driver in &mut package.drivers {
+                driver
+                    .candidates
+                    .retain(|match_| targets.contains(&match_.instance_id.to_ascii_uppercase()));
+            }
+            package.drivers.sort_by_key(|driver| {
+                !driver
+                    .candidates
+                    .iter()
+                    .any(|match_| match_.match_kind == "hardware")
+            });
+            return Ok(Some(package));
+        }
         if let Some(url) = url {
             return packages::download_and_inspect_cancellable(&url, &work, &snapshot, &token)
                 .map(Some);
@@ -333,7 +433,7 @@ async fn restore_driver_backup(
     instance_id: String,
     current_inf: String,
     current_version: String,
-) -> AppResult<installation::restore_process::RestoreOutcome> {
+) -> AppResult<installation::history::ChangeResult> {
     installation::current_binding(
         state.snapshot()?.as_ref(),
         &instance_id,
@@ -347,7 +447,7 @@ async fn restore_driver_backup(
         if !verified.restore_supported {
             return Err("Для восстановления нужна сохранённая контрольная сумма.".into());
         }
-        installation::restore_process::RestoreRequest {
+        let request = installation::restore_process::RestoreRequest {
             work,
             directory,
             sha256: expected_sha256,
@@ -355,8 +455,12 @@ async fn restore_driver_backup(
             instance_id,
             current_inf,
             current_version,
-        }
-        .launch()
+        };
+        installation::history::launch(
+            request,
+            installation::history::DriverAction::Restore,
+            verified.driver_version,
+        )
     })
     .await
 }
@@ -377,7 +481,7 @@ struct InstallationRequest {
 async fn apply_driver_update(
     state: State<'_, AppState>,
     selection: InstallationRequest,
-) -> AppResult<installation::restore_process::RestoreOutcome> {
+) -> AppResult<installation::history::ChangeResult> {
     let plan = preview_installation(
         state.clone(),
         selection.package_sha256.clone(),
@@ -416,7 +520,11 @@ async fn apply_driver_update(
             path: package.driver_source(driver)?,
             fingerprint: installation::package_fingerprint(driver)?,
         };
-        let outcome = installation::restore_process::RestoreRequest {
+        let selected_version = driver
+            .driver_version
+            .clone()
+            .ok_or("Версия драйвера неизвестна.")?;
+        let request = installation::restore_process::RestoreRequest {
             work,
             directory: selection.backup_directory,
             sha256: selection.backup_sha256,
@@ -424,12 +532,25 @@ async fn apply_driver_update(
             current_inf: selection.current_inf,
             current_version: selection.current_version,
             update: Some(update),
-        }
-        .launch();
+        };
+        let outcome = installation::history::launch(
+            request,
+            installation::history::DriverAction::Update,
+            selected_version,
+        );
         drop(package);
         outcome
     })
     .await
+}
+
+#[tauri::command]
+async fn list_driver_changes(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> AppResult<Vec<installation::history::DriverChange>> {
+    let work = state.work.clone();
+    blocking(move || installation::history::list(&work, &instance_id)).await
 }
 
 fn main() {
@@ -492,6 +613,7 @@ fn main() {
             search_updates,
             cancel_search,
             open_catalog,
+            open_update_catalog,
             inspect_package,
             cancel_package,
             preview_installation,
@@ -499,7 +621,8 @@ fn main() {
             list_driver_backups,
             verify_driver_backup,
             restore_driver_backup,
-            apply_driver_update
+            apply_driver_update,
+            list_driver_changes
         ])
         .run(tauri::generate_context!())
         .expect("Driver Updater failed to start");

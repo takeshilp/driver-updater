@@ -54,7 +54,7 @@ pub(crate) struct UpdateSource {
     pub fingerprint: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RestoreOutcome {
     Applied,

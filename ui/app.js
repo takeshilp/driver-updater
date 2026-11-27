@@ -236,6 +236,7 @@ const deviceResults = resultList("device", device => ({
     ["Служба", device.service], ["GUID класса", device.classGuid]
   ]);
   appendBackupHistory(details, device);
+  appendDriverHistory(details, device.instanceId);
   appendFields(detailGroup(details, "Идентификаторы"), [
     ["Экземпляр устройства", device.instanceId], ["Родительский экземпляр", device.parentInstanceId],
     ["ИД оборудования", (device.hardwareIds ?? []).join("\n")],
@@ -247,7 +248,7 @@ function appendBackupHistory(parent, device) {
   const section = detailGroup(parent, "Резервные копии");
   const button = element("button", "button", "Показать сохранённые копии");
   button.type = "button";
-  button.dataset.backupAction = "";
+  button.dataset.driverAction = "";
   const status = element("p", "status");
   status.setAttribute("role", "status");
   const results = element("div");
@@ -277,6 +278,43 @@ function appendBackupHistory(parent, device) {
     }
   }, error => setBackupStatus(status,
     parts(" ", "Не удалось прочитать список резервных копий.", errorDetails(error)), "error")));
+}
+
+function appendDriverHistory(parent, instanceId) {
+  const section = detailGroup(parent, "История драйверов");
+  const show = element("button", "button", "Показать историю изменений");
+  show.type = "button";
+  show.dataset.driverAction = "";
+  show.disabled = busy;
+  const status = element("p", "status");
+  status.setAttribute("role", "status");
+  const results = element("div");
+  section.append(show, status, results);
+  const statusLabel = {
+    applied: ["Подтверждено Windows", "ok"],
+    restart_required: ["Требовалась перезагрузка", "warning"],
+    failed: ["Windows не подтвердила операцию", "error"]
+  };
+  show.addEventListener("click", () => operation(async () => {
+    setBackupStatus(status, "Чтение истории…", "busy");
+    results.replaceChildren();
+    const history = await invoke("list_driver_changes", { instanceId });
+    if (!section.isConnected) return;
+    setBackupStatus(status, history.length ? "" : "Для этого устройства пока нет записей.");
+    for (const entry of history) {
+      const item = element("div", "detail-item");
+      const [text, tone] = statusLabel[entry.outcome] ?? ["Результат неизвестен", "warning"];
+      const badge = element("p", "status", text);
+      badge.dataset.tone = tone;
+      appendFields(item, [
+        [entry.action === "restore" ? "Восстановление" : "Обновление", parts(" → ", entry.previousVersion, entry.selectedVersion)],
+        ["Когда", backupDate(entry.time)]
+      ]);
+      item.append(badge);
+      results.append(item);
+    }
+  }, error => setBackupStatus(status,
+    parts(" ", "Не удалось прочитать историю.", errorDetails(error)), "error")));
 }
 
 function backupDate(value) {
@@ -325,8 +363,55 @@ const updateResults = resultList("update", candidate => ({
   ];
   if (typeof candidate.isOptional === "boolean") fields.push(["Необязательное обновление", candidate.isOptional ? "Да" : "Нет"]);
   appendFields(details, fields);
+  appendUpdatePackage(details, candidate);
   appendMatches(details, candidate.matches ?? []);
 });
+
+function appendUpdatePackage(parent, candidate) {
+  if (!candidate.key) return;
+  const section = detailGroup(parent, "Пакет обновления");
+  if (candidate.packages?.length) {
+    const form = element("form", "plan-form");
+    let select;
+    if (candidate.packages.length > 1) {
+      const label = element("label", "label", "Файл пакета");
+      label.htmlFor = "update-package";
+      select = element("select", "plan-device");
+      select.id = "update-package";
+      select.dataset.updateAction = "";
+      for (const [index, item] of candidate.packages.entries()) {
+        const option = element("option", "", item.name);
+        option.value = String(index);
+        select.append(option);
+      }
+      form.append(label, select);
+    }
+    const prepare = element("button", "button primary", "Скачать и проверить пакет");
+    prepare.type = "submit";
+    prepare.dataset.updateAction = "";
+    prepare.disabled = busy;
+    form.append(prepare);
+    section.append(form);
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      if (busy || !section.isConnected) return;
+      selectTab(byId("packages-tab"), true);
+      inspectPackage(undefined, { key: candidate.key, index: Number(select?.value ?? 0) });
+    });
+  } else {
+    section.append(element("p", "label", "Windows Update не предоставил прямую ссылку на полный пакет."));
+  }
+
+  const catalog = element("button", "button", "Открыть в каталоге Microsoft");
+  catalog.type = "button";
+  catalog.dataset.updateAction = "";
+  catalog.disabled = busy;
+  catalog.addEventListener("click", () => operation(
+    () => invoke("open_update_catalog", { key: candidate.key }),
+    error => setStatus("update-status", parts(" ", "Не удалось открыть каталог Microsoft.", errorDetails(error)), "error")
+  ));
+  section.append(catalog);
+}
 
 function verifiedCounts(driver) {
   return numberFormat.format(driver.verifiedFiles ?? 0) + " из " + numberFormat.format(driver.fileCount ?? 0);
@@ -374,7 +459,6 @@ function appendInstallationPlan(parent, report, driver, matches) {
   planControls = controls;
   updatePlanActions();
   select.addEventListener("change", () => {
-    controls.backupAction = null;
     output.replaceChildren();
     setStatus("plan-status", "");
   });
@@ -383,7 +467,6 @@ function appendInstallationPlan(parent, report, driver, matches) {
     if (!select.value || planControls !== controls) return;
     const instanceId = select.value;
     operation(async () => {
-      controls.backupAction = null;
       output.replaceChildren();
       setStatus("plan-status", "Подготовка плана…", "busy");
       const selection = {
@@ -441,60 +524,82 @@ function renderInstallationPlan(controls, plan, selection) {
 
 function appendDriverBackup(controls, args, missingBackup, eligible) {
   const section = detailGroup(controls.output, "Резервная копия текущего драйвера");
-  const button = element("button", "button", "Создать резервную копию");
-  button.type = "button";
+  const create = element("button", "button", "Создать резервную копию");
+  create.type = "button";
+  create.dataset.driverAction = "";
+  const actions = element("div", "tools");
+  actions.append(create);
+  const reuse = eligible ? element("button", "button", "Использовать последнюю копию") : null;
+  if (reuse) {
+    reuse.type = "button";
+    reuse.dataset.driverAction = "";
+    actions.append(reuse);
+  }
   const status = element("p", "status");
-  status.id = "backup-status";
   status.setAttribute("role", "status");
-  section.append(button, status);
-  controls.backupAction = button;
+  const selectedBackup = element("div");
+  section.append(actions, status, selectedBackup);
   updatePlanActions();
 
   const isCurrent = () =>
-    planControls === controls && controls.backupAction === button && controls.select.value === args.instanceId;
-  button.addEventListener("click", () => {
+    planControls === controls && controls.select.value === args.instanceId && section.isConnected;
+  function showBackup(backup, message) {
     if (!isCurrent()) return;
-    operation(async () => {
-      setStatus("backup-status", "Создание и проверка резервной копии…", "busy");
-      const backup = await invoke("create_driver_backup", args);
-      if (!isCurrent()) return;
-
-      button.hidden = true;
-      if (missingBackup) {
-        const blockers = missingBackup.parentElement;
-        missingBackup.remove();
-        if (!blockers.childElementCount) blockers.parentElement.remove();
-      }
-      setStatus("backup-status", "Резервная копия сохранена.", "ok");
-      appendFields(section, [
-        ["Папка резервной копии", backup.directory], ["Текущий INF", backup.publishedInf],
-        ["Проверено файлов", numberFormat.format(backup.fileCount)], ["SHA-256 манифеста", backup.sha256],
-        ["Создана", backupDate(backup.createdAt)]
-      ]);
-      const verify = appendBackupVerification(section, {
-        directory: backup.directory, expectedSha256: backup.sha256, instanceId: args.instanceId
-      }, () => planControls === controls && controls.select.value === args.instanceId && section.isConnected,
-      null, (result, verification) => {
-        if (eligible && verification.restoreSupported) {
-          appendDriverChangeAction(result, { selection: {
-            ...args, backupDirectory: backup.directory, backupSha256: verification.sha256
-          } }, "apply_driver_update");
-        }
-      });
-      controls.backupAction = verify;
-      updatePlanActions();
-    }, error => {
-      if (isCurrent()) {
-        setStatus("backup-status", parts(" ", "Не удалось создать резервную копию.", errorDetails(error)), "error");
+    if (missingBackup?.isConnected) {
+      const blockers = missingBackup.parentElement;
+      missingBackup.remove();
+      if (!blockers.childElementCount) blockers.parentElement.remove();
+    }
+    setBackupStatus(status, message, "ok");
+    selectedBackup.replaceChildren();
+    appendFields(selectedBackup, [
+      ["Папка резервной копии", backup.directory], ["Текущий INF", backup.publishedInf],
+      ["Файлов", numberFormat.format(backup.fileCount)], ["SHA-256 манифеста", backup.sha256],
+      ["Создана", backupDate(backup.createdAt)]
+    ]);
+    appendBackupVerification(selectedBackup, {
+      directory: backup.directory, expectedSha256: backup.sha256, instanceId: args.instanceId
+    }, isCurrent, null, (result, verification) => {
+      if (eligible && verification.restoreSupported) {
+        appendDriverChangeAction(result, { selection: {
+          ...args, backupDirectory: backup.directory, backupSha256: verification.sha256
+        } }, "apply_driver_update");
       }
     });
-  });
+  }
+
+  create.addEventListener("click", () => operation(async () => {
+    if (!isCurrent()) return;
+    setBackupStatus(status, "Создание резервной копии…", "busy");
+    const backup = await invoke("create_driver_backup", args);
+    showBackup(backup, "Резервная копия сохранена.");
+  }, error => {
+    if (isCurrent()) setBackupStatus(status,
+      parts(" ", "Не удалось создать резервную копию.", errorDetails(error)), "error");
+  }));
+
+  reuse?.addEventListener("click", () => operation(async () => {
+    if (!isCurrent()) return;
+    setBackupStatus(status, "Поиск сохранённой копии…", "busy");
+    const backups = await invoke("list_driver_backups", { instanceId: args.instanceId });
+    if (!isCurrent()) return;
+    const matching = backups.find(backup => backup.sha256 && backup.driverVersion === args.currentVersion
+      && backup.publishedInf?.toLowerCase() === args.currentInf.toLowerCase());
+    if (!matching) {
+      setBackupStatus(status, "Подходящей сохранённой копии нет. Создайте новую копию.", "warning");
+      return;
+    }
+    showBackup(matching, "Сохранённая копия выбрана.");
+  }, error => {
+    if (isCurrent()) setBackupStatus(status,
+      parts(" ", "Не удалось найти сохранённую копию.", errorDetails(error)), "error");
+  }));
 }
 
 function appendBackupVerification(section, args, isCurrent, device, afterVerified) {
   const button = element("button", "button", "Проверить копию для отката");
   button.type = "button";
-  button.dataset.backupAction = "";
+  button.dataset.driverAction = "";
   button.disabled = busy;
   const status = element("p", "status");
   status.setAttribute("role", "status");
@@ -538,7 +643,7 @@ function appendDriverChangeAction(parent, args, command) {
   const update = command === "apply_driver_update";
   const button = element("button", "button primary", update ? "Установить обновление" : "Восстановить драйвер");
   button.type = "button";
-  button.dataset.backupAction = "";
+  button.dataset.driverAction = "";
   button.disabled = busy;
   const status = element("p", "status");
   status.setAttribute("role", "status");
@@ -547,9 +652,11 @@ function appendDriverChangeAction(parent, args, command) {
   button.addEventListener("click", async () => {
     if (!button.isConnected) return;
     let applied = false;
+    let historySaved = true;
     await operation(async () => {
       setBackupStatus(status, "Ожидание разрешения Windows и подтверждения…", "busy");
-      const outcome = await invoke(command, args);
+      const { outcome, historySaved: recorded } = await invoke(command, args);
+      historySaved = recorded;
       if (outcome === "applied") {
         applied = true;
       } else if (outcome === "restart_required") {
@@ -557,18 +664,18 @@ function appendDriverChangeAction(parent, args, command) {
         const message = update
           ? "Чтобы завершить установку обновления, перезагрузите Windows."
           : "Чтобы завершить восстановление, перезагрузите Windows.";
-        setBackupStatus(status, message, "warning");
+        setBackupStatus(status, parts(" ", message, recorded ? null : "Историю записать не удалось."), "warning");
         setStatus("inventory-status", message, "warning");
       } else if (outcome === "cancelled") {
         setBackupStatus(status, update ? "Установка обновления отменена." : "Восстановление отменено.");
       } else {
-        setBackupStatus(status, "Windows не подтвердила операцию. Подробности показаны в системном окне.", "error");
+        setBackupStatus(status, parts(" ", "Windows не подтвердила операцию. Подробности показаны в системном окне.", recorded ? null : "Историю записать не удалось."), "error");
       }
     }, error => setBackupStatus(status,
       parts(" ", update ? "Не удалось запустить установку." : "Не удалось запустить восстановление.", errorDetails(error)), "error"));
-    if (applied) scan(update
-      ? "Обновление установлено. Список устройств обновлён."
-      : "Драйвер восстановлен. Список устройств обновлён.");
+    if (applied) scan(parts(" ",
+      update ? "Обновление установлено. Список устройств обновлён." : "Драйвер восстановлен. Список устройств обновлён.",
+      historySaved ? null : "Историю записать не удалось."), historySaved ? "ok" : "warning");
   });
 }
 
@@ -611,8 +718,7 @@ function updatePlanActions() {
   if (!planControls) return;
   planControls.select.disabled = busy;
   planControls.submit.disabled = busy;
-  if (planControls.backupAction) planControls.backupAction.disabled = busy;
-  for (const button of planControls.output.querySelectorAll("[data-backup-action]")) {
+  for (const button of planControls.output.querySelectorAll("[data-driver-action]")) {
     button.disabled = busy;
   }
 }
@@ -623,8 +729,11 @@ function updateActions() {
     byId(id).disabled = busy || !inventory;
   }
   packageAddress.readOnly = busy;
-  for (const button of byId("device-details").querySelectorAll("[data-backup-action]")) {
+  for (const button of byId("device-details").querySelectorAll("[data-driver-action]")) {
     button.disabled = busy;
+  }
+  for (const control of byId("update-details").querySelectorAll("[data-update-action]")) {
+    control.disabled = busy;
   }
   updatePlanActions();
 }
@@ -657,7 +766,7 @@ function resetChecks() {
   setStatus("package-status", "");
 }
 
-function scan(message = "Сканирование завершено") {
+function scan(message = "Сканирование завершено", tone = "ok") {
   operation(async () => {
     const wasUninitialized = !inventory;
     setStatus("inventory-status", "Сканирование устройств…", "busy");
@@ -676,7 +785,7 @@ function scan(message = "Сканирование завершено") {
     }
     filterDevices();
     resetChecks();
-    setStatus("inventory-status", message, "ok");
+    setStatus("inventory-status", message, tone);
   }, error => {
     if (inventory) {
       setStatus("inventory-status", "Не удалось завершить сканирование. Показаны предыдущие результаты.", "error");
@@ -752,9 +861,9 @@ function openCatalog() {
     parts(" ", "Не удалось открыть каталог Microsoft.", errorDetails(error)), "error"));
 }
 
-function inspectPackage(url) {
+function inspectPackage(url, update) {
   if (!inventory) return;
-  const request = { url, started: false, cancelRequested: false };
+  const request = { url, update, started: false, cancelRequested: false };
   operation(async () => {
     pendingPackage = request;
     const status = byId("package-status");
@@ -763,8 +872,8 @@ function inspectPackage(url) {
     const cancel = byId("cancel-package");
     try {
       setStatus("package-status", "Выберите файл в открывшемся окне…", "busy");
-      if (url || !(await packageStartListener)) startPackageInspection(request);
-      const result = await invoke("inspect_package", { url });
+      if (url || update || !(await packageStartListener)) startPackageInspection(request);
+      const result = await invoke("inspect_package", { url, update });
       if (!result) {
         if (request.cancelRequested) setStatus("package-status", "Подготовка пакета отменена.");
         else setStatus("package-status", previousText, previousTone);
@@ -792,7 +901,7 @@ function startPackageInspection(request) {
   const cancel = byId("cancel-package");
   cancel.disabled = false;
   cancel.hidden = false;
-  setStatus("package-status", request.url ? "Загрузка и проверка пакета…" : "Проверка пакета…", "busy");
+  setStatus("package-status", (request.url || request.update) ? "Загрузка и проверка пакета…" : "Проверка пакета…", "busy");
 }
 
 async function cancelPackage() {

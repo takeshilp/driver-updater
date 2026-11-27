@@ -300,19 +300,43 @@ fn send(
 }
 
 fn official_https(url: &Url) -> bool {
+    safe_https(url)
+        && url
+            .domain()
+            .is_some_and(|host| VENDOR_HOSTS.contains(&host) || microsoft_host(host))
+}
+
+fn safe_https(url: &Url) -> bool {
     url.scheme() == "https"
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
-        && url.domain().is_some_and(|host| {
-            VENDOR_HOSTS.contains(&host)
-                || DOMAINS.iter().any(|domain| {
-                    host == *domain
-                        || host
-                            .strip_suffix(domain)
-                            .is_some_and(|prefix| prefix.ends_with('.'))
-                })
-        })
+}
+
+fn microsoft_host(host: &str) -> bool {
+    DOMAINS.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+pub(super) fn windows_update_package(input: &str) -> Option<(String, Url)> {
+    let mut url = Url::parse(input).ok()?;
+    if url.scheme() == "http" {
+        url.set_scheme("https").ok()?;
+    }
+    if !safe_https(&url) || !url.domain().is_some_and(microsoft_host) {
+        return None;
+    }
+    url.set_fragment(None);
+    let filename = url.path_segments()?.next_back()?.to_owned();
+    let extension = filename.rsplit_once('.')?.1;
+    if !extension.eq_ignore_ascii_case("cab") && !extension.eq_ignore_ascii_case("zip") {
+        return None;
+    }
+    Some((filename, url))
 }
 
 fn content_range(value: &str) -> Option<(u64, u64, u64)> {
@@ -368,6 +392,32 @@ fn remove_metadata(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_full_microsoft_archives_are_offered_from_windows_update() {
+        let (name, url) = windows_update_package(
+            "http://catalog.s.download.windowsupdate.com/path/Driver.CAB?token=x#ignored",
+        )
+        .unwrap();
+        assert_eq!(name, "Driver.CAB");
+        assert_eq!(
+            url.as_str(),
+            "https://catalog.s.download.windowsupdate.com/path/Driver.CAB?token=x"
+        );
+        for unsupported in [
+            "https://download.windowsupdate.com.example.com/driver.cab",
+            "https://download.windowsupdate.com:333/driver.cab",
+            "https://user@download.windowsupdate.com/driver.cab",
+            "https://download.windowsupdate.com/driver.psf",
+            "https://dl.dell.com/driver.zip",
+            "file:///path/driver.cab",
+        ] {
+            assert!(
+                windows_update_package(unsupported).is_none(),
+                "{unsupported}"
+            );
+        }
+    }
 
     #[test]
     fn download_hosts_and_ranges_are_checked() {
