@@ -273,7 +273,7 @@ function appendBackupHistory(parent, device) {
       if (device.isPresent) {
         appendBackupVerification(item, {
           directory: backup.directory, expectedSha256: backup.sha256, instanceId: device.instanceId
-        }, () => item.isConnected);
+        }, () => item.isConnected, device);
       }
     }
   }, error => setBackupStatus(status,
@@ -484,7 +484,7 @@ function appendDriverBackup(controls, args, missingBackup) {
   });
 }
 
-function appendBackupVerification(section, args, isCurrent) {
+function appendBackupVerification(section, args, isCurrent, device) {
   const button = element("button", "button", "Проверить копию для отката");
   button.type = "button";
   button.dataset.backupAction = "";
@@ -511,6 +511,12 @@ function appendBackupVerification(section, args, isCurrent) {
         ["Повторно проверено файлов", numberFormat.format(verification.fileCount)],
         ["Вычисленный SHA-256 манифеста", verification.sha256]
       ]);
+      if (verification.restoreSupported && device?.driverInfPath && device?.driverVersion) {
+        appendRestoreAction(result, {
+          ...args, expectedSha256: verification.sha256,
+          currentInf: device.driverInfPath, currentVersion: device.driverVersion
+        });
+      }
     }, error => {
       if (isCurrent()) {
         setBackupStatus(status, parts(" ", "Не удалось проверить копию для отката.", errorDetails(error)), "error");
@@ -518,6 +524,39 @@ function appendBackupVerification(section, args, isCurrent) {
     });
   });
   return button;
+}
+
+function appendRestoreAction(parent, args) {
+  const button = element("button", "button primary", "Восстановить драйвер");
+  button.type = "button";
+  button.dataset.backupAction = "";
+  button.disabled = busy;
+  const status = element("p", "status");
+  status.setAttribute("role", "status");
+  parent.append(button, status);
+
+  button.addEventListener("click", async () => {
+    if (!button.isConnected) return;
+    let restored = false;
+    await operation(async () => {
+      setBackupStatus(status, "Ожидание разрешения Windows и подтверждения восстановления…", "busy");
+      const outcome = await invoke("restore_driver_backup", args);
+      if (outcome === "applied") {
+        restored = true;
+      } else if (outcome === "restart_required") {
+        button.hidden = true;
+        const message = "Чтобы завершить восстановление, перезагрузите Windows.";
+        setBackupStatus(status, message, "warning");
+        setStatus("inventory-status", message, "warning");
+      } else if (outcome === "cancelled") {
+        setBackupStatus(status, "Восстановление отменено.");
+      } else {
+        setBackupStatus(status, "Восстановление не подтверждено. Подробности показаны в системном окне.", "error");
+      }
+    }, error => setBackupStatus(status,
+      parts(" ", "Не удалось запустить восстановление.", errorDetails(error)), "error"));
+    if (restored) scan("Драйвер восстановлен. Список устройств обновлён.");
+  });
 }
 
 const packageResults = resultList("package", driver => ({
@@ -602,7 +641,7 @@ function resetChecks() {
   setStatus("package-status", "");
 }
 
-function scan() {
+function scan(message = "Сканирование завершено") {
   operation(async () => {
     const wasUninitialized = !inventory;
     setStatus("inventory-status", "Сканирование устройств…", "busy");
@@ -621,7 +660,7 @@ function scan() {
     }
     filterDevices();
     resetChecks();
-    setStatus("inventory-status", "Сканирование завершено", "ok");
+    setStatus("inventory-status", message, "ok");
   }, error => {
     if (inventory) {
       setStatus("inventory-status", "Не удалось завершить сканирование. Показаны предыдущие результаты.", "error");
@@ -799,7 +838,7 @@ for (const [index, tab] of tabs.entries()) {
   });
 }
 
-byId("scan").addEventListener("click", scan);
+byId("scan").addEventListener("click", () => scan());
 byId("export-report").addEventListener("click", saveReport);
 byId("open-catalog").addEventListener("click", openCatalog);
 deviceFilter.addEventListener("input", filterDevices);

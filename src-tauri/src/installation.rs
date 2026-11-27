@@ -305,7 +305,7 @@ pub fn backup_current(
     })
 }
 
-fn current_binding<'a>(
+pub(crate) fn current_binding<'a>(
     snapshot: &'a crate::inventory::InventorySnapshot,
     instance_id: &str,
     expected_inf: &str,
@@ -361,6 +361,7 @@ pub struct VerifiedBackup {
     file_count: usize,
     sha256: String,
     original_hash_checked: bool,
+    pub(crate) restore_supported: bool,
 }
 
 fn is_backup_directory(directory: &Path) -> bool {
@@ -571,6 +572,7 @@ fn checked_backup(
         file_count,
         sha256,
         original_hash_checked,
+        restore_supported: manifest.schema_version == 2,
     };
     Ok((result, manifest, driver))
 }
@@ -631,8 +633,8 @@ fn backup_hashes(
 #[cfg(test)]
 mod binding_sandbox;
 
-#[cfg(test)]
 mod recovery;
+pub(crate) mod restore_process;
 
 #[cfg(test)]
 mod tests {

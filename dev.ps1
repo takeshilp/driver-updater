@@ -41,7 +41,13 @@ try {
                 $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'driver-updater' -and $_.profile.test
             }).executable
             if (-not $binary -or @($binary).Count -ne 1) { throw 'Rust sandbox test executable was not found.' }
-            & (Join-Path $PSScriptRoot 'tests/Invoke-SandboxBinding.ps1') -Binary $binary -LocalState $local -OemFixture $OemFixture
+            $appBinary = $null
+            if ($OemFixture) {
+                cargo build --locked --release --features tauri/custom-protocol --manifest-path $manifest
+                if ($LASTEXITCODE -ne 0) { throw 'Rust recovery helper build failed.' }
+                $appBinary = Join-Path $settings.CARGO_TARGET_DIR 'release/driver-updater.exe'
+            }
+            & (Join-Path $PSScriptRoot 'tests/Invoke-SandboxBinding.ps1') -Binary $binary -LocalState $local -OemFixture $OemFixture -AppBinary $appBinary
         }
         'Run' { cargo run --locked --manifest-path $manifest }
         'Check' { cargo check --locked --manifest-path $manifest }

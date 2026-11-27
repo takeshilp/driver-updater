@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$Binary,
     [Parameter(Mandatory)][string]$LocalState,
-    [string]$OemFixture
+    [string]$OemFixture,
+    [string]$AppBinary
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,6 +17,7 @@ if ($OemFixture) {
         throw 'Expected the verified Razer SoftwareComponent backup package.'
     }
     Copy-Item -LiteralPath $fixture.FullName -Destination (Join-Path $inputDir 'oem') -Recurse
+    Copy-Item -LiteralPath $AppBinary -Destination (Join-Path $inputDir 'driver-updater.exe')
 }
 @"
 `$ErrorActionPreference = 'Stop'

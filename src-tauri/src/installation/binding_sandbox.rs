@@ -209,14 +209,31 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     assert!(super::oem_source(&published).is_none());
     assert_eq!(wait_for_binding(&fixture.id, INBOX), replacement);
 
-    let approved = prepare(INBOX, &replacement.1).unwrap();
+    use super::restore_process::{RestoreOutcome, RestoreRequest};
+    let executable = Path::new(r"C:\BindingTest\driver-updater.exe");
+    let request = || RestoreRequest {
+        work: work.path().to_owned(),
+        directory: directory.to_owned(),
+        sha256: expected_sha256.to_owned(),
+        instance_id: fixture.id.clone(),
+        current_inf: INBOX.to_owned(),
+        current_version: replacement.1.clone(),
+    };
+    let child = request().spawn(executable).unwrap().unwrap();
+    reply_to_restore_dialog(child.id(), false, || {});
+    assert!(matches!(child.wait().unwrap(), RestoreOutcome::Cancelled));
+    assert!(super::oem_source(&published).is_none());
+    assert_eq!(wait_for_binding(&fixture.id, INBOX), replacement);
+
+    let child = request().spawn(executable).unwrap().unwrap();
     let source_inf = directory.join("package").join(inf.file_name().unwrap());
     let original_bytes = std::fs::read(&source_inf).unwrap();
-    std::fs::write(&source_inf, b"changed after verification").unwrap();
-    let (restored_inf, reboot) = approved.apply().unwrap();
+    reply_to_restore_dialog(child.id(), true, || {
+        std::fs::write(&source_inf, b"changed after verification").unwrap();
+    });
+    assert!(matches!(child.wait().unwrap(), RestoreOutcome::Applied));
     std::fs::write(source_inf, original_bytes).unwrap();
-    assert!(!reboot);
-    let restored = wait_for_binding(&fixture.id, &restored_inf);
+    let restored = wait_for_binding(&fixture.id, &published);
     assert_eq!(restored.1, original.1);
     let mut after = bindings();
     assert!(after.remove(&fixture.id).is_some());
@@ -234,6 +251,35 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     );
     drop(fixture);
     assert_eq!(&bindings(), before, "Virtual OEM fixture was not removed");
+}
+
+fn reply_to_restore_dialog(process_id: u32, approve: bool, before_reply: impl FnOnce()) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetDlgItem, GetWindowThreadProcessId, IDNO, IDYES, PostMessageW, WM_COMMAND,
+    };
+
+    assert_ne!(process_id, 0);
+    for _ in 0..250 {
+        let window = unsafe {
+            FindWindowW(w!("#32770"), w!("Восстановление драйвера"))
+        };
+        if !window.is_null() {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(window, &mut pid) };
+            let button = if approve { IDYES } else { IDNO };
+            let control = unsafe { GetDlgItem(window, button) };
+            if pid == process_id && !control.is_null() {
+                before_reply();
+                check(
+                    unsafe { PostMessageW(window, WM_COMMAND, button as usize, control as isize) },
+                    "Reply to the isolated restore confirmation",
+                );
+                return;
+            }
+        }
+        sleep(Duration::from_millis(50));
+    }
+    panic!("No restore confirmation appeared for process {process_id}");
 }
 
 type Binding = (String, String);

@@ -325,7 +325,45 @@ async fn verify_driver_backup(
     .await
 }
 
+#[tauri::command]
+async fn restore_driver_backup(
+    state: State<'_, AppState>,
+    directory: PathBuf,
+    expected_sha256: String,
+    instance_id: String,
+    current_inf: String,
+    current_version: String,
+) -> AppResult<installation::restore_process::RestoreOutcome> {
+    installation::current_binding(
+        state.snapshot()?.as_ref(),
+        &instance_id,
+        &current_inf,
+        &current_version,
+    )?;
+    let work = state.work.clone();
+    blocking(move || {
+        let verified =
+            installation::verify_backup(&work, &directory, Some(&expected_sha256), &instance_id)?;
+        if !verified.restore_supported {
+            return Err("Для восстановления нужна сохранённая контрольная сумма.".into());
+        }
+        installation::restore_process::RestoreRequest {
+            work,
+            directory,
+            sha256: expected_sha256,
+            instance_id,
+            current_inf,
+            current_version,
+        }
+        .launch()
+    })
+    .await
+}
+
 fn main() {
+    if let Some(exit) = installation::restore_process::dispatch() {
+        std::process::exit(exit);
+    }
     let portable_root = self_update::root();
     if portable_root
         .as_deref()
@@ -387,7 +425,8 @@ fn main() {
             preview_installation,
             create_driver_backup,
             list_driver_backups,
-            verify_driver_backup
+            verify_driver_backup,
+            restore_driver_backup
         ])
         .run(tauri::generate_context!())
         .expect("Driver Updater failed to start");

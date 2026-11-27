@@ -18,6 +18,7 @@ use windows_sys::core::w;
 
 pub(super) struct PreparedRestore<'a> {
     private: RecoveryScratch,
+    pub(super) device_name: String,
     manifest: super::BackupManifest,
     instance_id: &'a str,
     current_inf: &'a str,
@@ -33,12 +34,8 @@ impl<'a> PreparedRestore<'a> {
         current_inf: &'a str,
         current_version: &'a str,
     ) -> Result<Self, String> {
-        current_binding(
-            &inventory::scan()?,
-            instance_id,
-            current_inf,
-            current_version,
-        )?;
+        let snapshot = inventory::scan()?;
+        let device = current_binding(&snapshot, instance_id, current_inf, current_version)?;
         let private = RecoveryScratch::new()?;
         let (_, manifest, driver) = checked_backup(
             work,
@@ -58,11 +55,16 @@ impl<'a> PreparedRestore<'a> {
         crate::packages::copy_backup_files(&directory.join("package"), &copy, &driver)?;
         Ok(Self {
             private,
+            device_name: device.name.clone(),
             manifest,
             instance_id,
             current_inf,
             current_version,
         })
+    }
+
+    pub(super) fn backup_version(&self) -> &str {
+        &self.manifest.driver_version
     }
 
     pub(super) fn apply(self) -> Result<(String, bool), String> {
@@ -72,6 +74,7 @@ impl<'a> PreparedRestore<'a> {
             instance_id,
             current_inf,
             current_version,
+            ..
         } = self;
         current_binding(
             &inventory::scan()?,
