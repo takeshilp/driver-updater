@@ -1,4 +1,4 @@
-use super::recovery::PreparedRestore;
+use super::recovery::{PreparedBinding, UpdateBackup};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -45,6 +45,13 @@ pub(crate) struct RestoreRequest {
     pub instance_id: String,
     pub current_inf: String,
     pub current_version: String,
+    pub update: Option<UpdateSource>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct UpdateSource {
+    pub path: PathBuf,
+    pub fingerprint: String,
 }
 
 #[derive(Serialize)]
@@ -63,6 +70,10 @@ fn local_path(path: &Path) -> bool {
         )
 }
 
+fn digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 impl RestoreRequest {
     fn validate(&self) -> Result<(), String> {
         if !local_path(&self.work)
@@ -71,8 +82,11 @@ impl RestoreRequest {
             || self.instance_id.chars().any(char::is_control)
             || !self.current_inf.to_ascii_lowercase().ends_with(".inf")
             || self.current_inf.chars().any(char::is_control)
-            || self.sha256.len() != 64
-            || !self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !digest(&self.sha256)
+            || self
+                .update
+                .as_ref()
+                .is_some_and(|update| !local_path(&update.path) || !digest(&update.fingerprint))
             || super::parse_version(&self.current_version).is_none()
         {
             return Err("Некорректный запрос на восстановление драйвера.".into());
@@ -203,14 +217,35 @@ fn run(payload: Option<OsString>) -> Result<i32, String> {
     require_elevated()?;
     let request = decode(payload.as_ref().and_then(|value| value.to_str()))?;
     let _lock = acquire_lock()?;
-    let prepared = PreparedRestore::prepare(
-        &request.work,
-        &request.directory,
-        &request.sha256,
-        &request.instance_id,
-        &request.current_inf,
-        &request.current_version,
-    )?;
+    let (prepared, action) = if let Some(update) = &request.update {
+        (
+            PreparedBinding::prepare_update(
+                UpdateBackup {
+                    work: &request.work,
+                    directory: &request.directory,
+                    sha256: &request.sha256,
+                },
+                &update.path,
+                &update.fingerprint,
+                &request.instance_id,
+                &request.current_inf,
+                &request.current_version,
+            )?,
+            "Установить обновление",
+        )
+    } else {
+        (
+            PreparedBinding::prepare_restore(
+                &request.work,
+                &request.directory,
+                &request.sha256,
+                &request.instance_id,
+                &request.current_inf,
+                &request.current_version,
+            )?,
+            "Восстановить драйвер",
+        )
+    };
     let device_name: String = prepared
         .device_name
         .chars()
@@ -220,11 +255,11 @@ fn run(payload: Option<OsString>) -> Result<i32, String> {
         .take(200)
         .collect();
     let prompt = format!(
-        "Восстановить драйвер устройства «{device_name}»?\n\nЭкземпляр: {}\nТекущий драйвер: {} ({})\nВерсия из копии: {}",
+        "{action} для устройства «{device_name}»?\n\nЭкземпляр: {}\nТекущий драйвер: {} ({})\nВыбранная версия: {}",
         request.instance_id,
         request.current_version,
         request.current_inf,
-        prepared.backup_version(),
+        prepared.target_version(),
     );
     if show_message(&prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
         return Ok(DECLINED);
@@ -297,7 +332,7 @@ fn show_message(message: &str, flags: u32) -> i32 {
         MessageBoxW(
             null_mut(),
             text.as_ptr(),
-            w!("Восстановление драйвера"),
+            w!("Изменение драйвера"),
             flags | MB_SETFOREGROUND,
         )
     }
@@ -316,6 +351,7 @@ mod tests {
             instance_id: r"SWD\DRIVERENUM\0".into(),
             current_inf: "oem0.inf".into(),
             current_version: "1.2.3.4".into(),
+            update: None,
         };
         let payload = request.encode().unwrap();
         assert!(
@@ -326,6 +362,18 @@ mod tests {
         let decoded = decode(Some(&payload)).unwrap();
         assert_eq!(decoded.directory, request.directory);
         assert_eq!(decoded.work, request.work);
+        request.update = Some(UpdateSource {
+            path: request.directory.join("update.inf"),
+            fingerprint: "b".repeat(64),
+        });
+        let update = decode(Some(&request.encode().unwrap()))
+            .unwrap()
+            .update
+            .unwrap();
+        assert_eq!(update.path, request.update.as_ref().unwrap().path);
+        request.update.as_mut().unwrap().fingerprint = "bad".into();
+        assert!(request.encode().is_err());
+        request.update = None;
         request.directory = PathBuf::from(r"\\server\share\backup");
         assert!(request.encode().is_err());
         request.directory = decoded.directory;

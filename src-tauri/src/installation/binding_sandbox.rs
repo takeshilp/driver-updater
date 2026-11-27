@@ -1,4 +1,4 @@
-use super::recovery::{PreparedRestore, RecoveryScratch, install_driver, select_driver, stage};
+use super::recovery::{PreparedBinding, RecoveryScratch, install_driver, select_driver, stage};
 use crate::inventory;
 use std::collections::BTreeMap;
 use std::io;
@@ -164,7 +164,7 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     const INBOX: &str = "c_swcomponent.inf";
     let mut fixture = Fixture::new(
         GUID::from_u128(0x5c4c3332_344d_483c_8739_259e934c9cc8),
-        "SWC\\Razer_LWIWizard_00c1\0SWC\\Generic\0\0",
+        "SWC\\Razer_LWIWizard_00c1\0SWC\\VID_RAZER&Razer_LWIWizard_05AD\0SWC\\Generic\0\0",
     );
     let published = stage(inf).unwrap();
     fixture.install(&published);
@@ -174,6 +174,10 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     let backup = super::backup_current(work.path(), &fixture.id, &published, &original.1).unwrap();
     let directory = Path::new(&backup.directory);
     super::verify_backup(work.path(), directory, None, &fixture.id).unwrap();
+    let candidate = Path::new(r"C:\BindingTest\update.cab");
+    if candidate.is_file() {
+        exercise_oem_update(candidate, work.path(), &backup, &fixture.id, &original);
+    }
 
     fixture.install(INBOX);
     let replacement = wait_for_binding(&fixture.id, INBOX);
@@ -185,7 +189,7 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     assert!(super::oem_source(&published).is_none());
     let expected_sha256 = backup.sha256.as_deref().unwrap();
     let prepare = |current_inf, current_version| {
-        PreparedRestore::prepare(
+        PreparedBinding::prepare_restore(
             work.path(),
             directory,
             expected_sha256,
@@ -218,6 +222,7 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
         instance_id: fixture.id.clone(),
         current_inf: INBOX.to_owned(),
         current_version: replacement.1.clone(),
+        update: None,
     };
     let child = request().spawn(executable).unwrap().unwrap();
     reply_to_restore_dialog(child.id(), false, || {});
@@ -253,6 +258,100 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     assert_eq!(&bindings(), before, "Virtual OEM fixture was not removed");
 }
 
+fn exercise_oem_update(
+    cab: &Path,
+    work: &Path,
+    backup: &super::DriverBackup,
+    instance_id: &str,
+    original: &Binding,
+) {
+    use super::restore_process::{RestoreOutcome, RestoreRequest, UpdateSource};
+    let snapshot = inventory::scan().unwrap();
+    let report = crate::packages::inspect(cab, &work.join("packages"), &snapshot).unwrap();
+    let driver = report
+        .drivers
+        .iter()
+        .find(|driver| {
+            driver.candidates.iter().any(|candidate| {
+                candidate.instance_id == instance_id && candidate.match_kind == "hardware"
+            })
+        })
+        .unwrap();
+    let device = super::current_binding(&snapshot, instance_id, &original.0, &original.1).unwrap();
+    let plan = super::preview(device, driver, &driver.candidates[0], &report).unwrap();
+    assert_eq!(plan.blockers, ["backup_not_created"]);
+    let source = report.driver_source(driver).unwrap();
+    let fingerprint = super::package_fingerprint(driver).unwrap();
+    let backup_path = Path::new(&backup.directory);
+    let sha256 = backup.sha256.as_deref().unwrap();
+    let check_preparation = |directory, fingerprint| {
+        PreparedBinding::prepare_update(
+            super::recovery::UpdateBackup {
+                work,
+                directory,
+                sha256,
+            },
+            &source,
+            fingerprint,
+            instance_id,
+            &original.0,
+            &original.1,
+        )
+    };
+    let invalid_fingerprint = "0".repeat(64);
+    assert!(check_preparation(backup_path, &invalid_fingerprint).is_err());
+    assert!(
+        check_preparation(&backup_path.with_file_name("backup-missing"), &fingerprint).is_err()
+    );
+    let target_version = driver.driver_version.as_deref().unwrap();
+    let request = |current: &Binding, update| RestoreRequest {
+        work: work.to_owned(),
+        directory: Path::new(&backup.directory).to_owned(),
+        sha256: backup.sha256.clone().unwrap(),
+        instance_id: instance_id.to_owned(),
+        current_inf: current.0.clone(),
+        current_version: current.1.clone(),
+        update,
+    };
+    let executable = Path::new(r"C:\BindingTest\driver-updater.exe");
+    let update = || {
+        Some(UpdateSource {
+            path: source.clone(),
+            fingerprint: fingerprint.clone(),
+        })
+    };
+    let before = bindings();
+    let first = request(original, update())
+        .spawn(executable)
+        .unwrap()
+        .unwrap();
+    reply_to_restore_dialog(first.id(), false, || {});
+    assert!(matches!(first.wait().unwrap(), RestoreOutcome::Cancelled));
+    assert_eq!(bindings(), before);
+
+    let installed = request(original, update())
+        .spawn(executable)
+        .unwrap()
+        .unwrap();
+    reply_to_restore_dialog(installed.id(), true, || {});
+    assert!(matches!(installed.wait().unwrap(), RestoreOutcome::Applied));
+    let mut after = bindings();
+    let updated = after.get(instance_id).unwrap().clone();
+    assert_ne!(updated.0, original.0);
+    assert_eq!(updated.1, target_version);
+    after.insert(instance_id.to_owned(), original.clone());
+    assert_eq!(after, before);
+
+    let restored = request(&updated, None).spawn(executable).unwrap().unwrap();
+    reply_to_restore_dialog(restored.id(), true, || {});
+    assert!(matches!(restored.wait().unwrap(), RestoreOutcome::Applied));
+    assert_eq!(bindings(), before);
+    println!(
+        "OEM update installed and rolled back: {} -> {} -> {}.",
+        original.1, target_version, original.1
+    );
+}
+
 fn reply_to_restore_dialog(process_id: u32, approve: bool, before_reply: impl FnOnce()) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetDlgItem, GetWindowThreadProcessId, IDNO, IDYES, PostMessageW, WM_COMMAND,
@@ -260,9 +359,8 @@ fn reply_to_restore_dialog(process_id: u32, approve: bool, before_reply: impl Fn
 
     assert_ne!(process_id, 0);
     for _ in 0..250 {
-        let window = unsafe {
-            FindWindowW(w!("#32770"), w!("Восстановление драйвера"))
-        };
+        let window =
+            unsafe { FindWindowW(w!("#32770"), w!("Изменение драйвера")) };
         if !window.is_null() {
             let mut pid = 0;
             unsafe { GetWindowThreadProcessId(window, &mut pid) };

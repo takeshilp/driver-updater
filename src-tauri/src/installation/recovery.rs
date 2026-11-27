@@ -1,4 +1,7 @@
-use super::{backup_hashes, checked_backup, current_binding, inspect_recovery_package, oem_source};
+use super::{
+    backup_hashes, checked_backup, current_binding, inspect_recovery_package, oem_source,
+    package_fingerprint,
+};
 use crate::inventory;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -16,17 +19,20 @@ use windows_sys::Win32::System::SystemInformation::{
 };
 use windows_sys::core::w;
 
-pub(super) struct PreparedRestore<'a> {
+pub(super) struct PreparedBinding<'a> {
     private: RecoveryScratch,
     pub(super) device_name: String,
-    manifest: super::BackupManifest,
+    inf_name: String,
+    target_version: String,
+    fingerprint: String,
+    update_backup: Option<UpdateBackup<'a>>,
     instance_id: &'a str,
     current_inf: &'a str,
     current_version: &'a str,
 }
 
-impl<'a> PreparedRestore<'a> {
-    pub(super) fn prepare(
+impl<'a> PreparedBinding<'a> {
+    pub(super) fn prepare_restore(
         work: &Path,
         directory: &Path,
         expected_sha256: &str,
@@ -56,44 +62,133 @@ impl<'a> PreparedRestore<'a> {
         Ok(Self {
             private,
             device_name: device.name.clone(),
-            manifest,
+            inf_name: manifest.inf,
+            target_version: manifest.driver_version,
+            fingerprint: package_fingerprint(&driver)?,
+            update_backup: None,
             instance_id,
             current_inf,
             current_version,
         })
     }
 
-    pub(super) fn backup_version(&self) -> &str {
-        &self.manifest.driver_version
+    pub(super) fn prepare_update(
+        backup: UpdateBackup<'a>,
+        source: &Path,
+        fingerprint: &str,
+        instance_id: &'a str,
+        current_inf: &'a str,
+        current_version: &'a str,
+    ) -> Result<Self, String> {
+        crate::packages::approved_install_source(backup.work, source)?;
+        let private = RecoveryScratch::new()?;
+        let snapshot = inventory::scan()?;
+        let device = current_binding(&snapshot, instance_id, current_inf, current_version)?;
+        verify_update_backup(
+            &backup,
+            &private.0,
+            &snapshot,
+            instance_id,
+            current_inf,
+            current_version,
+        )?;
+        let report = crate::packages::inspect(source, &private.0.join("packages"), &snapshot)?;
+        let driver = report
+            .drivers
+            .first()
+            .ok_or("В выбранном пакете нет INF.")?;
+        let evidence = driver
+            .candidates
+            .iter()
+            .find(|item| item.instance_id.eq_ignore_ascii_case(instance_id))
+            .ok_or("Пакет больше не соответствует выбранному устройству.")?;
+        let plan = super::preview(device, driver, evidence, &report)?;
+        if plan
+            .blockers
+            .iter()
+            .any(|item| *item != "backup_not_created")
+        {
+            return Err(
+                "Установка заблокирована. Повторите проверку и откройте новый план.".into(),
+            );
+        }
+        if package_fingerprint(driver)? != fingerprint {
+            return Err("Файлы пакета изменились после проверки.".into());
+        }
+        let copy = private.0.join("package");
+        std::fs::create_dir(&copy).map_err(|error| error.to_string())?;
+        crate::packages::copy_backup_files(
+            source.parent().ok_or("Папка INF недоступна.")?,
+            &copy,
+            driver,
+        )?;
+        Ok(Self {
+            private,
+            device_name: device.name.clone(),
+            inf_name: driver.inf_path.clone(),
+            target_version: driver
+                .driver_version
+                .clone()
+                .ok_or("Версия драйвера неизвестна.")?,
+            fingerprint: fingerprint.to_owned(),
+            update_backup: Some(backup),
+            instance_id,
+            current_inf,
+            current_version,
+        })
+    }
+
+    pub(super) fn target_version(&self) -> &str {
+        &self.target_version
     }
 
     pub(super) fn apply(self) -> Result<(String, bool), String> {
         let Self {
             private,
-            manifest,
+            inf_name,
+            target_version,
+            fingerprint,
+            update_backup,
             instance_id,
             current_inf,
             current_version,
             ..
         } = self;
-        current_binding(
-            &inventory::scan()?,
-            instance_id,
-            current_inf,
-            current_version,
-        )?;
-        let published = stage(&private.0.join("package").join(&manifest.inf))?;
-        let stored = oem_source(&published).ok_or("Windows не вернула путь к принятому пакету.")?;
         let snapshot = inventory::scan()?;
         current_binding(&snapshot, instance_id, current_inf, current_version)?;
-        inspect_recovery_package(
-            &stored,
-            &private.0,
-            &snapshot,
-            &manifest,
-            instance_id,
-            &backup_hashes(&manifest.files)?,
-        )?;
+        if let Some(backup) = &update_backup {
+            verify_update_backup(
+                backup,
+                &private.0,
+                &snapshot,
+                instance_id,
+                current_inf,
+                current_version,
+            )?;
+        }
+        let published = stage(&private.0.join("package").join(&inf_name))?;
+        let stored = oem_source(&published).ok_or("Windows не вернула путь к принятому пакету.")?;
+        let snapshot = inventory::scan()?;
+        let active = current_binding(&snapshot, instance_id, current_inf, current_version)?;
+        let report = crate::packages::inspect(&stored, &private.0.join("packages"), &snapshot)?;
+        let accepted = report
+            .drivers
+            .first()
+            .ok_or("Принятый Windows INF не найден.")?;
+        if !accepted.files_verified
+            || !accepted.issues.is_empty()
+            || !accepted
+                .class_guid
+                .as_deref()
+                .is_some_and(|class| super::same_class(class, &active.class_guid))
+            || !accepted.candidates.iter().any(|target| {
+                target.match_kind == "hardware"
+                    && target.instance_id.eq_ignore_ascii_case(instance_id)
+            })
+            || package_fingerprint(accepted)? != fingerprint
+        {
+            return Err("Принятый Windows пакет отличается от проверенного или больше не соответствует устройству.".into());
+        }
 
         let device = DeviceSet::open(instance_id)?;
         let mut info = device.info;
@@ -105,7 +200,7 @@ impl<'a> PreparedRestore<'a> {
             (driver.DriverVersion >> 16) & 0xffff,
             driver.DriverVersion & 0xffff,
         );
-        if super::parse_version(&driver_version) != super::parse_version(&manifest.driver_version) {
+        if super::parse_version(&driver_version) != super::parse_version(&target_version) {
             return Err("Версия выбранного Windows драйвера отличается от резервной копии.".into());
         }
         current_binding(
@@ -118,20 +213,57 @@ impl<'a> PreparedRestore<'a> {
         if !reboot {
             for _ in 0..20 {
                 if inventory::scan().is_ok_and(|snapshot| {
-                    current_binding(&snapshot, instance_id, &published, &manifest.driver_version)
-                        .is_ok()
+                    current_binding(&snapshot, instance_id, &published, &target_version).is_ok()
                 }) {
                     return Ok((published, false));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
             return Err(
-                "Windows приняла команду, но не подтвердила привязку восстановленного драйвера."
-                    .into(),
+                "Windows приняла команду, но не подтвердила привязку выбранного драйвера.".into(),
             );
         }
         Ok((published, true))
     }
+}
+
+pub(super) struct UpdateBackup<'a> {
+    pub(super) work: &'a Path,
+    pub(super) directory: &'a Path,
+    pub(super) sha256: &'a str,
+}
+
+fn verify_update_backup(
+    backup: &UpdateBackup<'_>,
+    inspection: &Path,
+    snapshot: &inventory::InventorySnapshot,
+    instance_id: &str,
+    current_inf: &str,
+    current_version: &str,
+) -> Result<(), String> {
+    let (_, manifest, _) = checked_backup(
+        backup.work,
+        inspection,
+        backup.directory,
+        Some(backup.sha256),
+        instance_id,
+    )?;
+    if manifest.schema_version != 2
+        || !manifest.published_inf.eq_ignore_ascii_case(current_inf)
+        || manifest.driver_version != current_version
+    {
+        return Err("Нужна проверенная копия текущего драйвера выбранного устройства.".into());
+    }
+    let active = oem_source(current_inf).ok_or("Текущий пакет OEM исчез из хранилища Windows.")?;
+    inspect_recovery_package(
+        &active,
+        inspection,
+        snapshot,
+        &manifest,
+        instance_id,
+        &backup_hashes(&manifest.files)?,
+    )?;
+    Ok(())
 }
 
 pub(super) struct RecoveryScratch(pub(super) PathBuf);

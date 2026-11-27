@@ -1,7 +1,8 @@
 param(
     [ValidateSet('Build', 'Test', 'Run', 'Check', 'Publish', 'TestBinding')]
     [string]$Action = 'Build',
-    [string]$OemFixture
+    [string]$OemFixture,
+    [string]$UpdateFixture
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,7 +48,7 @@ try {
                 if ($LASTEXITCODE -ne 0) { throw 'Rust recovery helper build failed.' }
                 $appBinary = Join-Path $settings.CARGO_TARGET_DIR 'release/driver-updater.exe'
             }
-            & (Join-Path $PSScriptRoot 'tests/Invoke-SandboxBinding.ps1') -Binary $binary -LocalState $local -OemFixture $OemFixture -AppBinary $appBinary
+            & (Join-Path $PSScriptRoot 'tests/Invoke-SandboxBinding.ps1') -Binary $binary -LocalState $local -OemFixture $OemFixture -AppBinary $appBinary -UpdateFixture $UpdateFixture
         }
         'Run' { cargo run --locked --manifest-path $manifest }
         'Check' { cargo check --locked --manifest-path $manifest }

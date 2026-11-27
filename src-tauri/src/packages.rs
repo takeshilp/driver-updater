@@ -25,6 +25,39 @@ pub struct PackageReport {
     pub name: String,
     pub sha256: String,
     pub drivers: Vec<DriverReport>,
+    #[serde(skip)]
+    staging: tempfile::TempDir,
+}
+
+impl PackageReport {
+    pub(crate) fn driver_source(&self, driver: &DriverReport) -> Result<PathBuf, String> {
+        Ok(self
+            .staging
+            .path()
+            .join("files")
+            .join(checked_relative(&driver.inf_path)?))
+    }
+}
+
+pub(crate) fn approved_install_source(work: &Path, path: &Path) -> Result<(), String> {
+    use std::path::Component;
+    let store = work.join("packages");
+    if !checked_metadata(&store)?.is_some_and(|entry| entry.is_dir()) {
+        return Err("Хранилище проверенных пакетов недоступно.".into());
+    }
+    let store = fs::canonicalize(store).map_err(error)?;
+    let relative = path
+        .strip_prefix(&store)
+        .map_err(|_| "INF находится вне хранилища проверенных пакетов.")?;
+    let mut components = relative.components();
+    if !matches!(components.next(), Some(Component::Normal(folder)) if folder.to_str().is_some_and(|name| name.starts_with("inspect-")))
+        || !matches!(components.next(), Some(Component::Normal(folder)) if folder == "files")
+        || !extension(path, "inf")
+        || !regular_file_within(&store, relative)?
+    {
+        return Err("INF проверенного пакета недоступен.".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]
@@ -135,6 +168,7 @@ pub fn inspect_cancellable(
         name: name.to_owned(),
         sha256,
         drivers,
+        staging: temp,
     })
 }
 

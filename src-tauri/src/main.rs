@@ -351,11 +351,83 @@ async fn restore_driver_backup(
             work,
             directory,
             sha256: expected_sha256,
+            update: None,
             instance_id,
             current_inf,
             current_version,
         }
         .launch()
+    })
+    .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallationRequest {
+    package_sha256: String,
+    inf_path: String,
+    instance_id: String,
+    current_inf: String,
+    current_version: String,
+    backup_directory: PathBuf,
+    backup_sha256: String,
+}
+
+#[tauri::command]
+async fn apply_driver_update(
+    state: State<'_, AppState>,
+    selection: InstallationRequest,
+) -> AppResult<installation::restore_process::RestoreOutcome> {
+    let plan = preview_installation(
+        state.clone(),
+        selection.package_sha256.clone(),
+        selection.inf_path.clone(),
+        selection.instance_id.clone(),
+    )
+    .await?;
+    if plan
+        .blockers
+        .iter()
+        .any(|code| *code != "backup_not_created")
+        || !plan
+            .current_inf
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case(&selection.current_inf))
+        || plan.current_version.as_deref() != Some(&selection.current_version)
+    {
+        return Err("Установка заблокирована. Повторите проверку и откройте новый план.".into());
+    }
+    let package = {
+        let view = state.view.lock().map_err(|error| error.to_string())?;
+        view.package
+            .as_ref()
+            .filter(|report| report.sha256 == selection.package_sha256)
+            .cloned()
+            .ok_or("Проверьте пакет повторно.")?
+    };
+    let work = state.work.clone();
+    blocking(move || {
+        let driver = package
+            .drivers
+            .iter()
+            .find(|driver| driver.inf_path == selection.inf_path)
+            .ok_or("INF отсутствует в проверенном пакете.")?;
+        let update = installation::restore_process::UpdateSource {
+            path: package.driver_source(driver)?,
+            fingerprint: installation::package_fingerprint(driver)?,
+        };
+        let outcome = installation::restore_process::RestoreRequest {
+            work,
+            directory: selection.backup_directory,
+            sha256: selection.backup_sha256,
+            instance_id: selection.instance_id,
+            current_inf: selection.current_inf,
+            current_version: selection.current_version,
+            update: Some(update),
+        }
+        .launch();
+        drop(package);
+        outcome
     })
     .await
 }
@@ -426,7 +498,8 @@ fn main() {
             create_driver_backup,
             list_driver_backups,
             verify_driver_backup,
-            restore_driver_backup
+            restore_driver_backup,
+            apply_driver_update
         ])
         .run(tauri::generate_context!())
         .expect("Driver Updater failed to start");

@@ -24,7 +24,7 @@ pub struct InstallationPreview {
     matched_id: String,
     files_verified: bool,
     rollback_state: &'static str,
-    blockers: Vec<&'static str>,
+    pub(crate) blockers: Vec<&'static str>,
 }
 
 pub fn preview(
@@ -91,7 +91,6 @@ pub fn preview(
     } else {
         rollback_state
     });
-    blockers.push("lab_only");
     Ok(InstallationPreview {
         device_name: device.name.clone(),
         instance_id: device.instance_id.clone(),
@@ -468,6 +467,19 @@ pub fn verify_backup(
     checked_backup(work, work, directory, expected_sha256, instance_id).map(|(result, _, _)| result)
 }
 
+pub(crate) fn package_fingerprint(driver: &DriverReport) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let hashes = backup_hashes(&driver.files)?;
+    let files: std::collections::BTreeMap<_, _> = hashes.into_iter().collect();
+    let mut digest = Sha256::new();
+    for (path, digest_hex) in files {
+        digest.update(path.as_bytes());
+        digest.update([0]);
+        digest.update(digest_hex.to_ascii_uppercase().as_bytes());
+    }
+    Ok(hex::encode_upper(digest.finalize()))
+}
+
 fn checked_backup(
     work: &Path,
     inspection_work: &Path,
@@ -730,7 +742,6 @@ DriverVer=01/02/2025,12.34.56.78
         assert_eq!(plan.instance_id, device.instance_id);
         assert_eq!(plan.match_kind, "hardware");
         assert!(plan.blockers.contains(&"package_unverified"));
-        assert!(plan.blockers.contains(&"lab_only"));
         assert!(!plan.blockers.contains(&"class_mismatch"));
     }
 

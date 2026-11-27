@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)][string]$Binary,
     [Parameter(Mandatory)][string]$LocalState,
     [string]$OemFixture,
-    [string]$AppBinary
+    [string]$AppBinary,
+    [string]$UpdateFixture
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,10 @@ if ($OemFixture) {
     }
     Copy-Item -LiteralPath $fixture.FullName -Destination (Join-Path $inputDir 'oem') -Recurse
     Copy-Item -LiteralPath $AppBinary -Destination (Join-Path $inputDir 'driver-updater.exe')
+}
+if ($UpdateFixture) {
+    if (-not $OemFixture) { throw 'An update test also needs the original OEM package.' }
+    Copy-Item -LiteralPath $UpdateFixture -Destination (Join-Path $inputDir 'update.cab')
 }
 @"
 `$ErrorActionPreference = 'Stop'
@@ -67,6 +72,9 @@ try {
     }
     if ($OemFixture -and $log -notmatch 'OEM backup restored:') {
         throw "Sandbox OEM restore did not run. Session: $session"
+    }
+    if ($UpdateFixture -and $log -notmatch 'OEM update installed and rolled back:') {
+        throw "Sandbox OEM update did not run. Session: $session"
     }
 } finally {
     Get-CimInstance Win32_Process -Filter "Name = 'WindowsSandboxRemoteSession.exe'" | Where-Object {
