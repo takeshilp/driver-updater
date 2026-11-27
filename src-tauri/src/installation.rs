@@ -451,6 +451,15 @@ pub fn verify_backup(
     expected_sha256: Option<&str>,
     instance_id: &str,
 ) -> Result<VerifiedBackup, String> {
+    checked_backup(work, directory, expected_sha256, instance_id).map(|(result, _)| result)
+}
+
+fn checked_backup(
+    work: &Path,
+    directory: &Path,
+    expected_sha256: Option<&str>,
+    instance_id: &str,
+) -> Result<(VerifiedBackup, BackupManifest), String> {
     use crate::packages::{checked_metadata, checked_relative};
     use sha2::{Digest, Sha256};
 
@@ -534,8 +543,33 @@ pub fn verify_backup(
         return Err("Состав папки копии отличается от манифеста.".into());
     }
 
-    let checked =
-        crate::packages::inspect(&package.join(inf_path), &work.join("packages"), &inventory)?;
+    inspect_recovery_package(
+        &package.join(inf_path),
+        work,
+        &inventory,
+        &manifest,
+        instance_id,
+        &expected,
+    )?;
+    let result = VerifiedBackup {
+        published_inf: manifest.published_inf.clone(),
+        driver_version: manifest.driver_version.clone(),
+        file_count,
+        sha256,
+        original_hash_checked,
+    };
+    Ok((result, manifest))
+}
+
+fn inspect_recovery_package(
+    inf: &Path,
+    work: &Path,
+    inventory: &crate::inventory::InventorySnapshot,
+    manifest: &BackupManifest,
+    instance_id: &str,
+    expected: &std::collections::HashMap<String, &str>,
+) -> Result<(), String> {
+    let checked = crate::packages::inspect(inf, &work.join("packages"), inventory)?;
     let driver = checked.drivers.first().ok_or("В копии отсутствует INF.")?;
     if !driver.files_verified
         || !driver.issues.is_empty()
@@ -552,16 +586,10 @@ pub fn verify_backup(
     {
         return Err("Windows не подтвердила подпись или совместимость файла INF из копии.".into());
     }
-    if backup_hashes(&driver.files)? != expected {
+    if &backup_hashes(&driver.files)? != expected {
         return Err("Хеши файлов копии отличаются от сохранённых.".into());
     }
-    Ok(VerifiedBackup {
-        published_inf: manifest.published_inf,
-        driver_version: manifest.driver_version,
-        file_count,
-        sha256,
-        original_hash_checked,
-    })
+    Ok(())
 }
 
 fn backup_hashes(
@@ -588,6 +616,9 @@ fn backup_hashes(
 
 #[cfg(test)]
 mod binding_sandbox;
+
+#[cfg(test)]
+mod recovery;
 
 #[cfg(test)]
 mod tests {
