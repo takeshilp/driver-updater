@@ -28,8 +28,8 @@ if ($UpdateFixture) {
 `$ErrorActionPreference = 'Stop'
 `$env:DRIVERUPDATER_SANDBOX_BINDING = '1'
 try {
-    & C:\BindingTest\binding-test.exe installs_and_rolls_back_a_single_virtual_device --ignored --nocapture *> C:\BindingResult\test.log
-    Set-Content -LiteralPath C:\BindingResult\exit.txt -Value `$LASTEXITCODE
+    `$process = Start-Process -FilePath C:\BindingTest\binding-test.exe -ArgumentList 'installs_and_rolls_back_a_single_virtual_device','--ignored','--nocapture' -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput C:\BindingResult\test.log -RedirectStandardError C:\BindingResult\error.log
+    Set-Content -LiteralPath C:\BindingResult\exit.txt -Value `$process.ExitCode
 } catch {
     Set-Content -LiteralPath C:\BindingResult\test.log -Value `$_
     Set-Content -LiteralPath C:\BindingResult\exit.txt -Value 1
@@ -67,13 +67,17 @@ try {
     }
     $log = Get-Content -LiteralPath $logFile -Raw
     Write-Host $log
+    $stderr = Join-Path $outputDir 'error.log'
+    if (Test-Path -LiteralPath $stderr -PathType Leaf) {
+        Get-Content -LiteralPath $stderr -Encoding UTF8 | Write-Host
+    }
     if ((Get-Content -LiteralPath $exitFile -Raw).Trim() -ne '0' -or $log -notmatch 'test result: ok\. 1 passed;') {
         throw "Sandbox binding test failed. Session: $session"
     }
     if ($OemFixture -and $log -notmatch 'OEM backup restored:') {
         throw "Sandbox OEM restore did not run. Session: $session"
     }
-    if ($UpdateFixture -and $log -notmatch 'OEM update installed and rolled back:') {
+    if ($UpdateFixture -and ($log -notmatch 'OEM update installed and rolled back:' -or $log -notmatch 'Windows inbox driver restored:')) {
         throw "Sandbox OEM update did not run. Session: $session"
     }
 } finally {

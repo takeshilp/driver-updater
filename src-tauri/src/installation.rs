@@ -71,11 +71,26 @@ pub fn preview(
         }
         _ => blockers.push("class_unknown"),
     }
+    let mut rollback_state =
+        rollback_state(device.driver_inf_path.as_deref(), oem_source_is_readable);
+    if rollback_state == "inbox_package" {
+        rollback_state = if device
+            .driver_inf_path
+            .as_deref()
+            .is_some_and(oem_source_is_readable)
+        {
+            "inbox_available"
+        } else {
+            "source_unavailable"
+        };
+    }
     match (
         driver.driver_version.as_deref().and_then(parse_version),
         device.driver_version.as_deref().and_then(parse_version),
     ) {
-        (Some(proposed), Some(current)) if proposed <= current => {
+        (Some(proposed), Some(current))
+            if rollback_state != "inbox_available" && proposed <= current =>
+        {
             blockers.push("same_or_older_version")
         }
         (Some(_), Some(_)) => {}
@@ -85,12 +100,13 @@ pub fn preview(
         blockers.push("device_problem");
     }
 
-    let rollback_state = rollback_state(device.driver_inf_path.as_deref(), oem_source_is_readable);
-    blockers.push(if rollback_state == "source_available" {
-        "backup_not_created"
-    } else {
-        rollback_state
-    });
+    blockers.push(
+        if matches!(rollback_state, "source_available" | "inbox_available") {
+            "backup_not_created"
+        } else {
+            rollback_state
+        },
+    );
     Ok(InstallationPreview {
         device_name: device.name.clone(),
         instance_id: device.instance_id.clone(),
@@ -192,6 +208,7 @@ pub struct DriverBackup {
     driver_version: String,
     sha256: Option<String>,
     file_count: usize,
+    inbox: bool,
     created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -206,11 +223,12 @@ pub fn backup_current(
 
     let inventory = crate::inventory::scan()?;
     let device = current_binding(&inventory, instance_id, expected_inf, expected_version)?;
-    if rollback_state(Some(expected_inf), |_| true) != "source_available" {
-        return Err("Для копии требуется установленный пакет OEM.".into());
+    let inbox = rollback_state(Some(expected_inf), |_| true) == "inbox_package";
+    if !inbox && rollback_state(Some(expected_inf), |_| true) != "source_available" {
+        return Err("Не удалось определить текущий пакет драйвера.".into());
     }
     let source =
-        oem_source(expected_inf).ok_or("Исходный пакет OEM недоступен в хранилище Windows.")?;
+        oem_source(expected_inf).ok_or("Исходный пакет недоступен в хранилище Windows.")?;
     let source_folder = source
         .parent()
         .ok_or("Не удалось определить папку драйвера.")?;
@@ -223,32 +241,42 @@ pub fn backup_current(
         .prefix(".pending-")
         .tempdir_in(&root)
         .map_err(backup_io)?;
-    let files = staging.path().join("package");
-    std::fs::create_dir(&files).map_err(backup_io)?;
+    let (anchor, catalog, copied_files) = if inbox {
+        let (anchor, _) =
+            recovery::inbox_anchor(instance_id, expected_inf, expected_version, true)?;
+        (Some(anchor), String::new(), Vec::new())
+    } else {
+        let files = staging.path().join("package");
+        std::fs::create_dir(&files).map_err(backup_io)?;
 
-    let report = crate::packages::inspect(&source, &work.join("packages"), &inventory)?;
-    let driver = report
-        .drivers
-        .first()
-        .ok_or("В источнике отсутствует пакет драйвера.")?;
-    if !driver.files_verified
-        || !driver.issues.is_empty()
-        || parse_version(expected_version).is_none()
-        || parse_version(expected_version)
-            != driver.driver_version.as_deref().and_then(parse_version)
-        || !driver
-            .class_guid
-            .as_deref()
-            .is_some_and(|id| same_class(id, &device.class_guid))
-        || !driver.candidates.iter().any(|candidate| {
-            candidate.match_kind == "hardware"
-                && candidate.instance_id.eq_ignore_ascii_case(instance_id)
-        })
-    {
-        return Err("Пакет текущего драйвера не прошёл проверку файлов, класса, аппаратного ID или версии. Копия не сохранена.".into());
-    }
+        let mut report = crate::packages::inspect(&source, &work.join("packages"), &inventory)?;
+        let driver = report
+            .drivers
+            .pop()
+            .ok_or("В источнике отсутствует пакет драйвера.")?;
+        if !driver.files_verified
+            || !driver.issues.is_empty()
+            || parse_version(expected_version).is_none()
+            || parse_version(expected_version)
+                != driver.driver_version.as_deref().and_then(parse_version)
+            || !driver
+                .class_guid
+                .as_deref()
+                .is_some_and(|id| same_class(id, &device.class_guid))
+            || !driver.candidates.iter().any(|candidate| {
+                candidate.match_kind == "hardware"
+                    && candidate.instance_id.eq_ignore_ascii_case(instance_id)
+            })
+        {
+            return Err("Пакет текущего драйвера не прошёл проверку файлов, класса, аппаратного ID или версии. Копия не сохранена.".into());
+        }
 
-    crate::packages::copy_backup_files(source_folder, &files, driver)?;
+        crate::packages::copy_backup_files(source_folder, &files, &driver)?;
+        let catalog = driver
+            .catalog_name
+            .ok_or("В текущем пакете отсутствует CAT.")?;
+        (None, catalog, driver.files)
+    };
     let after = crate::inventory::scan()?;
     let now = current_binding(&after, instance_id, expected_inf, expected_version)?;
     if !same_class(&now.class_guid, &device.class_guid)
@@ -263,7 +291,7 @@ pub fn backup_current(
 
     let created_at = chrono::Utc::now();
     let manifest = serde_json::to_vec_pretty(&serde_json::json!({
-        "schemaVersion": 2,
+        "schemaVersion": if inbox { 3 } else { 2 },
         "createdAt": created_at,
         "instanceId": device.instance_id,
         "classGuid": device.class_guid,
@@ -272,8 +300,9 @@ pub fn backup_current(
         "driverVersion": expected_version,
         "driverProvider": device.driver_provider,
         "inf": name,
-        "catalog": driver.catalog_name,
-        "files": driver.files,
+        "catalog": catalog,
+        "files": copied_files,
+        "inbox": anchor,
     }))
     .map_err(backup_io)?;
     let hash = hex::encode_upper(Sha256::digest(&manifest));
@@ -299,7 +328,8 @@ pub fn backup_current(
         published_inf: expected_inf.to_owned(),
         driver_version: expected_version.to_owned(),
         sha256: Some(hash),
-        file_count: driver.files.len(),
+        file_count: copied_files.len(),
+        inbox,
         created_at,
     })
 }
@@ -350,6 +380,7 @@ struct BackupManifest {
     inf: String,
     catalog: String,
     files: Vec<crate::packages::FileEvidence>,
+    inbox: Option<recovery::InboxAnchor>,
 }
 
 #[derive(Serialize)]
@@ -360,6 +391,7 @@ pub struct VerifiedBackup {
     file_count: usize,
     sha256: String,
     original_hash_checked: bool,
+    inbox: bool,
     pub(crate) restore_supported: bool,
 }
 
@@ -435,7 +467,7 @@ pub fn list_backups(work: &Path, instance_id: &str) -> Result<Vec<DriverBackup>,
         if !manifest.instance_id.eq_ignore_ascii_case(instance_id) {
             continue;
         }
-        let sha256 = if manifest.schema_version == 2 {
+        let sha256 = if matches!(manifest.schema_version, 2 | 3) {
             stored_backup_hash(&directory).ok()
         } else {
             None
@@ -446,6 +478,7 @@ pub fn list_backups(work: &Path, instance_id: &str) -> Result<Vec<DriverBackup>,
             driver_version: manifest.driver_version,
             sha256,
             file_count: manifest.files.len(),
+            inbox: manifest.schema_version == 3,
             created_at: manifest.created_at,
         });
     }
@@ -486,7 +519,7 @@ fn checked_backup(
     directory: &Path,
     expected_sha256: Option<&str>,
     instance_id: &str,
-) -> Result<(VerifiedBackup, BackupManifest, DriverReport), String> {
+) -> Result<(VerifiedBackup, BackupManifest, Option<DriverReport>), String> {
     use crate::packages::{checked_metadata, checked_relative};
     use sha2::{Digest, Sha256};
 
@@ -495,19 +528,18 @@ fn checked_backup(
         return Err("Выбрана папка вне хранилища резервных копий.".into());
     }
     let (manifest, raw) = read_backup_manifest(directory)?;
-    let package = directory.join("package");
-    if !checked_metadata(&package)?.is_some_and(|entry| entry.is_dir()) {
-        return Err("В резервной копии отсутствует папка пакета.".into());
-    }
-    if !matches!(manifest.schema_version, 1 | 2)
+    let inbox = manifest.schema_version == 3;
+    let kind = rollback_state(Some(&manifest.published_inf), |_| true);
+    if !matches!(manifest.schema_version, 1 | 2 | 3)
         || !manifest.instance_id.eq_ignore_ascii_case(instance_id)
         || parse_version(&manifest.driver_version).is_none()
-        || rollback_state(Some(&manifest.published_inf), |_| true) != "source_available"
+        || (inbox && kind != "inbox_package")
+        || (!inbox && (kind != "source_available" || manifest.inbox.is_some()))
     {
         return Err("Манифест копии не соответствует выбранному устройству или формату.".into());
     }
     let sha256 = hex::encode_upper(Sha256::digest(&raw));
-    let stored = (manifest.schema_version == 2
+    let stored = (matches!(manifest.schema_version, 2 | 3)
         || checked_metadata(&directory.join("manifest.sha256"))?.is_some())
     .then(|| stored_backup_hash(directory))
     .transpose()?;
@@ -536,6 +568,46 @@ fn checked_backup(
         return Err("Аппаратные идентификаторы или класс устройства изменились.".into());
     }
 
+    let package = directory.join("package");
+    if inbox {
+        if !manifest.files.is_empty()
+            || !manifest.catalog.is_empty()
+            || checked_metadata(&package)?.is_some()
+            || !manifest.inf.eq_ignore_ascii_case(&manifest.published_inf)
+        {
+            return Err("Запись встроенного драйвера содержит посторонние данные.".into());
+        }
+        let expected = manifest
+            .inbox
+            .as_ref()
+            .ok_or("Запись встроенного драйвера повреждена.")?;
+        let (actual, _) = recovery::inbox_anchor(
+            instance_id,
+            &manifest.published_inf,
+            &manifest.driver_version,
+            false,
+        )?;
+        if &actual != expected {
+            return Err("Встроенный драйвер изменился после сохранения записи.".into());
+        }
+        return Ok((
+            VerifiedBackup {
+                published_inf: manifest.published_inf.clone(),
+                driver_version: manifest.driver_version.clone(),
+                file_count: 0,
+                sha256,
+                original_hash_checked,
+                inbox: true,
+                restore_supported: true,
+            },
+            manifest,
+            None,
+        ));
+    }
+
+    if !checked_metadata(&package)?.is_some_and(|entry| entry.is_dir()) {
+        return Err("В резервной копии отсутствует папка пакета.".into());
+    }
     let inf_path = checked_relative(&manifest.inf)?;
     if inf_path.components().count() != 1 {
         return Err("В манифесте указан неверный путь к INF.".into());
@@ -585,8 +657,9 @@ fn checked_backup(
         sha256,
         original_hash_checked,
         restore_supported: manifest.schema_version == 2,
+        inbox: false,
     };
-    Ok((result, manifest, driver))
+    Ok((result, manifest, Some(driver)))
 }
 
 fn inspect_recovery_package(

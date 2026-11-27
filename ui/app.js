@@ -51,7 +51,7 @@ const issueLabels = {
 };
 const rollbackLabels = {
   no_current_package: "Текущий пакет не определён",
-  inbox_package: "Текущий драйвер входит в состав Windows",
+  inbox_available: "Встроенный драйвер из хранилища Windows",
   source_available: "Файлы текущего пакета доступны для резервного копирования",
   source_unavailable: "Файлы текущего пакета недоступны"
 };
@@ -59,7 +59,6 @@ const blockerLabels = {
   package_unverified: "В пакете есть файлы, подлинность которых не подтверждена каталогом CAT.",
   compatible_id_only: "Пакет совпал только по совместимому ИД устройства.",
   no_current_package: "Не определён текущий пакет для отката.",
-  inbox_package: "Текущий драйвер входит в состав Windows. Для него не предусмотрено резервное копирование в этом приложении.",
   source_unavailable: "Не найдены исходные файлы текущего пакета для резервного копирования.",
   backup_not_created: "Резервная копия текущего драйвера ещё не создана.",
   version_unknown: "Недостаточно данных для сравнения версий драйверов.",
@@ -267,13 +266,13 @@ function appendBackupHistory(parent, device) {
       appendFields(item, [
         ["Драйвер", parts(" • ", backup.driverVersion, backup.publishedInf)],
         ["Создана", backupDate(backup.createdAt)],
-        ["Файлов", numberFormat.format(backup.fileCount)],
+        backup.inbox ? ["Источник", "Хранилище Windows"] : ["Файлов", numberFormat.format(backup.fileCount)],
         ["SHA-256 манифеста", backup.sha256]
       ]);
       if (device.isPresent) {
         appendBackupVerification(item, {
           directory: backup.directory, expectedSha256: backup.sha256, instanceId: device.instanceId
-        }, () => item.isConnected, device);
+        }, () => item.isConnected, device, undefined, backup.inbox);
       }
     }
   }, error => setBackupStatus(status,
@@ -508,28 +507,35 @@ function renderInstallationPlan(controls, plan, selection) {
     const section = detailGroup(output, "Что мешает установке");
     const list = element("ul", "plan-blockers");
     for (const code of plan.blockers) {
-      const item = element("li", "", blockerLabels[code] ?? String(code));
+      const label = code === "backup_not_created" && plan.rollbackState === "inbox_available"
+        ? "Сохраните запись для отката к встроенному драйверу."
+        : blockerLabels[code] ?? String(code);
+      const item = element("li", "", label);
       if (code === "backup_not_created") missingBackup = item;
       list.append(item);
     }
     section.append(list);
   }
 
-  if (plan.rollbackState === "source_available" && plan.currentVersion?.trim() && plan.currentInf?.trim()) {
+  const inbox = plan.rollbackState === "inbox_available";
+  if ((inbox || plan.rollbackState === "source_available") && plan.currentVersion?.trim() && plan.currentInf?.trim()) {
     const args = { ...selection, currentInf: plan.currentInf, currentVersion: plan.currentVersion };
     const eligible = plan.blockers.every(code => code === "backup_not_created");
-    appendDriverBackup(controls, args, missingBackup, eligible);
+    if (inbox && eligible) {
+      output.append(element("p", "label", "Windows сравнит приоритет пакетов перед установкой."));
+    }
+    appendDriverBackup(controls, args, missingBackup, eligible, inbox);
   }
 }
 
-function appendDriverBackup(controls, args, missingBackup, eligible) {
-  const section = detailGroup(controls.output, "Резервная копия текущего драйвера");
-  const create = element("button", "button", "Создать резервную копию");
+function appendDriverBackup(controls, args, missingBackup, eligible, inbox) {
+  const section = detailGroup(controls.output, inbox ? "Встроенный драйвер для отката" : "Резервная копия текущего драйвера");
+  const create = element("button", "button", inbox ? "Сохранить запись для отката" : "Создать резервную копию");
   create.type = "button";
   create.dataset.driverAction = "";
   const actions = element("div", "tools");
   actions.append(create);
-  const reuse = eligible ? element("button", "button", "Использовать последнюю копию") : null;
+  const reuse = eligible ? element("button", "button", inbox ? "Использовать сохранённую запись" : "Использовать последнюю копию") : null;
   if (reuse) {
     reuse.type = "button";
     reuse.dataset.driverAction = "";
@@ -553,8 +559,9 @@ function appendDriverBackup(controls, args, missingBackup, eligible) {
     setBackupStatus(status, message, "ok");
     selectedBackup.replaceChildren();
     appendFields(selectedBackup, [
-      ["Папка резервной копии", backup.directory], ["Текущий INF", backup.publishedInf],
-      ["Файлов", numberFormat.format(backup.fileCount)], ["SHA-256 манифеста", backup.sha256],
+      [backup.inbox ? "Папка записи" : "Папка резервной копии", backup.directory], ["Текущий INF", backup.publishedInf],
+      backup.inbox ? ["Источник", "Хранилище Windows"] : ["Файлов", numberFormat.format(backup.fileCount)],
+      ["SHA-256 манифеста", backup.sha256],
       ["Создана", backupDate(backup.createdAt)]
     ]);
     appendBackupVerification(selectedBackup, {
@@ -565,17 +572,17 @@ function appendDriverBackup(controls, args, missingBackup, eligible) {
           ...args, backupDirectory: backup.directory, backupSha256: verification.sha256
         } }, "apply_driver_update");
       }
-    });
+    }, inbox);
   }
 
   create.addEventListener("click", () => operation(async () => {
     if (!isCurrent()) return;
-    setBackupStatus(status, "Создание резервной копии…", "busy");
+    setBackupStatus(status, inbox ? "Сохранение записи о встроенном драйвере…" : "Создание резервной копии…", "busy");
     const backup = await invoke("create_driver_backup", args);
-    showBackup(backup, "Резервная копия сохранена.");
+    showBackup(backup, inbox ? "Запись для отката сохранена." : "Резервная копия сохранена.");
   }, error => {
     if (isCurrent()) setBackupStatus(status,
-      parts(" ", "Не удалось создать резервную копию.", errorDetails(error)), "error");
+      parts(" ", inbox ? "Не удалось сохранить запись для отката." : "Не удалось создать резервную копию.", errorDetails(error)), "error");
   }));
 
   reuse?.addEventListener("click", () => operation(async () => {
@@ -583,21 +590,21 @@ function appendDriverBackup(controls, args, missingBackup, eligible) {
     setBackupStatus(status, "Поиск сохранённой копии…", "busy");
     const backups = await invoke("list_driver_backups", { instanceId: args.instanceId });
     if (!isCurrent()) return;
-    const matching = backups.find(backup => backup.sha256 && backup.driverVersion === args.currentVersion
+    const matching = backups.find(backup => backup.sha256 && Boolean(backup.inbox) === inbox && backup.driverVersion === args.currentVersion
       && backup.publishedInf?.toLowerCase() === args.currentInf.toLowerCase());
     if (!matching) {
-      setBackupStatus(status, "Подходящей сохранённой копии нет. Создайте новую копию.", "warning");
+      setBackupStatus(status, inbox ? "Подходящей записи для отката нет." : "Подходящей сохранённой копии нет.", "warning");
       return;
     }
-    showBackup(matching, "Сохранённая копия выбрана.");
+    showBackup(matching, inbox ? "Сохранённая запись выбрана." : "Сохранённая копия выбрана.");
   }, error => {
     if (isCurrent()) setBackupStatus(status,
       parts(" ", "Не удалось найти сохранённую копию.", errorDetails(error)), "error");
   }));
 }
 
-function appendBackupVerification(section, args, isCurrent, device, afterVerified) {
-  const button = element("button", "button", "Проверить копию для отката");
+function appendBackupVerification(section, args, isCurrent, device, afterVerified, inbox = false) {
+  const button = element("button", "button", inbox ? "Проверить запись для отката" : "Проверить копию для отката");
   button.type = "button";
   button.dataset.driverAction = "";
   button.disabled = busy;
@@ -610,17 +617,19 @@ function appendBackupVerification(section, args, isCurrent, device, afterVerifie
     if (!isCurrent()) return;
     operation(async () => {
       result.replaceChildren();
-      setBackupStatus(status, "Сверка контрольных сумм, каталога CAT и выбранного устройства…", "busy");
+      setBackupStatus(status, "Проверка источника отката и выбранного устройства…", "busy");
       const verification = await invoke("verify_driver_backup", args);
       if (!isCurrent()) return;
-      const message = verification.originalHashChecked
+      const message = verification.inbox
+        ? "Windows подтвердила встроенный драйвер, раздел INF и его версию."
+        : verification.originalHashChecked
         ? "Контрольные суммы совпали, подпись CAT и совместимость подтверждены."
         : "Подпись CAT, файлы и совместимость подтверждены. Сохранённая контрольная сумма манифеста отсутствует.";
       setBackupStatus(status, message, verification.originalHashChecked ? "ok" : "warning");
       appendFields(result, [
         ["INF резервной копии", verification.publishedInf],
         ["Версия драйвера", verification.driverVersion],
-        ["Повторно проверено файлов", numberFormat.format(verification.fileCount)],
+        verification.inbox ? ["Источник", "Хранилище Windows"] : ["Повторно проверено файлов", numberFormat.format(verification.fileCount)],
         ["Вычисленный SHA-256 манифеста", verification.sha256]
       ]);
       if (verification.restoreSupported && device?.driverInfPath && device?.driverVersion) {

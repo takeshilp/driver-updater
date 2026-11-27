@@ -49,6 +49,7 @@ fn installs_and_rolls_back_a_single_virtual_device() {
     fixture.install(ORIGINAL);
     let original = wait_for_binding(&fixture.id, ORIGINAL);
     assert!(!original.1.is_empty());
+    super::recovery::inbox_anchor(&fixture.id, ORIGINAL, &original.1, true).unwrap();
     fixture.install(REPLACEMENT);
     let replacement = wait_for_binding(&fixture.id, REPLACEMENT);
 
@@ -254,6 +255,35 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
         restored.1,
         before.len()
     );
+    if candidate.is_file() {
+        fixture.install(INBOX);
+        let inbox = wait_for_binding(&fixture.id, INBOX);
+        let checkpoint = super::backup_current(work.path(), &fixture.id, INBOX, &inbox.1).unwrap();
+        assert!(checkpoint.inbox);
+        assert_eq!(checkpoint.file_count, 0);
+        let checkpoint_dir = Path::new(&checkpoint.directory);
+        assert!(!checkpoint_dir.join("package").exists());
+        assert!(
+            super::verify_backup(work.path(), checkpoint_dir, None, &fixture.id)
+                .unwrap()
+                .inbox
+        );
+        let manifest = checkpoint_dir.join("manifest.json");
+        let checksum = checkpoint_dir.join("manifest.sha256");
+        let manifest_original = std::fs::read(&manifest).unwrap();
+        let checksum_original = std::fs::read(&checksum).unwrap();
+        let mut changed: serde_json::Value = serde_json::from_slice(&manifest_original).unwrap();
+        changed["inbox"]["sha256"] = "0".repeat(64).into();
+        let changed = serde_json::to_vec(&changed).unwrap();
+        use sha2::{Digest, Sha256};
+        std::fs::write(&manifest, &changed).unwrap();
+        std::fs::write(&checksum, hex::encode_upper(Sha256::digest(&changed))).unwrap();
+        assert!(super::verify_backup(work.path(), checkpoint_dir, None, &fixture.id).is_err());
+        std::fs::write(manifest, manifest_original).unwrap();
+        std::fs::write(checksum, checksum_original).unwrap();
+        exercise_oem_update(candidate, work.path(), &checkpoint, &fixture.id, &inbox);
+        println!("Windows inbox driver restored: {}@{}.", inbox.0, inbox.1);
+    }
     drop(fixture);
     assert_eq!(&bindings(), before, "Virtual OEM fixture was not removed");
 }
@@ -282,6 +312,13 @@ fn exercise_oem_update(
     assert_eq!(plan.blockers, ["backup_not_created"]);
     let source = report.driver_source(driver).unwrap();
     let fingerprint = super::package_fingerprint(driver).unwrap();
+    if !backup.inbox {
+        let staged = super::recovery::StagedOem::new(&source).unwrap();
+        let stage_name = staged.name.clone();
+        assert!(super::oem_source(&stage_name).is_some());
+        drop(staged);
+        assert!(super::oem_source(&stage_name).is_none());
+    }
     let backup_path = Path::new(&backup.directory);
     let sha256 = backup.sha256.as_deref().unwrap();
     let check_preparation = |directory, fingerprint| {
