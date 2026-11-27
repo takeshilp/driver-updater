@@ -1,4 +1,4 @@
-use super::recovery::{install_driver, restore, select_driver, stage};
+use super::recovery::{PreparedRestore, RecoveryScratch, install_driver, select_driver, stage};
 use crate::inventory;
 use std::collections::BTreeMap;
 use std::io;
@@ -35,6 +35,8 @@ fn installs_and_rolls_back_a_single_virtual_device() {
         "WDAGUtilityAccount",
         "Run this test only in Windows Sandbox"
     );
+
+    check_recovery_scratch();
 
     let before = bindings();
     assert!(before.len() >= 15, "Sandbox baseline is incomplete");
@@ -89,6 +91,75 @@ fn installs_and_rolls_back_a_single_virtual_device() {
     }
 }
 
+fn check_recovery_scratch() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::null;
+    use windows_sys::Win32::Security::{
+        CreateRestrictedToken, ImpersonateLoggedOnUser, LUA_TOKEN, RevertToSelf, TOKEN_DUPLICATE,
+        TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let scratch = RecoveryScratch::new().unwrap();
+    let private_file = scratch.0.join("verified.inf");
+    std::fs::write(&private_file, b"verified bytes").unwrap();
+
+    let regular = tempfile::tempdir().unwrap();
+    let regular_file = regular.path().join("regular.txt");
+    std::fs::write(&regular_file, b"regular bytes").unwrap();
+    let mut elevated = null_mut();
+    check(
+        unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE,
+                &mut elevated,
+            )
+        },
+        "Open Sandbox process access token",
+    );
+    let elevated = unsafe { OwnedHandle::from_raw_handle(elevated) };
+    let mut restricted = null_mut();
+    check(
+        unsafe {
+            CreateRestrictedToken(
+                elevated.as_raw_handle(),
+                LUA_TOKEN,
+                0,
+                null(),
+                0,
+                null(),
+                0,
+                null(),
+                &mut restricted,
+            )
+        },
+        "Create a standard-user access token",
+    );
+    let restricted = unsafe { OwnedHandle::from_raw_handle(restricted) };
+    check(
+        unsafe { ImpersonateLoggedOnUser(restricted.as_raw_handle()) },
+        "Use standard-user permissions for the access test",
+    );
+    let regular_read = std::fs::read(&regular_file);
+    let denied = [
+        std::fs::read(&private_file).map(|_| ()),
+        std::fs::write(&private_file, b"modified"),
+        std::fs::write(scratch.0.join("injected.inf"), b"injected"),
+    ];
+    check(unsafe { RevertToSelf() }, "Restore Sandbox permissions");
+
+    assert_eq!(regular_read.unwrap(), b"regular bytes");
+    for access in denied {
+        assert_eq!(access.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    }
+    assert_eq!(std::fs::read(&private_file).unwrap(), b"verified bytes");
+    let path = scratch.0.clone();
+    drop(scratch);
+    assert!(!path.exists(), "Recovery scratch directory was left behind");
+    println!("Standard-user token cannot read or change the recovery scratch directory.");
+}
+
 fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     const INBOX: &str = "c_swcomponent.inf";
     let mut fixture = Fixture::new(
@@ -112,17 +183,38 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
         "Remove unused fixture package",
     );
     assert!(super::oem_source(&published).is_none());
-    assert!(restore(work.path(), directory, &fixture.id, &published, &original.1).is_err());
+    let expected_sha256 = backup.sha256.as_deref().unwrap();
+    let prepare = |current_inf, current_version| {
+        PreparedRestore::prepare(
+            work.path(),
+            directory,
+            expected_sha256,
+            &fixture.id,
+            current_inf,
+            current_version,
+        )
+    };
+    assert!(prepare(&published, &original.1).is_err());
     assert!(super::oem_source(&published).is_none());
+
     let checksum = directory.join("manifest.sha256");
     let original_checksum = std::fs::read(&checksum).unwrap();
     std::fs::write(&checksum, "0".repeat(64)).unwrap();
-    assert!(restore(work.path(), directory, &fixture.id, INBOX, &replacement.1).is_err());
+    assert!(prepare(INBOX, &replacement.1).is_err());
     assert!(super::oem_source(&published).is_none());
     assert_eq!(wait_for_binding(&fixture.id, INBOX), replacement);
     std::fs::write(checksum, original_checksum).unwrap();
-    let (restored_inf, reboot) =
-        restore(work.path(), directory, &fixture.id, INBOX, &replacement.1).unwrap();
+
+    drop(prepare(INBOX, &replacement.1).unwrap());
+    assert!(super::oem_source(&published).is_none());
+    assert_eq!(wait_for_binding(&fixture.id, INBOX), replacement);
+
+    let approved = prepare(INBOX, &replacement.1).unwrap();
+    let source_inf = directory.join("package").join(inf.file_name().unwrap());
+    let original_bytes = std::fs::read(&source_inf).unwrap();
+    std::fs::write(&source_inf, b"changed after verification").unwrap();
+    let (restored_inf, reboot) = approved.apply().unwrap();
+    std::fs::write(source_inf, original_bytes).unwrap();
     assert!(!reboot);
     let restored = wait_for_binding(&fixture.id, &restored_inf);
     assert_eq!(restored.1, original.1);

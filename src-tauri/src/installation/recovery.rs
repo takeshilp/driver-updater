@@ -2,78 +2,183 @@ use super::{backup_hashes, checked_backup, current_binding, inspect_recovery_pac
 use crate::inventory;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
-use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
+use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows_sys::Win32::System::SystemInformation::{
+    GetSystemWindowsDirectoryW, GetWindowsDirectoryW,
+};
+use windows_sys::core::w;
 
-pub(super) fn restore(
-    work: &Path,
-    directory: &Path,
-    instance_id: &str,
-    current_inf: &str,
-    current_version: &str,
-) -> Result<(String, bool), String> {
-    current_binding(
-        &inventory::scan()?,
-        instance_id,
-        current_inf,
-        current_version,
-    )?;
-    let (result, manifest) = checked_backup(work, directory, None, instance_id)?;
-    if !result.original_hash_checked {
-        return Err("Для восстановления нужна сохранённая контрольная сумма манифеста.".into());
-    }
+pub(super) struct PreparedRestore<'a> {
+    private: RecoveryScratch,
+    manifest: super::BackupManifest,
+    instance_id: &'a str,
+    current_inf: &'a str,
+    current_version: &'a str,
+}
 
-    let published = stage(&directory.join("package").join(&manifest.inf))?;
-    let stored = oem_source(&published).ok_or("Windows не вернула путь к принятому пакету.")?;
-    let snapshot = inventory::scan()?;
-    current_binding(&snapshot, instance_id, current_inf, current_version)?;
-    inspect_recovery_package(
-        &stored,
-        work,
-        &snapshot,
-        &manifest,
-        instance_id,
-        &backup_hashes(&manifest.files)?,
-    )?;
-
-    let device = DeviceSet::open(instance_id)?;
-    let mut info = device.info;
-    let driver = select_driver(device.handle, &mut info, &published)?;
-    let driver_version = format!(
-        "{}.{}.{}.{}",
-        driver.DriverVersion >> 48,
-        (driver.DriverVersion >> 32) & 0xffff,
-        (driver.DriverVersion >> 16) & 0xffff,
-        driver.DriverVersion & 0xffff,
-    );
-    if super::parse_version(&driver_version) != super::parse_version(&manifest.driver_version) {
-        return Err("Версия выбранного Windows драйвера отличается от резервной копии.".into());
-    }
-    current_binding(
-        &inventory::scan()?,
-        instance_id,
-        current_inf,
-        current_version,
-    )?;
-    let reboot = install_driver(device.handle, &info, &driver)?;
-    if !reboot {
-        for _ in 0..20 {
-            if inventory::scan().is_ok_and(|snapshot| {
-                current_binding(&snapshot, instance_id, &published, &manifest.driver_version)
-                    .is_ok()
-            }) {
-                return Ok((published, false));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
+impl<'a> PreparedRestore<'a> {
+    pub(super) fn prepare(
+        work: &Path,
+        directory: &Path,
+        expected_sha256: &str,
+        instance_id: &'a str,
+        current_inf: &'a str,
+        current_version: &'a str,
+    ) -> Result<Self, String> {
+        current_binding(
+            &inventory::scan()?,
+            instance_id,
+            current_inf,
+            current_version,
+        )?;
+        let private = RecoveryScratch::new()?;
+        let (_, manifest, driver) = checked_backup(
+            work,
+            &private.0,
+            directory,
+            Some(expected_sha256),
+            instance_id,
+        )?;
+        if manifest.schema_version != 2 {
+            return Err(
+                "Для восстановления нужна копия с сохранённой контрольной суммой манифеста.".into(),
+            );
         }
-        return Err(
-            "Windows приняла команду, но не подтвердила привязку восстановленного драйвера.".into(),
-        );
+
+        let copy = private.0.join("package");
+        std::fs::create_dir(&copy).map_err(|error| error.to_string())?;
+        crate::packages::copy_backup_files(&directory.join("package"), &copy, &driver)?;
+        Ok(Self {
+            private,
+            manifest,
+            instance_id,
+            current_inf,
+            current_version,
+        })
     }
-    Ok((published, true))
+
+    pub(super) fn apply(self) -> Result<(String, bool), String> {
+        let Self {
+            private,
+            manifest,
+            instance_id,
+            current_inf,
+            current_version,
+        } = self;
+        current_binding(
+            &inventory::scan()?,
+            instance_id,
+            current_inf,
+            current_version,
+        )?;
+        let published = stage(&private.0.join("package").join(&manifest.inf))?;
+        let stored = oem_source(&published).ok_or("Windows не вернула путь к принятому пакету.")?;
+        let snapshot = inventory::scan()?;
+        current_binding(&snapshot, instance_id, current_inf, current_version)?;
+        inspect_recovery_package(
+            &stored,
+            &private.0,
+            &snapshot,
+            &manifest,
+            instance_id,
+            &backup_hashes(&manifest.files)?,
+        )?;
+
+        let device = DeviceSet::open(instance_id)?;
+        let mut info = device.info;
+        let driver = select_driver(device.handle, &mut info, &published)?;
+        let driver_version = format!(
+            "{}.{}.{}.{}",
+            driver.DriverVersion >> 48,
+            (driver.DriverVersion >> 32) & 0xffff,
+            (driver.DriverVersion >> 16) & 0xffff,
+            driver.DriverVersion & 0xffff,
+        );
+        if super::parse_version(&driver_version) != super::parse_version(&manifest.driver_version) {
+            return Err("Версия выбранного Windows драйвера отличается от резервной копии.".into());
+        }
+        current_binding(
+            &inventory::scan()?,
+            instance_id,
+            current_inf,
+            current_version,
+        )?;
+        let reboot = install_driver(device.handle, &info, &driver)?;
+        if !reboot {
+            for _ in 0..20 {
+                if inventory::scan().is_ok_and(|snapshot| {
+                    current_binding(&snapshot, instance_id, &published, &manifest.driver_version)
+                        .is_ok()
+                }) {
+                    return Ok((published, false));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            return Err(
+                "Windows приняла команду, но не подтвердила привязку восстановленного драйвера."
+                    .into(),
+            );
+        }
+        Ok((published, true))
+    }
+}
+
+pub(super) struct RecoveryScratch(pub(super) PathBuf);
+
+impl RecoveryScratch {
+    pub(super) fn new() -> Result<Self, String> {
+        let mut root = [0u16; 260];
+        let length = unsafe { GetSystemWindowsDirectoryW(root.as_mut_ptr(), root.len() as u32) };
+        if length == 0 || length as usize >= root.len() {
+            return Err("Не удалось определить системную папку Windows.".into());
+        }
+        use std::os::windows::ffi::OsStringExt;
+        let root = PathBuf::from(std::ffi::OsString::from_wide(&root[..length as usize]));
+        let mut id = [0u8; 16];
+        getrandom::fill(&mut id).map_err(|error| error.to_string())?;
+        let path = root.join(format!("DriverUpdater-{}", hex::encode(id)));
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+
+        // The directory is born with this ACL, before any verified files are copied.
+        let mut descriptor = null_mut();
+        native(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    w!("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)S:(ML;OICI;NW;;;HI)"),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    null_mut(),
+                )
+            },
+            "Не удалось подготовить права доступа к временной папке",
+        )?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let result = native(
+            unsafe { CreateDirectoryW(name.as_ptr(), &attributes) },
+            "Не удалось создать защищённую папку восстановления",
+        );
+        unsafe { LocalFree(descriptor) };
+        result?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for RecoveryScratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 pub(super) fn stage(inf: &Path) -> Result<String, String> {

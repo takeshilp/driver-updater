@@ -408,8 +408,21 @@ fn read_backup_manifest(directory: &Path) -> Result<(BackupManifest, Vec<u8>), S
     Ok((manifest, raw))
 }
 
+fn backup_root(work: &Path) -> Result<Option<PathBuf>, String> {
+    let root = work.join("backups");
+    match crate::packages::checked_metadata(&root)? {
+        Some(entry) if entry.is_dir() => std::fs::canonicalize(root)
+            .map(Some)
+            .map_err(backup_read_error),
+        Some(_) => Err("Хранилище резервных копий не является папкой.".into()),
+        None => Ok(None),
+    }
+}
+
 pub fn list_backups(work: &Path, instance_id: &str) -> Result<Vec<DriverBackup>, String> {
-    let root = crate::packages::work_directory(&work.join("backups"))?;
+    let Some(root) = backup_root(work)? else {
+        return Ok(Vec::new());
+    };
     let mut backups = Vec::new();
     for entry in std::fs::read_dir(root).map_err(backup_read_error)? {
         let directory = entry.map_err(backup_read_error)?.path();
@@ -451,19 +464,20 @@ pub fn verify_backup(
     expected_sha256: Option<&str>,
     instance_id: &str,
 ) -> Result<VerifiedBackup, String> {
-    checked_backup(work, directory, expected_sha256, instance_id).map(|(result, _)| result)
+    checked_backup(work, work, directory, expected_sha256, instance_id).map(|(result, _, _)| result)
 }
 
 fn checked_backup(
     work: &Path,
+    inspection_work: &Path,
     directory: &Path,
     expected_sha256: Option<&str>,
     instance_id: &str,
-) -> Result<(VerifiedBackup, BackupManifest), String> {
+) -> Result<(VerifiedBackup, BackupManifest, DriverReport), String> {
     use crate::packages::{checked_metadata, checked_relative};
     use sha2::{Digest, Sha256};
 
-    let root = crate::packages::work_directory(&work.join("backups"))?;
+    let root = backup_root(work)?.ok_or("Хранилище резервных копий не найдено.")?;
     if directory.parent() != Some(root.as_path()) || !is_backup_directory(directory) {
         return Err("Выбрана папка вне хранилища резервных копий.".into());
     }
@@ -543,9 +557,9 @@ fn checked_backup(
         return Err("Состав папки копии отличается от манифеста.".into());
     }
 
-    inspect_recovery_package(
+    let driver = inspect_recovery_package(
         &package.join(inf_path),
-        work,
+        inspection_work,
         &inventory,
         &manifest,
         instance_id,
@@ -558,7 +572,7 @@ fn checked_backup(
         sha256,
         original_hash_checked,
     };
-    Ok((result, manifest))
+    Ok((result, manifest, driver))
 }
 
 fn inspect_recovery_package(
@@ -568,9 +582,9 @@ fn inspect_recovery_package(
     manifest: &BackupManifest,
     instance_id: &str,
     expected: &std::collections::HashMap<String, &str>,
-) -> Result<(), String> {
-    let checked = crate::packages::inspect(inf, &work.join("packages"), inventory)?;
-    let driver = checked.drivers.first().ok_or("В копии отсутствует INF.")?;
+) -> Result<DriverReport, String> {
+    let mut checked = crate::packages::inspect(inf, &work.join("packages"), inventory)?;
+    let driver = checked.drivers.pop().ok_or("В копии отсутствует INF.")?;
     if !driver.files_verified
         || !driver.issues.is_empty()
         || driver.catalog_name.as_deref() != Some(&manifest.catalog)
@@ -589,7 +603,7 @@ fn inspect_recovery_package(
     if &backup_hashes(&driver.files)? != expected {
         return Err("Хеши файлов копии отличаются от сохранённых.".into());
     }
-    Ok(())
+    Ok(driver)
 }
 
 fn backup_hashes(
