@@ -328,7 +328,7 @@ function appendInstallationPlan(parent, report, driver, matches) {
   planControls = controls;
   updatePlanActions();
   select.addEventListener("change", () => {
-    controls.backup = null;
+    controls.backupAction = null;
     output.replaceChildren();
     setStatus("plan-status", "");
   });
@@ -337,7 +337,7 @@ function appendInstallationPlan(parent, report, driver, matches) {
     if (!select.value || planControls !== controls) return;
     const instanceId = select.value;
     operation(async () => {
-      controls.backup = null;
+      controls.backupAction = null;
       output.replaceChildren();
       setStatus("plan-status", "Подготовка плана…", "busy");
       const selection = {
@@ -400,11 +400,11 @@ function appendDriverBackup(controls, args, missingBackup) {
   status.id = "backup-status";
   status.setAttribute("role", "status");
   section.append(button, status);
-  controls.backup = button;
+  controls.backupAction = button;
   updatePlanActions();
 
   const isCurrent = () =>
-    planControls === controls && controls.backup === button && controls.select.value === args.instanceId;
+    planControls === controls && controls.backupAction === button && controls.select.value === args.instanceId;
   button.addEventListener("click", () => {
     if (!isCurrent()) return;
     operation(async () => {
@@ -413,22 +413,61 @@ function appendDriverBackup(controls, args, missingBackup) {
       if (!isCurrent()) return;
 
       button.hidden = true;
-      controls.backup = null;
       if (missingBackup) {
         const blockers = missingBackup.parentElement;
         missingBackup.remove();
         if (!blockers.childElementCount) blockers.parentElement.remove();
       }
       const date = new Date(backup.createdAt);
-      setStatus("backup-status", "Копия создана и проверена. Проверка восстановления остаётся отдельным шагом.", "ok");
+      setStatus("backup-status", "Резервная копия сохранена.", "ok");
       appendFields(section, [
         ["Папка резервной копии", backup.directory], ["Текущий INF", backup.publishedInf],
         ["Проверено файлов", numberFormat.format(backup.fileCount)], ["SHA-256 манифеста", backup.sha256],
         ["Создана", Number.isNaN(date.getTime()) ? null : timeFormat.format(date)]
       ]);
+      appendBackupVerification(controls, section, {
+        directory: backup.directory, expectedSha256: backup.sha256, instanceId: args.instanceId
+      });
     }, error => {
       if (isCurrent()) {
         setStatus("backup-status", parts(" ", "Не удалось создать резервную копию.", errorDetails(error)), "error");
+      }
+    });
+  });
+}
+
+function appendBackupVerification(controls, section, args) {
+  const button = element("button", "button", "Проверить копию для отката");
+  button.type = "button";
+  const status = element("p", "status");
+  status.id = "backup-verification-status";
+  status.setAttribute("role", "status");
+  const result = element("div");
+  section.append(button, status, result);
+  controls.backupAction = button;
+  updatePlanActions();
+
+  const isCurrent = () =>
+    planControls === controls && controls.backupAction === button && controls.select.value === args.instanceId;
+  button.addEventListener("click", () => {
+    if (!isCurrent()) return;
+    operation(async () => {
+      result.replaceChildren();
+      setStatus("backup-verification-status", "Сверка контрольных сумм, каталога CAT и выбранного устройства…", "busy");
+      const verification = await invoke("verify_driver_backup", args);
+      if (!isCurrent()) return;
+      setStatus("backup-verification-status",
+        "Контрольные суммы совпали, каталог CAT подтверждён, выбранное устройство проверено повторно. Восстановление остаётся отдельным шагом.",
+        "ok");
+      appendFields(result, [
+        ["INF резервной копии", verification.publishedInf],
+        ["Версия драйвера", verification.driverVersion],
+        ["Повторно проверено файлов", numberFormat.format(verification.fileCount)],
+        ["SHA-256 манифеста", verification.sha256]
+      ]);
+    }, error => {
+      if (isCurrent()) {
+        setStatus("backup-verification-status", parts(" ", "Не удалось проверить копию для отката.", errorDetails(error)), "error");
       }
     });
   });
@@ -473,7 +512,7 @@ function updatePlanActions() {
   if (!planControls) return;
   planControls.select.disabled = busy;
   planControls.submit.disabled = busy;
-  if (planControls.backup) planControls.backup.disabled = busy;
+  if (planControls.backupAction) planControls.backupAction.disabled = busy;
 }
 
 function updateActions() {

@@ -51,7 +51,7 @@ pub struct PackageIssue {
     pub native_code: Option<i32>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileEvidence {
     pub path: String,
@@ -376,7 +376,7 @@ fn regular_file_within(root: &Path, relative: &Path) -> Result<bool, String> {
     Ok(checked_metadata(&path)?.is_some_and(|metadata| metadata.is_file()))
 }
 
-fn checked_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
+pub(crate) fn checked_metadata(path: &Path) -> Result<Option<fs::Metadata>, String> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_attributes() & REPARSE_POINT != 0 => {
             Err("The package path refers to a reparse point".into())
@@ -527,7 +527,7 @@ fn check_component(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn checked_relative(name: &str) -> Result<PathBuf, String> {
+pub(crate) fn checked_relative(name: &str) -> Result<PathBuf, String> {
     let mut path = PathBuf::new();
     for part in name.split(['/', '\\']) {
         check_component(part)?;

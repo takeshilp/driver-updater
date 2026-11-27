@@ -331,6 +331,186 @@ fn backup_io(error: impl std::fmt::Display) -> String {
     format!("Не удалось сохранить резервную копию ({error}).")
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupManifest {
+    schema_version: u32,
+    instance_id: String,
+    class_guid: String,
+    hardware_ids: Vec<String>,
+    published_inf: String,
+    driver_version: String,
+    inf: String,
+    catalog: String,
+    files: Vec<crate::packages::FileEvidence>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedBackup {
+    published_inf: String,
+    driver_version: String,
+    file_count: usize,
+    sha256: String,
+}
+
+pub fn verify_backup(
+    work: &Path,
+    directory: &Path,
+    expected_sha256: &str,
+    instance_id: &str,
+) -> Result<VerifiedBackup, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+
+    let root = crate::packages::work_directory(&work.join("backups"))?;
+    if directory.parent() != Some(root.as_path())
+        || !directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.strip_prefix("backup-").is_some_and(|id| {
+                    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+            })
+    {
+        return Err("Выбрана папка вне хранилища резервных копий.".into());
+    }
+    let manifest_path = directory.join("manifest.json");
+    let package = directory.join("package");
+    use crate::packages::{checked_metadata, checked_relative};
+    if !checked_metadata(directory)?.is_some_and(|entry| entry.is_dir())
+        || !checked_metadata(&package)?.is_some_and(|entry| entry.is_dir())
+        || !checked_metadata(&manifest_path)?.is_some_and(|entry| entry.is_file())
+    {
+        return Err("В резервной копии отсутствует манифест или папка пакета.".into());
+    }
+
+    const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+    let mut raw = Vec::new();
+    File::open(&manifest_path)
+        .map_err(backup_io)?
+        .take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(backup_io)?;
+    if raw.len() as u64 > MAX_MANIFEST_BYTES {
+        return Err("Размер манифеста резервной копии превышен.".into());
+    }
+    let sha256 = hex::encode_upper(Sha256::digest(&raw));
+    if !sha256.eq_ignore_ascii_case(expected_sha256) {
+        return Err("SHA-256 манифеста отличается от сохранённого.".into());
+    }
+    let manifest: BackupManifest = serde_json::from_slice(&raw).map_err(backup_io)?;
+    if manifest.schema_version != 1
+        || !manifest.instance_id.eq_ignore_ascii_case(instance_id)
+        || parse_version(&manifest.driver_version).is_none()
+        || rollback_state(Some(&manifest.published_inf), |_| true) != "source_available"
+    {
+        return Err("Манифест копии не соответствует выбранному устройству или формату.".into());
+    }
+
+    let inventory = crate::inventory::scan()?;
+    let device = inventory
+        .devices
+        .iter()
+        .find(|device| device.is_present && device.instance_id.eq_ignore_ascii_case(instance_id))
+        .ok_or("Устройство отсутствует. Подключите его и повторите проверку.")?;
+    if !same_class(&manifest.class_guid, &device.class_guid)
+        || manifest.hardware_ids.len() != device.hardware_ids.len()
+        || !manifest
+            .hardware_ids
+            .iter()
+            .zip(&device.hardware_ids)
+            .all(|(old, new)| old.eq_ignore_ascii_case(new))
+    {
+        return Err("Аппаратные идентификаторы или класс устройства изменились.".into());
+    }
+
+    let inf_path = checked_relative(&manifest.inf)?;
+    if inf_path.components().count() != 1 {
+        return Err("В манифесте указан неверный путь к INF.".into());
+    }
+    let expected = backup_hashes(&manifest.files)?;
+    let mut pending = vec![package.clone()];
+    let mut file_count = 0;
+    while let Some(folder) = pending.pop() {
+        for entry in std::fs::read_dir(folder).map_err(backup_io)? {
+            let path = entry.map_err(backup_io)?.path();
+            let metadata = checked_metadata(&path)?.ok_or("Файл копии исчез во время проверки.")?;
+            let relative = path.strip_prefix(&package).map_err(backup_io)?;
+            checked_relative(&relative.to_string_lossy())?;
+            let key = relative
+                .to_string_lossy()
+                .replace('/', "\\")
+                .to_ascii_lowercase();
+            if metadata.is_dir() {
+                let prefix = format!("{key}\\");
+                if !expected.keys().any(|name| name.starts_with(&prefix)) {
+                    return Err("В копии обнаружена лишняя папка.".into());
+                }
+                pending.push(path);
+            } else if metadata.is_file() && expected.contains_key(&key) {
+                file_count += 1;
+            } else {
+                return Err("В копии обнаружен лишний файл.".into());
+            }
+        }
+    }
+    if file_count != expected.len() {
+        return Err("Состав папки копии отличается от манифеста.".into());
+    }
+
+    let checked =
+        crate::packages::inspect(&package.join(inf_path), &work.join("packages"), &inventory)?;
+    let driver = checked.drivers.first().ok_or("В копии отсутствует INF.")?;
+    if !driver.files_verified
+        || !driver.issues.is_empty()
+        || driver.catalog_name.as_deref() != Some(&manifest.catalog)
+        || driver.driver_version.as_deref().and_then(parse_version)
+            != parse_version(&manifest.driver_version)
+        || !driver
+            .class_guid
+            .as_deref()
+            .is_some_and(|guid| same_class(guid, &manifest.class_guid))
+        || !driver.candidates.iter().any(|target| {
+            target.match_kind == "hardware" && target.instance_id.eq_ignore_ascii_case(instance_id)
+        })
+    {
+        return Err("Windows не подтвердила подпись или совместимость файла INF из копии.".into());
+    }
+    if backup_hashes(&driver.files)? != expected {
+        return Err("Хеши файлов копии отличаются от сохранённых.".into());
+    }
+    Ok(VerifiedBackup {
+        published_inf: manifest.published_inf,
+        driver_version: manifest.driver_version,
+        file_count,
+        sha256,
+    })
+}
+
+fn backup_hashes(
+    files: &[crate::packages::FileEvidence],
+) -> Result<std::collections::HashMap<String, &str>, String> {
+    let mut hashes = std::collections::HashMap::new();
+    for file in files {
+        let key = crate::packages::checked_relative(&file.path)?
+            .to_string_lossy()
+            .replace('/', "\\")
+            .to_ascii_lowercase();
+        if file.sha256.len() != 64
+            || !file.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || hashes.insert(key, file.sha256.as_str()).is_some()
+        {
+            return Err("В манифесте неверный хеш или повтор имени файла.".into());
+        }
+    }
+    if hashes.is_empty() {
+        return Err("Манифест не содержит файлов драйвера.".into());
+    }
+    Ok(hashes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,10 +649,40 @@ DriverVer=01/02/2025,12.34.56.78
                                 .to_string_lossy()
                                 .starts_with(".pending-"))
                     );
+                    let checked =
+                        verify_backup(work.path(), &path, &saved.sha256, &device.instance_id)
+                            .unwrap();
+                    assert_eq!(checked.file_count, saved.file_count);
+                    assert!(
+                        verify_backup(work.path(), &path, &"0".repeat(64), &device.instance_id)
+                            .is_err()
+                    );
+                    assert!(
+                        verify_backup(work.path(), &path, &saved.sha256, "ANOTHER-DEVICE").is_err()
+                    );
+
+                    let extra = path.join("package").join("unexpected.txt");
+                    std::fs::write(&extra, b"extra").unwrap();
+                    assert!(
+                        verify_backup(work.path(), &path, &saved.sha256, &device.instance_id)
+                            .is_err()
+                    );
+                    std::fs::remove_file(&extra).unwrap();
+
                     let copied_inf = path.join("package").join(record["inf"].as_str().unwrap());
-                    let rechecked =
-                        crate::packages::inspect(&copied_inf, work.path(), &inventory).unwrap();
-                    assert!(rechecked.drivers[0].files_verified);
+                    let original_inf = std::fs::read(&copied_inf).unwrap();
+                    let mut changed = original_inf.clone();
+                    changed[0] ^= 1;
+                    std::fs::write(&copied_inf, &changed).unwrap();
+                    assert!(
+                        verify_backup(work.path(), &path, &saved.sha256, &device.instance_id)
+                            .is_err()
+                    );
+                    std::fs::write(&copied_inf, &original_inf).unwrap();
+                    assert!(
+                        verify_backup(work.path(), &path, &saved.sha256, &device.instance_id)
+                            .is_ok()
+                    );
                     assert!(
                         backup_current(work.path(), &device.instance_id, inf, "0.0.0.0").is_err()
                     );

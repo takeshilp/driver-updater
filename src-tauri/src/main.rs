@@ -297,6 +297,25 @@ async fn create_driver_backup(
     .await
 }
 
+#[tauri::command]
+async fn verify_driver_backup(
+    state: State<'_, AppState>,
+    directory: String,
+    expected_sha256: String,
+    instance_id: String,
+) -> AppResult<installation::VerifiedBackup> {
+    let work = state.work.clone();
+    blocking(move || {
+        installation::verify_backup(
+            &work,
+            std::path::Path::new(&directory),
+            &expected_sha256,
+            &instance_id,
+        )
+    })
+    .await
+}
+
 fn main() {
     let portable_root = self_update::root();
     if portable_root
@@ -357,7 +376,8 @@ fn main() {
             inspect_package,
             cancel_package,
             preview_installation,
-            create_driver_backup
+            create_driver_backup,
+            verify_driver_backup
         ])
         .run(tauri::generate_context!())
         .expect("Driver Updater failed to start");
