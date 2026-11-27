@@ -298,10 +298,19 @@ async fn create_driver_backup(
 }
 
 #[tauri::command]
+async fn list_driver_backups(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> AppResult<Vec<installation::DriverBackup>> {
+    let work = state.work.clone();
+    blocking(move || installation::list_backups(&work, &instance_id)).await
+}
+
+#[tauri::command]
 async fn verify_driver_backup(
     state: State<'_, AppState>,
     directory: String,
-    expected_sha256: String,
+    expected_sha256: Option<String>,
     instance_id: String,
 ) -> AppResult<installation::VerifiedBackup> {
     let work = state.work.clone();
@@ -309,7 +318,7 @@ async fn verify_driver_backup(
         installation::verify_backup(
             &work,
             std::path::Path::new(&directory),
-            &expected_sha256,
+            expected_sha256.as_deref(),
             &instance_id,
         )
     })
@@ -377,6 +386,7 @@ fn main() {
             cancel_package,
             preview_installation,
             create_driver_backup,
+            list_driver_backups,
             verify_driver_backup
         ])
         .run(tauri::generate_context!())

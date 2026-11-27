@@ -2,6 +2,7 @@ use crate::inventory::Device;
 use crate::packages::{DeviceMatch, DriverReport, PackageReport};
 use serde::Serialize;
 use std::fs::File;
+use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -189,7 +190,8 @@ fn oem_source(published_name: &str) -> Option<PathBuf> {
 pub struct DriverBackup {
     directory: String,
     published_inf: String,
-    sha256: String,
+    driver_version: String,
+    sha256: Option<String>,
     file_count: usize,
     created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -262,7 +264,7 @@ pub fn backup_current(
 
     let created_at = chrono::Utc::now();
     let manifest = serde_json::to_vec_pretty(&serde_json::json!({
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "createdAt": created_at,
         "instanceId": device.instance_id,
         "classGuid": device.class_guid,
@@ -280,6 +282,10 @@ pub fn backup_current(
     saved.write_all(&manifest).map_err(backup_io)?;
     saved.sync_all().map_err(backup_io)?;
     drop(saved);
+    let mut checksum = File::create(staging.path().join("manifest.sha256")).map_err(backup_io)?;
+    checksum.write_all(hash.as_bytes()).map_err(backup_io)?;
+    checksum.sync_all().map_err(backup_io)?;
+    drop(checksum);
 
     let id = staging
         .path()
@@ -292,7 +298,8 @@ pub fn backup_current(
     Ok(DriverBackup {
         directory: destination.display().to_string(),
         published_inf: expected_inf.to_owned(),
-        sha256: hash,
+        driver_version: expected_version.to_owned(),
+        sha256: Some(hash),
         file_count: driver.files.len(),
         created_at,
     })
@@ -335,6 +342,7 @@ fn backup_io(error: impl std::fmt::Display) -> String {
 #[serde(rename_all = "camelCase")]
 struct BackupManifest {
     schema_version: u32,
+    created_at: chrono::DateTime<chrono::Utc>,
     instance_id: String,
     class_guid: String,
     hardware_ids: Vec<String>,
@@ -352,63 +360,129 @@ pub struct VerifiedBackup {
     driver_version: String,
     file_count: usize,
     sha256: String,
+    original_hash_checked: bool,
+}
+
+fn is_backup_directory(directory: &Path) -> bool {
+    directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("backup-"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
+fn read_backup_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    if !crate::packages::checked_metadata(path)?.is_some_and(|entry| entry.is_file()) {
+        return Err("В резервной копии отсутствует файл манифеста или контрольной суммы.".into());
+    }
+    let mut raw = Vec::new();
+    File::open(path)
+        .map_err(backup_read_error)?
+        .take(limit + 1)
+        .read_to_end(&mut raw)
+        .map_err(backup_read_error)?;
+    if raw.len() as u64 > limit {
+        return Err("Превышен допустимый размер файла манифеста или контрольной суммы.".into());
+    }
+    Ok(raw)
+}
+
+fn backup_read_error(error: impl std::fmt::Display) -> String {
+    format!("Не удалось прочитать резервную копию ({error}).")
+}
+
+fn stored_backup_hash(directory: &Path) -> Result<String, String> {
+    let bytes = read_backup_file(&directory.join("manifest.sha256"), 64)?;
+    if bytes.len() != 64 || !bytes.iter().all(u8::is_ascii_hexdigit) {
+        return Err("Контрольная сумма манифеста повреждена.".into());
+    }
+    String::from_utf8(bytes).map_err(backup_read_error)
+}
+
+fn read_backup_manifest(directory: &Path) -> Result<(BackupManifest, Vec<u8>), String> {
+    if !crate::packages::checked_metadata(directory)?.is_some_and(|entry| entry.is_dir()) {
+        return Err("Папка резервной копии недоступна.".into());
+    }
+    let raw = read_backup_file(&directory.join("manifest.json"), 16 * 1024 * 1024)?;
+    let manifest = serde_json::from_slice(&raw).map_err(backup_read_error)?;
+    Ok((manifest, raw))
+}
+
+pub fn list_backups(work: &Path, instance_id: &str) -> Result<Vec<DriverBackup>, String> {
+    let root = crate::packages::work_directory(&work.join("backups"))?;
+    let mut backups = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(backup_read_error)? {
+        let directory = entry.map_err(backup_read_error)?.path();
+        if !is_backup_directory(&directory) {
+            continue;
+        }
+        let Ok((manifest, _)) = read_backup_manifest(&directory) else {
+            continue;
+        };
+        if !manifest.instance_id.eq_ignore_ascii_case(instance_id) {
+            continue;
+        }
+        let sha256 = if manifest.schema_version == 2 {
+            stored_backup_hash(&directory).ok()
+        } else {
+            None
+        };
+        backups.push(DriverBackup {
+            directory: directory.display().to_string(),
+            published_inf: manifest.published_inf,
+            driver_version: manifest.driver_version,
+            sha256,
+            file_count: manifest.files.len(),
+            created_at: manifest.created_at,
+        });
+    }
+    backups.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then(left.directory.cmp(&right.directory))
+    });
+    Ok(backups)
 }
 
 pub fn verify_backup(
     work: &Path,
     directory: &Path,
-    expected_sha256: &str,
+    expected_sha256: Option<&str>,
     instance_id: &str,
 ) -> Result<VerifiedBackup, String> {
+    use crate::packages::{checked_metadata, checked_relative};
     use sha2::{Digest, Sha256};
-    use std::io::Read;
 
     let root = crate::packages::work_directory(&work.join("backups"))?;
-    if directory.parent() != Some(root.as_path())
-        || !directory
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                name.strip_prefix("backup-").is_some_and(|id| {
-                    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                })
-            })
-    {
+    if directory.parent() != Some(root.as_path()) || !is_backup_directory(directory) {
         return Err("Выбрана папка вне хранилища резервных копий.".into());
     }
-    let manifest_path = directory.join("manifest.json");
+    let (manifest, raw) = read_backup_manifest(directory)?;
     let package = directory.join("package");
-    use crate::packages::{checked_metadata, checked_relative};
-    if !checked_metadata(directory)?.is_some_and(|entry| entry.is_dir())
-        || !checked_metadata(&package)?.is_some_and(|entry| entry.is_dir())
-        || !checked_metadata(&manifest_path)?.is_some_and(|entry| entry.is_file())
-    {
-        return Err("В резервной копии отсутствует манифест или папка пакета.".into());
+    if !checked_metadata(&package)?.is_some_and(|entry| entry.is_dir()) {
+        return Err("В резервной копии отсутствует папка пакета.".into());
     }
-
-    const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
-    let mut raw = Vec::new();
-    File::open(&manifest_path)
-        .map_err(backup_io)?
-        .take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut raw)
-        .map_err(backup_io)?;
-    if raw.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err("Размер манифеста резервной копии превышен.".into());
-    }
-    let sha256 = hex::encode_upper(Sha256::digest(&raw));
-    if !sha256.eq_ignore_ascii_case(expected_sha256) {
-        return Err("SHA-256 манифеста отличается от сохранённого.".into());
-    }
-    let manifest: BackupManifest = serde_json::from_slice(&raw).map_err(backup_io)?;
-    if manifest.schema_version != 1
+    if !matches!(manifest.schema_version, 1 | 2)
         || !manifest.instance_id.eq_ignore_ascii_case(instance_id)
         || parse_version(&manifest.driver_version).is_none()
         || rollback_state(Some(&manifest.published_inf), |_| true) != "source_available"
     {
         return Err("Манифест копии не соответствует выбранному устройству или формату.".into());
     }
-
+    let sha256 = hex::encode_upper(Sha256::digest(&raw));
+    let stored = (manifest.schema_version == 2
+        || checked_metadata(&directory.join("manifest.sha256"))?.is_some())
+    .then(|| stored_backup_hash(directory))
+    .transpose()?;
+    if expected_sha256
+        .into_iter()
+        .chain(stored.as_deref())
+        .any(|expected| !sha256.eq_ignore_ascii_case(expected))
+    {
+        return Err("SHA-256 манифеста отличается от сохранённого.".into());
+    }
+    let original_hash_checked = expected_sha256.is_some() || stored.is_some();
     let inventory = crate::inventory::scan()?;
     let device = inventory
         .devices
@@ -486,6 +560,7 @@ pub fn verify_backup(
         driver_version: manifest.driver_version,
         file_count,
         sha256,
+        original_hash_checked,
     })
 }
 
@@ -631,8 +706,10 @@ DriverVer=01/02/2025,12.34.56.78
                     use sha2::{Digest, Sha256};
                     let path = PathBuf::from(saved.directory);
                     let manifest = std::fs::read(path.join("manifest.json")).unwrap();
-                    assert_eq!(hex::encode_upper(Sha256::digest(&manifest)), saved.sha256);
+                    let sha256 = saved.sha256.as_deref().unwrap();
+                    assert_eq!(hex::encode_upper(Sha256::digest(&manifest)), sha256);
                     let record: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+                    assert_eq!(record["schemaVersion"], 2);
                     assert_eq!(record["publishedInf"], inf.as_str());
                     assert_eq!(record["instanceId"], device.instance_id.as_str());
                     assert_eq!(record["files"].as_array().unwrap().len(), saved.file_count);
@@ -653,21 +730,49 @@ DriverVer=01/02/2025,12.34.56.78
                                 .starts_with(".pending-"))
                     );
                     let checked =
-                        verify_backup(work.path(), &path, &saved.sha256, &device.instance_id)
+                        verify_backup(work.path(), &path, Some(sha256), &device.instance_id)
                             .unwrap();
                     assert_eq!(checked.file_count, saved.file_count);
+                    assert!(checked.original_hash_checked);
+                    let listed =
+                        list_backups(work.path(), &device.instance_id.to_ascii_lowercase())
+                            .unwrap();
+                    assert_eq!(listed.len(), 1);
+                    assert_eq!(listed[0].sha256.as_deref(), Some(sha256));
+                    assert_eq!(listed[0].driver_version, version.as_str());
                     assert!(
-                        verify_backup(work.path(), &path, &"0".repeat(64), &device.instance_id)
-                            .is_err()
+                        list_backups(work.path(), "ANOTHER-DEVICE")
+                            .unwrap()
+                            .is_empty()
+                    );
+                    let checksum = path.join("manifest.sha256");
+                    std::fs::remove_file(&checksum).unwrap();
+                    assert!(verify_backup(work.path(), &path, None, &device.instance_id).is_err());
+                    std::fs::write(&checksum, "0".repeat(64)).unwrap();
+                    assert!(verify_backup(work.path(), &path, None, &device.instance_id).is_err());
+                    std::fs::write(&checksum, sha256).unwrap();
+                    assert!(
+                        verify_backup(work.path(), &path, None, &device.instance_id)
+                            .unwrap()
+                            .original_hash_checked
                     );
                     assert!(
-                        verify_backup(work.path(), &path, &saved.sha256, "ANOTHER-DEVICE").is_err()
+                        verify_backup(
+                            work.path(),
+                            &path,
+                            Some(&"0".repeat(64)),
+                            &device.instance_id
+                        )
+                        .is_err()
+                    );
+                    assert!(
+                        verify_backup(work.path(), &path, Some(sha256), "ANOTHER-DEVICE").is_err()
                     );
 
                     let extra = path.join("package").join("unexpected.txt");
                     std::fs::write(&extra, b"extra").unwrap();
                     assert!(
-                        verify_backup(work.path(), &path, &saved.sha256, &device.instance_id)
+                        verify_backup(work.path(), &path, Some(sha256), &device.instance_id)
                             .is_err()
                     );
                     std::fs::remove_file(&extra).unwrap();
@@ -678,12 +783,12 @@ DriverVer=01/02/2025,12.34.56.78
                     changed[0] ^= 1;
                     std::fs::write(&copied_inf, &changed).unwrap();
                     assert!(
-                        verify_backup(work.path(), &path, &saved.sha256, &device.instance_id)
+                        verify_backup(work.path(), &path, Some(sha256), &device.instance_id)
                             .is_err()
                     );
                     std::fs::write(&copied_inf, &original_inf).unwrap();
                     assert!(
-                        verify_backup(work.path(), &path, &saved.sha256, &device.instance_id)
+                        verify_backup(work.path(), &path, Some(sha256), &device.instance_id)
                             .is_ok()
                     );
                     assert!(
@@ -694,6 +799,22 @@ DriverVer=01/02/2025,12.34.56.78
                             .unwrap()
                             .count(),
                         1
+                    );
+                    let manifest_path = path.join("manifest.json");
+                    let mut legacy = record;
+                    legacy["schemaVersion"] = 1.into();
+                    std::fs::write(&manifest_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+                    assert!(verify_backup(work.path(), &path, None, &device.instance_id).is_err());
+                    std::fs::remove_file(&checksum).unwrap();
+                    assert!(
+                        list_backups(work.path(), &device.instance_id).unwrap()[0]
+                            .sha256
+                            .is_none()
+                    );
+                    assert!(
+                        !verify_backup(work.path(), &path, None, &device.instance_id)
+                            .unwrap()
+                            .original_hash_checked
                     );
                     println!(
                         "Verified {} files in backup of {} ({})",

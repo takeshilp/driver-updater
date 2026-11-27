@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Binary,
-    [Parameter(Mandatory)][string]$LocalState
+    [Parameter(Mandatory)][string]$LocalState,
+    [string]$OemFixture
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,6 +10,13 @@ $inputDir = Join-Path $session 'input'
 $outputDir = Join-Path $session 'output'
 $null = New-Item -ItemType Directory -Path $inputDir,$outputDir -Force
 Copy-Item -LiteralPath $Binary -Destination (Join-Path $inputDir 'binding-test.exe')
+if ($OemFixture) {
+    $fixture = Get-Item -LiteralPath $OemFixture
+    if (-not $fixture.PSIsContainer -or -not (Test-Path -LiteralPath (Join-Path $fixture.FullName 'rzs3lwi_00c1.inf') -PathType Leaf)) {
+        throw 'Expected the verified Razer SoftwareComponent backup package.'
+    }
+    Copy-Item -LiteralPath $fixture.FullName -Destination (Join-Path $inputDir 'oem') -Recurse
+}
 @"
 `$ErrorActionPreference = 'Stop'
 `$env:DRIVERUPDATER_SANDBOX_BINDING = '1'
@@ -54,6 +62,9 @@ try {
     Write-Host $log
     if ((Get-Content -LiteralPath $exitFile -Raw).Trim() -ne '0' -or $log -notmatch 'test result: ok\. 1 passed;') {
         throw "Sandbox binding test failed. Session: $session"
+    }
+    if ($OemFixture -and $log -notmatch 'OEM backup restored:') {
+        throw "Sandbox OEM restore did not run. Session: $session"
     }
 } finally {
     Get-CimInstance Win32_Process -Filter "Name = 'WindowsSandboxRemoteSession.exe'" | Where-Object {

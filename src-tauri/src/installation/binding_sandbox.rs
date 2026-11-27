@@ -2,6 +2,8 @@ use crate::inventory;
 use std::collections::BTreeMap;
 use std::io;
 use std::mem::{size_of, size_of_val};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::null_mut;
 use std::thread::sleep;
 use std::time::Duration;
@@ -39,7 +41,10 @@ fn installs_and_rolls_back_a_single_virtual_device() {
     assert!(before.len() >= 15, "Sandbox baseline is incomplete");
     assert!(!before.keys().any(|id| id.starts_with(DEVICE_PREFIX)));
 
-    let mut fixture = Fixture::new();
+    let mut fixture = Fixture::new(
+        GUID::from_u128(0x36fc9e60_c465_11cf_8056_444553540000),
+        "USB\\UNKNOWN\0USB\\ROOT_HUB20\0\0",
+    );
     fixture.install(ORIGINAL);
     let original = wait_for_binding(&fixture.id, ORIGINAL);
     assert!(!original.1.is_empty());
@@ -79,6 +84,83 @@ fn installs_and_rolls_back_a_single_virtual_device() {
         original.1,
         before.len()
     );
+    let fixture_inf = Path::new(r"C:\BindingTest\oem\rzs3lwi_00c1.inf");
+    if fixture_inf.is_file() {
+        restore_oem_backup(fixture_inf, &before);
+    }
+}
+
+fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
+    const INBOX: &str = "c_swcomponent.inf";
+    let mut fixture = Fixture::new(
+        GUID::from_u128(0x5c4c3332_344d_483c_8739_259e934c9cc8),
+        "SWC\\Razer_LWIWizard_00c1\0SWC\\Generic\0\0",
+    );
+    let published = stage(inf);
+    fixture.install(&published);
+    let original = wait_for_binding(&fixture.id, &published);
+
+    let work = tempfile::tempdir().unwrap();
+    let backup = super::backup_current(work.path(), &fixture.id, &published, &original.1).unwrap();
+    let directory = Path::new(&backup.directory);
+    super::verify_backup(work.path(), directory, None, &fixture.id).unwrap();
+
+    fixture.install(INBOX);
+    let replacement = wait_for_binding(&fixture.id, INBOX);
+    let published_wide: Vec<u16> = published.encode_utf16().chain([0]).collect();
+    check(
+        unsafe { SetupUninstallOEMInfW(published_wide.as_ptr(), 0, std::ptr::null()) },
+        "Remove unused fixture package",
+    );
+    assert!(super::oem_source(&published).is_none());
+    let restored_inf = stage(&directory.join("package").join(inf.file_name().unwrap()));
+    fixture.install(&restored_inf);
+    let restored = wait_for_binding(&fixture.id, &restored_inf);
+    assert_eq!(restored.1, original.1);
+    let mut after = bindings();
+    assert!(after.remove(&fixture.id).is_some());
+    assert_eq!(&after, before, "Another device binding changed");
+
+    println!(
+        "OEM backup restored: {}@{} -> {}@{} -> {}@{}. {} other bindings unchanged.",
+        original.0,
+        original.1,
+        replacement.0,
+        replacement.1,
+        restored.0,
+        restored.1,
+        before.len()
+    );
+    drop(fixture);
+    assert_eq!(&bindings(), before, "Virtual OEM fixture was not removed");
+}
+
+fn stage(inf: &Path) -> String {
+    let path: Vec<u16> = inf.as_os_str().encode_wide().chain([0]).collect();
+    let mut destination = [0u16; 260];
+    check(
+        unsafe {
+            SetupCopyOEMInfW(
+                path.as_ptr(),
+                std::ptr::null(),
+                SPOST_PATH,
+                0,
+                destination.as_mut_ptr(),
+                destination.len() as u32,
+                null_mut(),
+                null_mut(),
+            )
+        },
+        "Stage signed OEM package",
+    );
+    let end = destination.iter().position(|&char| char == 0).unwrap();
+    let path = String::from_utf16(&destination[..end]).unwrap();
+    let name = Path::new(&path).file_name().unwrap().to_str().unwrap();
+    assert_eq!(
+        super::rollback_state(Some(name), |_| true),
+        "source_available"
+    );
+    name.to_ascii_lowercase()
 }
 
 type Binding = (String, String);
@@ -123,8 +205,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
-        let class = GUID::from_u128(0x36fc9e60_c465_11cf_8056_444553540000);
+    fn new(class: GUID, hardware_ids: &str) -> Self {
         let set = unsafe { SetupDiCreateDeviceInfoList(&class, null_mut()) };
         assert_ne!(set, INVALID_HANDLE_VALUE as HDEVINFO);
         let mut fixture = Self {
@@ -149,7 +230,7 @@ impl Fixture {
             },
             "Create virtual device",
         );
-        let ids: Vec<u16> = "USB\\UNKNOWN\0USB\\ROOT_HUB20\0\0".encode_utf16().collect();
+        let ids: Vec<u16> = hardware_ids.encode_utf16().collect();
         check(
             unsafe {
                 SetupDiSetDeviceRegistryPropertyW(

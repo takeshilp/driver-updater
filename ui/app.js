@@ -236,12 +236,59 @@ const deviceResults = resultList("device", device => ({
     ["Производитель", device.manufacturer], ["Класс", device.className],
     ["Служба", device.service], ["GUID класса", device.classGuid]
   ]);
+  appendBackupHistory(details, device);
   appendFields(detailGroup(details, "Идентификаторы"), [
     ["Экземпляр устройства", device.instanceId], ["Родительский экземпляр", device.parentInstanceId],
     ["ИД оборудования", (device.hardwareIds ?? []).join("\n")],
     ["Совместимые ИД", (device.compatibleIds ?? []).join("\n")]
   ]);
 });
+
+function appendBackupHistory(parent, device) {
+  const section = detailGroup(parent, "Резервные копии");
+  const button = element("button", "button", "Показать сохранённые копии");
+  button.type = "button";
+  button.dataset.backupAction = "";
+  const status = element("p", "status");
+  status.setAttribute("role", "status");
+  const results = element("div");
+  section.append(button, status, results);
+  button.disabled = busy;
+
+  button.addEventListener("click", () => operation(async () => {
+    results.replaceChildren();
+    setBackupStatus(status, "Чтение сохранённых копий…", "busy");
+    const backups = await invoke("list_driver_backups", { instanceId: device.instanceId });
+    if (!section.isConnected) return;
+    setBackupStatus(status, backups.length ? "" : "Для этого устройства нет сохранённых копий.");
+    for (const backup of backups) {
+      const item = element("div", "detail-item");
+      results.append(item);
+      appendFields(item, [
+        ["Драйвер", parts(" • ", backup.driverVersion, backup.publishedInf)],
+        ["Создана", backupDate(backup.createdAt)],
+        ["Файлов", numberFormat.format(backup.fileCount)],
+        ["SHA-256 манифеста", backup.sha256]
+      ]);
+      if (device.isPresent) {
+        appendBackupVerification(item, {
+          directory: backup.directory, expectedSha256: backup.sha256, instanceId: device.instanceId
+        }, () => item.isConnected);
+      }
+    }
+  }, error => setBackupStatus(status,
+    parts(" ", "Не удалось прочитать список резервных копий.", errorDetails(error)), "error")));
+}
+
+function backupDate(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : timeFormat.format(date);
+}
+
+function setBackupStatus(node, text, tone = "") {
+  node.textContent = text;
+  node.dataset.tone = tone;
+}
 
 function filterDevices() {
   if (!inventory) return;
@@ -418,16 +465,17 @@ function appendDriverBackup(controls, args, missingBackup) {
         missingBackup.remove();
         if (!blockers.childElementCount) blockers.parentElement.remove();
       }
-      const date = new Date(backup.createdAt);
       setStatus("backup-status", "Резервная копия сохранена.", "ok");
       appendFields(section, [
         ["Папка резервной копии", backup.directory], ["Текущий INF", backup.publishedInf],
         ["Проверено файлов", numberFormat.format(backup.fileCount)], ["SHA-256 манифеста", backup.sha256],
-        ["Создана", Number.isNaN(date.getTime()) ? null : timeFormat.format(date)]
+        ["Создана", backupDate(backup.createdAt)]
       ]);
-      appendBackupVerification(controls, section, {
+      const verify = appendBackupVerification(section, {
         directory: backup.directory, expectedSha256: backup.sha256, instanceId: args.instanceId
-      });
+      }, () => planControls === controls && controls.select.value === args.instanceId && section.isConnected);
+      controls.backupAction = verify;
+      updatePlanActions();
     }, error => {
       if (isCurrent()) {
         setStatus("backup-status", parts(" ", "Не удалось создать резервную копию.", errorDetails(error)), "error");
@@ -436,41 +484,40 @@ function appendDriverBackup(controls, args, missingBackup) {
   });
 }
 
-function appendBackupVerification(controls, section, args) {
+function appendBackupVerification(section, args, isCurrent) {
   const button = element("button", "button", "Проверить копию для отката");
   button.type = "button";
+  button.dataset.backupAction = "";
+  button.disabled = busy;
   const status = element("p", "status");
-  status.id = "backup-verification-status";
   status.setAttribute("role", "status");
   const result = element("div");
   section.append(button, status, result);
-  controls.backupAction = button;
-  updatePlanActions();
 
-  const isCurrent = () =>
-    planControls === controls && controls.backupAction === button && controls.select.value === args.instanceId;
   button.addEventListener("click", () => {
     if (!isCurrent()) return;
     operation(async () => {
       result.replaceChildren();
-      setStatus("backup-verification-status", "Сверка контрольных сумм, каталога CAT и выбранного устройства…", "busy");
+      setBackupStatus(status, "Сверка контрольных сумм, каталога CAT и выбранного устройства…", "busy");
       const verification = await invoke("verify_driver_backup", args);
       if (!isCurrent()) return;
-      setStatus("backup-verification-status",
-        "Контрольные суммы совпали, каталог CAT подтверждён, выбранное устройство проверено повторно. Восстановление остаётся отдельным шагом.",
-        "ok");
+      const message = verification.originalHashChecked
+        ? "Контрольные суммы совпали, подпись CAT и совместимость подтверждены."
+        : "Подпись CAT, файлы и совместимость подтверждены. Сохранённая контрольная сумма манифеста отсутствует.";
+      setBackupStatus(status, message, verification.originalHashChecked ? "ok" : "warning");
       appendFields(result, [
         ["INF резервной копии", verification.publishedInf],
         ["Версия драйвера", verification.driverVersion],
         ["Повторно проверено файлов", numberFormat.format(verification.fileCount)],
-        ["SHA-256 манифеста", verification.sha256]
+        ["Вычисленный SHA-256 манифеста", verification.sha256]
       ]);
     }, error => {
       if (isCurrent()) {
-        setStatus("backup-verification-status", parts(" ", "Не удалось проверить копию для отката.", errorDetails(error)), "error");
+        setBackupStatus(status, parts(" ", "Не удалось проверить копию для отката.", errorDetails(error)), "error");
       }
     });
   });
+  return button;
 }
 
 const packageResults = resultList("package", driver => ({
@@ -521,6 +568,9 @@ function updateActions() {
     byId(id).disabled = busy || !inventory;
   }
   packageAddress.readOnly = busy;
+  for (const button of byId("device-details").querySelectorAll("[data-backup-action]")) {
+    button.disabled = busy;
+  }
   updatePlanActions();
 }
 

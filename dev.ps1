@@ -1,6 +1,7 @@
 param(
     [ValidateSet('Build', 'Test', 'Run', 'Check', 'Publish', 'TestBinding')]
-    [string]$Action = 'Build'
+    [string]$Action = 'Build',
+    [string]$OemFixture
 )
 
 $ErrorActionPreference = 'Stop'
@@ -40,7 +41,7 @@ try {
                 $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'driver-updater' -and $_.profile.test
             }).executable
             if (-not $binary -or @($binary).Count -ne 1) { throw 'Rust sandbox test executable was not found.' }
-            & (Join-Path $PSScriptRoot 'tests/Invoke-SandboxBinding.ps1') -Binary $binary -LocalState $local
+            & (Join-Path $PSScriptRoot 'tests/Invoke-SandboxBinding.ps1') -Binary $binary -LocalState $local -OemFixture $OemFixture
         }
         'Run' { cargo run --locked --manifest-path $manifest }
         'Check' { cargo check --locked --manifest-path $manifest }
