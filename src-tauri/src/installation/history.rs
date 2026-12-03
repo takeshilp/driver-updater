@@ -2,6 +2,7 @@ use super::restore_process::{RestoreOutcome, RestoreRequest};
 use crate::inventory::{Device, InventorySnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::OnceCell;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -218,12 +219,8 @@ fn staged_event(
 fn events(work: &Path, device: &str) -> Result<Vec<(PathBuf, DriverChange)>, String> {
     let root = work.join("history");
     let device_dir = history_key(&root, device);
-    for directory in [&root, &device_dir] {
-        match crate::packages::checked_metadata(directory)? {
-            Some(entry) if entry.is_dir() => {}
-            None => return Ok(Vec::new()),
-            Some(_) => return Err("Путь истории драйверов не является папкой.".into()),
-        }
+    if !history_directory(&root)? || !history_directory(&device_dir)? {
+        return Ok(Vec::new());
     }
     let mut entries = Vec::new();
     for file in fs::read_dir(device_dir).map_err(error)? {
@@ -257,10 +254,22 @@ fn events(work: &Path, device: &str) -> Result<Vec<(PathBuf, DriverChange)>, Str
     Ok(entries)
 }
 
+fn history_directory(path: &Path) -> Result<bool, String> {
+    match crate::packages::checked_metadata(path)? {
+        Some(entry) if entry.is_dir() => Ok(true),
+        None => Ok(false),
+        Some(_) => Err("Путь истории драйверов не является папкой.".into()),
+    }
+}
+
 pub(crate) fn reconcile_all(work: &Path, snapshot: &InventorySnapshot) {
+    if !matches!(history_directory(&work.join("history")), Ok(true)) {
+        return;
+    }
+    let boot = OnceCell::new();
     for device in snapshot.devices.iter().filter(|device| device.is_present) {
         if let Ok(mut history) = events(work, &device.instance_id) {
-            let _ = reconcile(work, snapshot, device, &mut history);
+            let _ = reconcile(work, snapshot, device, &mut history, &boot);
         }
     }
 }
@@ -277,7 +286,7 @@ pub(crate) fn list(
             .iter()
             .find(|device| device.instance_id.eq_ignore_ascii_case(instance_id))
         {
-            reconcile(work, snapshot, device, &mut history)?;
+            reconcile(work, snapshot, device, &mut history, &OnceCell::new())?;
         }
     }
     Ok(history.into_iter().map(|(_, entry)| entry).collect())
@@ -288,6 +297,7 @@ fn reconcile(
     snapshot: &InventorySnapshot,
     device: &Device,
     history: &mut [(PathBuf, DriverChange)],
+    boot: &OnceCell<Option<String>>,
 ) -> Result<(), String> {
     // A newer operation that did not touch the binding cannot supersede a pending change.
     let Some((path, change)) = history.iter_mut().find(|(_, change)| {
@@ -304,9 +314,13 @@ fn reconcile(
     let system_rollback = matches!(pending.expected, ExpectedDriver::SystemRollback);
     if !(change.outcome == RestoreOutcome::RestartRequired
         || (change.outcome == RestoreOutcome::Started && !system_rollback))
-        || !different_boot(pending.boot.as_deref(), boot_id().as_deref())
         || !device.is_present
         || device.problem_code != Some(0)
+        || pending.boot.is_none()
+        || !different_boot(
+            pending.boot.as_deref(),
+            boot.get_or_init(boot_id).as_deref(),
+        )
     {
         return Ok(());
     }
@@ -588,7 +602,8 @@ mod tests {
         let (device_id, history_id) = if marker.is_file() {
             let saved =
                 serde_json::from_slice::<(String, String)>(&fs::read(&marker).unwrap()).unwrap();
-            let mut matching = list(work, &saved.0, Some(&snapshot))
+            reconcile_all(work, &snapshot);
+            let mut matching = list(work, &saved.0, None)
                 .unwrap()
                 .into_iter()
                 .filter(|entry| entry.history_id.as_deref() == Some(&saved.1));

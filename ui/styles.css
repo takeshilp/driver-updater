@@ -151,8 +151,8 @@ input[type="search"], input[type="url"] {
 }
 input::placeholder { color: var(--muted); }
 input[type="search"] { padding-left: 38px; }
-.check { color: var(--muted); display: flex; align-items: center; gap: 7px; width: max-content; min-height: 24px; }
-.check input { accent-color: var(--accent); margin: 0; width: 17px; height: 17px; }
+.device-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.device-filters #device-state { flex: 0 1 auto; max-width: 100%; }
 .result-list, .details { overflow: auto; flex: 1; min-height: 0; scrollbar-color: var(--control-line) var(--surface); }
 .result-list { padding: 2px; }
 .details { padding: 0 5px 3px 0; }

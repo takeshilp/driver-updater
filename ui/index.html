@@ -54,7 +54,16 @@
             <span class="icon" aria-hidden="true">&#xE721;</span>
             <input type="search" id="filter" aria-label="Поиск устройств" aria-keyshortcuts="Control+F" placeholder="Имя, класс, версия или идентификатор" autocomplete="off" spellcheck="false">
           </label>
-          <label class="check"><input id="problems-only" type="checkbox">Только с проблемами</label>
+          <div class="device-filters">
+            <label for="device-state" class="sr-only">Состояние устройств</label>
+            <select id="device-state" class="plan-device">
+              <option value="all">Все устройства</option>
+              <option value="connected">Подключённые</option>
+              <option value="problems">С проблемами</option>
+              <option value="disconnected">Не подключены</option>
+            </select>
+            <button type="button" class="button secondary" id="reset-device-filters" hidden>Сбросить фильтры</button>
+          </div>
           <div id="device-list" role="listbox" aria-labelledby="devices-title" class="result-list" hidden></div>
           <p id="device-empty" class="empty">Ожидание сканирования…</p>
         </section>

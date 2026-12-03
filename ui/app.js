@@ -12,11 +12,14 @@ const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
 const deviceFilter = byId("filter");
 const updateFilter = byId("update-filter");
 const backupFilter = byId("backup-filter");
-const problemsOnly = byId("problems-only");
+const deviceState = byId("device-state");
+const resetDeviceFilters = byId("reset-device-filters");
 const packageAddress = byId("package-url");
 
 let inventory = null;
 let devices = [];
+let devicesById = new Map();
+const deviceSearchFields = new WeakMap();
 let selectedDeviceId = null;
 let packageReport = null;
 let planControls = null;
@@ -228,30 +231,43 @@ function appendMatches(parent, matches, emptyMessage = "Совпадений с 
   }
 }
 
-function resultList(prefix, describe, show) {
+function resultList(prefix, describe, show, cacheRows = false) {
   const list = byId(prefix + "-list");
   const empty = byId(prefix + "-empty");
   let rows = [];
+  let buttons = [];
   let selected = -1;
+  let shown;
+  let source;
+  let cachedRows = new Map();
+
+  function mark(row, active) {
+    if (!row) return;
+    row.tabIndex = active ? 0 : -1;
+    row.setAttribute("aria-selected", String(active));
+  }
 
   function choose(index, focus = false) {
     if (!rows.length) {
       show(null);
+      shown = null;
       return;
     }
-    selected = index;
-    Array.from(list.children).forEach((row, rowIndex) => {
-      const active = rowIndex === index;
-      row.tabIndex = active ? 0 : -1;
-      row.setAttribute("aria-selected", String(active));
-    });
-    if (focus) list.children[index].focus();
-    show(rows[index]);
+    if (selected !== index) {
+      mark(buttons[selected], false);
+      selected = index;
+      mark(buttons[index], true);
+    }
+    if (focus) buttons[index].focus();
+    if (!cacheRows || rows[index] !== shown) {
+      shown = rows[index];
+      show(shown);
+    }
   }
 
   list.addEventListener("click", event => {
-    const row = event.target.closest(".row");
-    if (row && list.contains(row)) choose(Number(row.dataset.index));
+    const index = buttons.indexOf(event.target.closest(".row"));
+    if (index >= 0) choose(index);
   });
   list.addEventListener("keydown", event => {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || !rows.length) return;
@@ -263,27 +279,45 @@ function resultList(prefix, describe, show) {
   });
 
   return {
-    set(items, message, selection = items.indexOf(rows[selected])) {
+    set(items, message, selection = items.indexOf(rows[selected]), all = items) {
       const hadFocus = list.contains(document.activeElement);
-      rows = items;
-      const buttons = items.map((item, index) => {
-        const data = describe(item);
-        const button = element("button", "row");
-        button.type = "button";
-        button.setAttribute("role", "option");
-        button.dataset.index = index;
-        if (data.icon) {
-          const icon = element("span", "tile", data.icon);
-          icon.setAttribute("aria-hidden", "true");
-          button.append(icon);
+      mark(buttons[selected], false);
+      selected = -1;
+      if (!cacheRows || source !== all) {
+        cachedRows = new Map();
+        const fragment = document.createDocumentFragment();
+        const visible = new Set(items);
+        for (const item of all) {
+          const data = describe(item);
+          const button = element("button", "row");
+          button.type = "button";
+          button.setAttribute("role", "option");
+          mark(button, false);
+          button.hidden = !visible.has(item);
+          if (data.icon) {
+            const icon = element("span", "tile", data.icon);
+            icon.setAttribute("aria-hidden", "true");
+            button.append(icon);
+          }
+          const body = element("span", "body");
+          body.append(element("strong", "", data.title), element("span", "label", data.subtitle));
+          button.append(body);
+          if (data.badge) button.append(element("span", data.warning ? "badge warning" : "badge", data.badge));
+          cachedRows.set(item, button);
+          fragment.append(button);
         }
-        const body = element("span", "body");
-        body.append(element("strong", "", data.title), element("span", "label", data.subtitle));
-        button.append(body);
-        if (data.badge) button.append(element("span", data.warning ? "badge warning" : "badge", data.badge));
-        return button;
-      });
-      list.replaceChildren(...buttons);
+        list.replaceChildren(fragment);
+        source = cacheRows ? all : undefined;
+      } else {
+        const visible = new Set(items);
+        for (const item of rows) if (!visible.has(item)) cachedRows.get(item).hidden = true;
+        for (const item of items) {
+          const row = cachedRows.get(item);
+          if (row.hidden) row.hidden = false;
+        }
+      }
+      rows = items;
+      buttons = items.map(item => cachedRows.get(item));
       list.hidden = items.length === 0;
       empty.hidden = items.length > 0;
       empty.textContent = message;
@@ -359,7 +393,7 @@ const deviceResults = resultList("device", device => ({
     ["ИД оборудования", (device.hardwareIds ?? []).join("\n")],
     ["Совместимые ИД", (device.compatibleIds ?? []).join("\n")]
   ]);
-});
+}, true);
 
 function appendBackupHistory(parent, device) {
   const section = detailGroup(parent, "Резервные копии");
@@ -411,7 +445,7 @@ function appendBackupFields(parent, backup) {
 }
 
 function backupDevice(backup) {
-  return devices.find(device => device.instanceId.toUpperCase() === backup.instanceId.toUpperCase());
+  return devicesById.get(backup.instanceId.toUpperCase());
 }
 
 const backupResults = resultList("backup", backup => {
@@ -529,19 +563,30 @@ function setBackupStatus(node, text, tone = "") {
 function filterDevices() {
   if (!inventory) return;
   const query = deviceFilter.value.trim().toLocaleLowerCase("ru");
-  const onlyProblems = problemsOnly.checked;
+  const state = deviceState.value;
+  const focusedReset = resetDeviceFilters === document.activeElement;
+  resetDeviceFilters.hidden = !query && state === "all";
+  if (focusedReset && resetDeviceFilters.hidden) deviceFilter.focus();
   const visible = devices.filter(device => {
-    if (onlyProblems && !(device.isPresent && device.problemCode > 0)) return false;
+    if (state === "problems" && !(device.isPresent && device.problemCode > 0)) return false;
+    if (state === "connected" && !device.isPresent) return false;
+    if (state === "disconnected" && device.isPresent) return false;
     if (!query) return true;
-    const parts = [device.name, deviceName(device.name), driverTypes[keyOf(device.className)], device.className, device.manufacturer, device.driverProvider, device.driverVersion,
-      device.driverInfPath, device.instanceId, device.service, ...(device.hardwareIds ?? []), ...(device.compatibleIds ?? [])];
-    return parts.some(value => value?.toLocaleLowerCase("ru").includes(query));
+    let fields = deviceSearchFields.get(device);
+    if (!fields) {
+      fields = [device.name, deviceName(device.name), driverTypes[keyOf(device.className)], device.className,
+        device.manufacturer, device.driverProvider, device.driverVersion, device.driverInfPath, device.instanceId,
+        device.service, ...(device.hardwareIds ?? []), ...(device.compatibleIds ?? [])]
+        .filter(Boolean).map(value => value.toLocaleLowerCase("ru"));
+      deviceSearchFields.set(device, fields);
+    }
+    return fields.some(value => value.includes(query));
   });
   byId("device-count").textContent = visible.length === devices.length
     ? numberFormat.format(devices.length)
     : numberFormat.format(visible.length) + " из " + numberFormat.format(devices.length);
   const message = devices.length ? "Ничего не найдено по выбранным условиям" : "Список устройств пуст";
-  deviceResults.set(visible, message, visible.findIndex(device => device.instanceId === selectedDeviceId));
+  deviceResults.set(visible, message, visible.findIndex(device => device.instanceId === selectedDeviceId), devices);
 }
 
 const updateAutoSelectionLabels = {
@@ -602,11 +647,14 @@ const updateResults = resultList("update", candidate => ({
 
 function displayUpdateResults() {
   const items = windowsCandidates ?? [];
-  const eligible = showHiddenUpdates
-    ? [...updateRules.values()].map(rule => items.find(candidate => candidate.key === rule.key)
-      ?? { key: rule.key, title: rule.title })
-    : items.filter(candidate => !updateRules.has(candidate.key)
+  let eligible;
+  if (showHiddenUpdates) {
+    const candidates = new Map(items.map(candidate => [candidate.key, candidate]));
+    eligible = [...updateRules.values()].map(rule => candidates.get(rule.key) ?? { key: rule.key, title: rule.title });
+  } else {
+    eligible = items.filter(candidate => !updateRules.has(candidate.key)
       && (!updateDevice || matchesDevice(candidate, updateDevice.instanceId)));
+  }
   const query = updateFilter.value.trim().toLocaleLowerCase("ru");
   const matchesQuery = value => value?.toLocaleLowerCase("ru").includes(query);
   const visible = query ? eligible.filter(candidate =>
@@ -1060,14 +1108,14 @@ function renderQueue() {
       const history = element("button", "button", "Открыть устройство");
       history.type = "button";
       history.addEventListener("click", () => {
-        const device = devices.find(device => device.instanceId.toUpperCase() === item.instanceId.toUpperCase());
+        const device = devicesById.get(item.instanceId.toUpperCase());
         if (!device) {
           setStatus("queue-status", "Устройство отсутствует в текущем списке. Обновите устройства.", "warning");
           return;
         }
         selectedDeviceId = device.instanceId;
         deviceFilter.value = device.instanceId;
-        problemsOnly.checked = false;
+        deviceState.value = "all";
         filterDevices();
         selectTab(byId("devices-tab"), true);
       });
@@ -1623,6 +1671,7 @@ async function refreshInventory(message = "Сканирование заверш
   inventory = await invoke("scan_inventory");
   devices = [...inventory.devices].sort((a, b) =>
     Number(b.isPresent) - Number(a.isPresent) || ru.compare(a.name, b.name) || ru.compare(a.instanceId, b.instanceId));
+  devicesById = new Map(devices.map(device => [device.instanceId.toUpperCase(), device]));
   const computer = inventory.computer;
   byId("computer").textContent = readable(parts(" ", computer.manufacturer, computer.model, computer.systemSku));
   byId("system").textContent = readable(parts(" • ", computer.windowsVersion, computer.architecture));
@@ -1926,7 +1975,12 @@ byId("clear-update-device").addEventListener("click", () => {
   updateFilter.focus();
 });
 deviceFilter.addEventListener("input", filterDevices);
-problemsOnly.addEventListener("change", filterDevices);
+deviceState.addEventListener("change", filterDevices);
+resetDeviceFilters.addEventListener("click", () => {
+  deviceFilter.value = "";
+  deviceState.value = "all";
+  filterDevices();
+});
 byId("search-updates").addEventListener("click", () => searchUpdates());
 byId("queue-next").addEventListener("click", prepareNextInQueue);
 byId("queue-check").addEventListener("click", checkQueue);

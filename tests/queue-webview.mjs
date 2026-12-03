@@ -78,6 +78,46 @@ try {
   const writer = launch();
   const first = await attach();
   await until("Queue lock unavailable", () => first.evaluate("queueWritable"));
+  const filters = await first.evaluate(`(() => {
+    const realDevices = devices;
+    const template = devices[0];
+    devices = [
+      { ...template, instanceId: "TEST-OK", name: "Controller", isPresent: true, problemCode: 0 },
+      { ...template, instanceId: "TEST-BAD", name: "Network adapter", isPresent: true, problemCode: 28 },
+      { ...template, instanceId: "TEST-OFF", name: "Old network adapter", isPresent: false, problemCode: 28 }
+    ];
+    filterDevices();
+    const list = byId("device-list");
+    const visibleRows = () => [...list.children].filter(row => !row.hidden);
+    const cached = list.children[1];
+    const observer = new MutationObserver(() => {});
+    observer.observe(list, { subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
+    list.firstElementChild.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    const selectionWrites = observer.takeRecords().length;
+    observer.disconnect();
+    const select = state => {
+      deviceState.value = state;
+      deviceState.dispatchEvent(new Event("change"));
+      return visibleRows().map(row => row.querySelector("strong").textContent);
+    };
+    const connected = select("connected");
+    const problems = select("problems");
+    const reused = visibleRows()[0] === cached;
+    const disconnected = select("disconnected");
+    deviceFilter.value = "TEST-BAD";
+    filterDevices();
+    const combined = visibleRows().length;
+    resetDeviceFilters.focus();
+    resetDeviceFilters.click();
+    const reset = visibleRows().length === 3 && resetDeviceFilters.hidden && document.activeElement === deviceFilter;
+    devices = realDevices;
+    filterDevices();
+    return { connected, problems, disconnected, reused, combined, reset, selectionWrites };
+  })()`);
+  assert.deepEqual(filters, {
+    connected: ["Controller", "Network adapter"], problems: ["Network adapter"],
+    disconnected: ["Old network adapter"], reused: true, combined: 0, reset: true, selectionWrites: 2
+  });
   const keyboard = await first.evaluate(`(() => {
     const shortcut = () => document.dispatchEvent(new KeyboardEvent("keydown", {
       key: "а", code: "KeyF", ctrlKey: true, bubbles: true, cancelable: true
@@ -116,6 +156,10 @@ try {
     if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
       const { data } = await first.command("Page.captureScreenshot", { format: "png" });
       await writeFile(join(work, `updates-${width}.png`), data, "base64");
+      await first.evaluate('selectTab(byId("devices-tab"), true)');
+      const devices = await first.command("Page.captureScreenshot", { format: "png" });
+      await writeFile(join(work, `devices-${width}.png`), devices.data, "base64");
+      await first.evaluate('selectTab(byId("updates-tab"), true)');
     }
   }
   await first.command("Emulation.clearDeviceMetricsOverride", {});
