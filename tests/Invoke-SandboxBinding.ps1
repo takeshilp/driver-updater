@@ -3,11 +3,13 @@ param(
     [Parameter(Mandatory)][string]$LocalState,
     [string]$OemFixture,
     [string]$AppBinary,
-    [string]$UpdateFixture
+    [string]$UpdateFixture,
+    [switch]$Restart
 )
 
 $ErrorActionPreference = 'Stop'
-$session = Join-Path $LocalState ('sandbox-binding-' + [guid]::NewGuid().ToString('N'))
+$prefix = if ($Restart) { 'sandbox-restart-' } else { 'sandbox-binding-' }
+$session = Join-Path $LocalState ($prefix + [guid]::NewGuid().ToString('N'))
 $inputDir = Join-Path $session 'input'
 $outputDir = Join-Path $session 'output'
 $null = New-Item -ItemType Directory -Path $inputDir,$outputDir -Force
@@ -22,8 +24,13 @@ if ($OemFixture) {
 }
 if ($UpdateFixture) {
     if (-not $OemFixture) { throw 'An update test also needs the original OEM package.' }
-    Copy-Item -LiteralPath $UpdateFixture -Destination (Join-Path $inputDir 'update.cab')
+    $extension = [IO.Path]::GetExtension($UpdateFixture).ToLowerInvariant()
+    if ($extension -notin '.cab','.zip') { throw 'Expected a CAB or portable ZIP update fixture.' }
+    Copy-Item -LiteralPath $UpdateFixture -Destination (Join-Path $inputDir "update$extension")
 }
+if ($Restart) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Invoke-SandboxRestartStep.ps1') -Destination (Join-Path $inputDir 'run.ps1')
+} else {
 @"
 `$ErrorActionPreference = 'Stop'
 `$env:DRIVERUPDATER_SANDBOX_BINDING = '1'
@@ -35,6 +42,7 @@ try {
     Set-Content -LiteralPath C:\BindingResult\exit.txt -Value 1
 }
 "@ | Set-Content -LiteralPath (Join-Path $inputDir 'run.ps1') -Encoding UTF8
+}
 
 $inputXml = [Security.SecurityElement]::Escape($inputDir)
 $outputXml = [Security.SecurityElement]::Escape($outputDir)
@@ -57,13 +65,25 @@ $config = Join-Path $session 'binding.wsb'
 "@ | Set-Content -LiteralPath $config -Encoding UTF8
 
 $exitFile = Join-Path $outputDir 'exit.txt'
-$logFile = Join-Path $outputDir 'test.log'
+$logFile = Join-Path $outputDir $(if ($Restart) { 'after.log' } else { 'test.log' })
 try {
     Start-Process -FilePath (Join-Path $env:windir 'System32/WindowsSandbox.exe') -ArgumentList ('"' + $config + '"') -WindowStyle Hidden
-    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    $timeout = if ($Restart) { 120 } else { 90 }
+    $deadline = [DateTime]::UtcNow.AddSeconds($timeout)
     while (-not (Test-Path -LiteralPath $exitFile -PathType Leaf)) {
         if ([DateTime]::UtcNow -ge $deadline) { throw "Windows Sandbox returned no result. Session: $session" }
         Start-Sleep -Milliseconds 500
+    }
+    if ($Restart) {
+        foreach ($name in 'before.log','runner-error.txt') {
+            $path = Join-Path $outputDir $name
+            if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path | Write-Host }
+        }
+        if ((Get-Content -LiteralPath $exitFile -Raw).Trim() -ne '0' -or
+            -not (Select-String -LiteralPath (Join-Path $outputDir 'before.log') -Pattern 'remained pending' -Quiet) -or
+            -not (Select-String -LiteralPath $logFile -Pattern 'confirmed after the guest restarted' -Quiet)) {
+            throw "Sandbox restart test failed. Session: $session"
+        }
     }
     $log = Get-Content -LiteralPath $logFile -Raw
     Write-Host $log
@@ -79,6 +99,11 @@ try {
     }
     if ($UpdateFixture -and ($log -notmatch 'OEM update installed and rolled back:' -or $log -notmatch 'Windows inbox driver restored:')) {
         throw "Sandbox OEM update did not run. Session: $session"
+    }
+    if ($UpdateFixture -and $extension -eq '.cab') {
+        $export = Join-Path $outputDir 'portable-update.zip'
+        if (-not (Test-Path -LiteralPath $export -PathType Leaf)) { throw 'The verified portable export was not written.' }
+        Write-Host "Portable update archive: $export"
     }
 } finally {
     Get-CimInstance Win32_Process -Filter "Name = 'WindowsSandboxRemoteSession.exe'" | Where-Object {

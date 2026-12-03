@@ -412,4 +412,86 @@ mod tests {
         assert!(restarted_since(event, now, 20_000));
         assert!(!restarted_since(event, now, u64::MAX));
     }
+
+    #[test]
+    #[ignore = "requires a before/after restart run inside Windows Sandbox"]
+    fn reconciles_the_same_record_after_a_sandbox_restart() {
+        assert_eq!(
+            std::env::var("USERNAME").as_deref(),
+            Ok("WDAGUtilityAccount")
+        );
+        let work = Path::new(r"C:\DriverUpdaterRestartWork");
+        let marker = work.join("fixture.json");
+        let snapshot = crate::inventory::scan().unwrap();
+        let (device_id, history_id) = if marker.is_file() {
+            let saved =
+                serde_json::from_slice::<(String, String)>(&fs::read(&marker).unwrap()).unwrap();
+            let mut matching = list(work, &saved.0, Some(&snapshot))
+                .unwrap()
+                .into_iter()
+                .filter(|entry| entry.history_id.as_deref() == Some(&saved.1));
+            let entry = matching
+                .next()
+                .expect("the same pending record survived the restart");
+            assert!(matching.next().is_none());
+            assert_eq!(entry.outcome, RestoreOutcome::Applied);
+            assert!(entry.confirmed_at.is_some());
+            println!("The same history record was confirmed after the guest restarted.");
+            saved
+        } else {
+            let (device, inf, version, anchor) = snapshot
+                .devices
+                .iter()
+                .find_map(|device| {
+                    if !device.is_present || device.problem_code != Some(0) {
+                        return None;
+                    }
+                    let inf = device.driver_inf_path.as_deref()?;
+                    let version = device.driver_version.as_deref()?;
+                    if super::super::rollback_state(Some(inf), |_| true) != "inbox_package" {
+                        return None;
+                    }
+                    let (anchor, _) = super::super::recovery::inbox_anchor(
+                        &device.instance_id,
+                        inf,
+                        version,
+                        true,
+                    )
+                    .ok()?;
+                    Some((device, inf, version, anchor))
+                })
+                .expect("a stable built-in Windows driver");
+            let change = DriverChange {
+                history_id: None,
+                action: DriverAction::Restore,
+                outcome: RestoreOutcome::RestartRequired,
+                previous_version: String::new(),
+                selected_version: version.to_owned(),
+                time: Utc::now(),
+                pending: Some(PendingDriver {
+                    previous_inf: "previous-fixture.inf".into(),
+                    expected: ExpectedDriver::Inbox {
+                        inf: inf.to_owned(),
+                        anchor,
+                    },
+                }),
+                confirmed_at: None,
+            };
+            fs::create_dir(work).unwrap();
+            let id = save(work, &device.instance_id, &change).unwrap();
+            let fresh = crate::inventory::scan().unwrap();
+            let entries = list(work, &device.instance_id, Some(&fresh)).unwrap();
+            assert_eq!(entries[0].outcome, RestoreOutcome::RestartRequired);
+            assert!(entries[0].confirmed_at.is_none());
+            println!("History remained pending before the guest restarted.");
+            (device.instance_id.clone(), id)
+        };
+        if !marker.is_file() {
+            fs::write(
+                marker,
+                serde_json::to_vec(&(device_id, history_id)).unwrap(),
+            )
+            .unwrap();
+        }
+    }
 }

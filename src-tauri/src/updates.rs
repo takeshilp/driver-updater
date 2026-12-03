@@ -19,6 +19,14 @@ use windows::core::{BSTR, Interface, Ref, implement};
 pub struct WindowsUpdateResult {
     pub candidates: Vec<DriverCandidate>,
     pub is_partial: bool,
+    pub skipped_entries: usize,
+    pub warnings: Vec<UpdateWarning>,
+}
+
+#[derive(Serialize)]
+pub struct UpdateWarning {
+    pub code: String,
+    description: &'static str,
 }
 
 #[derive(Serialize)]
@@ -184,14 +192,18 @@ fn read_result(
     cancelled: &AtomicBool,
 ) -> Result<WindowsUpdateResult, String> {
     let status = unsafe { result.ResultCode() }.map_err(windows_error)?;
+    let mut warnings = search_warnings(result);
     if status != orcSucceeded && status != orcSucceededWithErrors {
+        if let Some(warning) = warnings.first() {
+            return Err(format!("{} ({})", warning.description, warning.code));
+        }
         return Err(format!(
             "Windows Update завершил проверку с кодом {}.",
             status.0
         ));
     }
 
-    let mut is_partial = status == orcSucceededWithErrors;
+    let mut skipped_entries = 0;
     let mut candidates = Vec::new();
     let updates = unsafe { result.Updates() }.map_err(windows_error)?;
     let count = unsafe { updates.Count() }.map_err(windows_error)?;
@@ -202,14 +214,50 @@ fn read_result(
         match candidate {
             Ok(Some(candidate)) => candidates.push(candidate),
             Ok(None) => {}
-            Err(_) => is_partial = true,
+            Err(error) => {
+                skipped_entries += 1;
+                add_warning(&mut warnings, error.code().0);
+            }
         }
     }
     check_cancelled(cancelled)?;
     Ok(WindowsUpdateResult {
         candidates,
-        is_partial,
+        is_partial: status == orcSucceededWithErrors
+            || skipped_entries != 0
+            || !warnings.is_empty(),
+        skipped_entries,
+        warnings,
     })
+}
+
+fn search_warnings(result: &ISearchResult) -> Vec<UpdateWarning> {
+    let mut warnings = Vec::new();
+    if let Ok(collection) = unsafe { result.Warnings() } {
+        let count = unsafe { collection.Count() }.unwrap_or_default().min(32);
+        for index in 0..count {
+            if let Ok(code) = unsafe { collection.get_Item(index).and_then(|item| item.HResult()) }
+            {
+                add_warning(&mut warnings, code);
+            }
+        }
+    }
+    warnings
+}
+
+fn add_warning(warnings: &mut Vec<UpdateWarning>, code: i32) {
+    if code == 0 || warnings.len() >= 8 {
+        return;
+    }
+    let code = code as u32;
+    let text = format!("0x{code:08X}");
+    if !warnings.iter().any(|entry| entry.code == text) {
+        warnings.push(UpdateWarning {
+            code: text,
+            description: diagnostic_label(code)
+                .unwrap_or("Windows Update сообщил о проблеме при поиске."),
+        });
+    }
 }
 
 fn read_update(
@@ -400,7 +448,23 @@ fn update_date(value: f64) -> Option<NaiveDateTime> {
 }
 
 fn windows_error(error: windows::core::Error) -> String {
-    format!("Не удалось выполнить поиск Windows Update ({error}).")
+    let code = error.code().0 as u32;
+    format!(
+        "{} (0x{code:08X})",
+        diagnostic_label(code).unwrap_or("Windows Update не смог завершить проверку.")
+    )
+}
+
+fn diagnostic_label(code: u32) -> Option<&'static str> {
+    Some(match code {
+        0x8024_0025 | 0x8024_002F => "Проверку Windows Update ограничивает политика устройства.",
+        0x8024_002E => "Политика устройства запрещает обращение к этому серверу обновлений.",
+        0x8024_401B => "Прокси-сервер требует аутентификации для доступа к Windows Update.",
+        0x8024_402C => "Windows Update не смог определить адрес сервера обновлений или прокси.",
+        0x8024_0021 | 0x8024_401C => "Истекло время ожидания Windows Update.",
+        0x8024_0001 | 0x8024_001E => "Служба Windows Update недоступна.",
+        _ => return None,
+    })
 }
 
 pub fn is_firmware(driver_class: Option<&str>, hardware_id: Option<&str>) -> bool {
@@ -453,6 +517,22 @@ pub fn find_match(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warnings_keep_distinct_hresult_codes_with_bounded_output() {
+        let mut warnings = Vec::new();
+        add_warning(&mut warnings, 0x8024_401B_u32 as i32);
+        add_warning(&mut warnings, 0x8024_401B_u32 as i32);
+        add_warning(&mut warnings, 0);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "0x8024401B");
+        assert!(warnings[0].description.contains("Прокси"));
+        for code in 1..16 {
+            add_warning(&mut warnings, code);
+        }
+        assert_eq!(warnings.len(), 8);
+        assert!(diagnostic_label(0x8024_002F).is_some_and(|label| label.contains("политика")));
+    }
 
     #[test]
     fn match_ranks_exact_evidence_and_excludes_firmware_and_absent_devices() {

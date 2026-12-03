@@ -207,9 +207,11 @@ input[type="search"] { padding-left: 38px; }
 .package-tools form button { flex-shrink: 0; }
 .queue-card { flex: 1; }
 .queue-list { list-style-position: inside; margin: 0; }
-.queue-list li { padding: 8px; overflow-wrap: anywhere; }
-.queue-list li + li { border-top: 1px solid var(--line); }
-.queue-list li > .tools { justify-content: space-between; margin: 3px 0 0 16px; }
+.queue-list > li { padding: 8px; overflow-wrap: anywhere; }
+.queue-list > li + li { border-top: 1px solid var(--line); }
+.queue-list > li > .tools { justify-content: space-between; margin: 3px 0 0 16px; }
+.queue-list > li > dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px; margin: 8px 0 0 16px; }
+.queue-list > li > .status, .queue-list > li > .plan-blockers { margin: 4px 0 0 16px; }
 .queue-list .button { min-height: 32px; }
 .status:empty { display: none; }
 .status[data-tone="ok"], .status[data-tone="busy"] { color: var(--accent); }

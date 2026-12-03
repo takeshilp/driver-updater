@@ -33,6 +33,8 @@ let pendingPackage = null;
 let appDownloadActive = false;
 let backupLibrary = null;
 let preparedQueueItem = null;
+const queuePlans = new Map();
+let queueDraft = null;
 const queueStorage = "driver-update-queue-v1";
 const queueStates = { pending: "Ожидает проверки", installed: "Установлен", restart: "Требуется перезагрузка",
   review: "Требуется проверка", installing: "Установка выполняется", interrupted: "Установка была прервана" };
@@ -44,6 +46,7 @@ const searchStartListener = window.__TAURI__?.event?.listen("update-search-start
 
 const packageStartListener = window.__TAURI__?.event?.listen("package-inspection-started", () => {
   if (pendingPackage && !pendingPackage.started) startPackageInspection(pendingPackage);
+  if (queueDraft?.downloading && queueDraft.cancelled) invoke("cancel_package").catch(() => {});
 }).then(() => true, () => false) ?? Promise.resolve(false);
 
 window.__TAURI__?.event?.listen("operation-in-progress", () => {
@@ -676,6 +679,7 @@ function appendUpdateRuleActions(parent, candidate) {
         await invoke("clear_update_rule", { key: candidate.key });
         updateRules.delete(candidate.key);
       }
+      for (const item of driverQueue) if (item.key === candidate.key) queuePlans.delete(item);
       displayUpdateResults();
       renderQueue();
       setStatus("update-status", action === "hide" ? "Обновление скрыто."
@@ -836,8 +840,116 @@ async function checkQueue() {
   const entries = driverQueue.filter(queueNeedsPackage);
   const available = entries.filter(item => queuePackage(item).index >= 0).length;
   setStatus("queue-status", parts(" ", `Доступно пакетов ${available} из ${entries.length}.`,
-    windowsSearchPartial ? "Windows Update вернул неполные результаты." : ""),
+    windowsSearchPartial ? byId("update-status").textContent : ""),
     available !== entries.length || windowsSearchPartial ? "warning" : "ok");
+}
+
+async function buildQueuePlan() {
+  if (busy) return;
+  if (!windowsCandidates) await searchUpdates(true);
+  if (!windowsCandidates || busy) return;
+  const entries = driverQueue.filter(queueNeedsPackage);
+  if (!entries.length) return;
+
+  await operation(async () => {
+    const draft = { cancelled: false, downloading: false };
+    queueDraft = draft;
+    queuePlans.clear();
+    clearPackagePreview();
+    renderQueue();
+    byId("queue-cancel-plan").disabled = false;
+    byId("queue-cancel-plan").hidden = false;
+    try {
+      await packageStartListener;
+      for (const [position, item] of entries.entries()) {
+        if (draft.cancelled) break;
+        setStatus("queue-status", `Проверка ${position + 1} из ${entries.length} · ${item.device}`, "busy");
+        try {
+          const result = await previewQueueItem(item, draft);
+          if (!draft.cancelled) queuePlans.set(item, result);
+        } catch (error) {
+          if (!draft.cancelled) queuePlans.set(item, {
+            message: parts(" ", "Не удалось проверить пакет.", errorDetails(error))
+          });
+        }
+        renderQueue();
+      }
+      const ready = entries.filter(item => {
+        const row = queuePlans.get(item);
+        return row?.preview && row.preview.blockers.every(code => code === "backup_not_created");
+      }).length;
+      setStatus("queue-status", draft.cancelled ? "Проверка остановлена. Готовые строки плана сохранены."
+        : `Можно подготовить к установке ${ready} из ${entries.length}.`,
+        draft.cancelled || ready !== entries.length ? "warning" : "ok");
+    } finally {
+      queueDraft = null;
+      byId("queue-cancel-plan").hidden = true;
+    }
+  }, error => setStatus("queue-status", parts(" ", "Не удалось составить план.", errorDetails(error)), "error"));
+}
+
+async function previewQueueItem(item, draft) {
+  const { index, reason } = queuePackage(item);
+  if (index < 0) return { message: reason };
+  const update = { key: item.key, index, instanceId: item.instanceId };
+  draft.downloading = true;
+  let report;
+  try {
+    report = await invoke("inspect_package", { url: null, update });
+  } finally {
+    draft.downloading = false;
+  }
+  if (draft.cancelled) return null;
+  const exact = (report?.drivers ?? []).filter(driver => driver.candidates?.some(candidate =>
+    candidate.matchKind === "hardware" && candidate.instanceId.toUpperCase() === item.instanceId.toUpperCase()));
+  const verified = exact.filter(driver => driver.filesVerified && !driver.issues?.length);
+  const relevant = verified.length ? verified : exact;
+  if (relevant.length !== 1) return {
+    message: relevant.length ? "Найдено несколько подходящих INF. Выберите нужный при подготовке пакета."
+      : "В пакете не найден INF с точным совпадением для устройства."
+  };
+  const preview = await invoke("preview_installation", {
+    packageSha256: report.sha256, infPath: relevant[0].infPath, instanceId: item.instanceId
+  });
+  let hasBackup = false;
+  if (!draft.cancelled && ["source_available", "inbox_available"].includes(preview.rollbackState)) {
+    const backups = await invoke("list_driver_backups", { instanceId: item.instanceId }).catch(() => []);
+    hasBackup = backups.some(backup => backupMatchesBinding(backup,
+      preview.currentInf, preview.currentVersion, preview.rollbackState === "inbox_available"));
+  }
+  return { preview, hasBackup };
+}
+
+function cancelQueuePlan() {
+  const draft = queueDraft;
+  if (!draft || draft.cancelled) return;
+  draft.cancelled = true;
+  byId("queue-cancel-plan").disabled = true;
+  setStatus("queue-status", "Остановка проверки…", "busy");
+  if (draft.downloading) invoke("cancel_package").catch(() => {});
+}
+
+function appendQueuePlan(parent, item, result) {
+  if (result.message) {
+    const installed = devices.find(device => device.instanceId.toUpperCase() === item.instanceId.toUpperCase());
+    if (installed?.driverVersion) appendFields(parent, [["Текущая версия", installed.driverVersion]]);
+    parent.append(element("p", "status", result.message));
+    return;
+  }
+  const { preview, hasBackup } = result;
+  appendFields(parent, [
+    ["Версия драйвера", parts(" → ", readable(preview.currentVersion), readable(preview.proposedVersion))],
+    ["Источник отката", hasBackup ? "Есть сохранённая копия для проверки"
+      : rollbackLabels[preview.rollbackState] ?? "Не определён"]
+  ]);
+  const messages = preview.blockers.filter(code => code !== "backup_not_created" || !hasBackup)
+    .map(code => code === "backup_not_created" && preview.rollbackState === "inbox_available"
+      ? "Сохраните запись для отката к встроенному драйверу." : blockerLabels[code] ?? code);
+  if (messages.length) {
+    const list = element("ul", "plan-blockers");
+    for (const message of messages) list.append(element("li", "label", message));
+    parent.append(list);
+  }
 }
 
 function updateQueueActions() {
@@ -845,6 +957,7 @@ function updateQueueActions() {
   const button = byId("queue-next");
   button.disabled = busy || !inventory || !next;
   byId("queue-check").disabled = busy || !inventory || !driverQueue.some(queueNeedsPackage);
+  byId("queue-plan").disabled = byId("queue-check").disabled;
   button.textContent = next?.state === "restart" ? "Проверить после перезагрузки"
     : ["review", "interrupted"].includes(next?.state) ? "Подготовить повторно" : "Подготовить следующий";
   for (const remove of byId("queue-list").querySelectorAll("button")) remove.disabled = busy;
@@ -852,6 +965,7 @@ function updateQueueActions() {
 
 function renderQueue() {
   const list = byId("queue-list");
+  const scrollTop = list.scrollTop;
   list.replaceChildren();
   list.hidden = !driverQueue.length;
   byId("queue-empty").hidden = !list.hidden;
@@ -870,6 +984,7 @@ function renderQueue() {
     remove.addEventListener("click", () => {
       if (busy) return;
       driverQueue = driverQueue.filter(entry => entry !== item);
+      queuePlans.delete(item);
       if (preparedQueueItem === item) clearPackagePreview();
       setStatus("queue-status", "");
       saveDriverQueue();
@@ -916,8 +1031,11 @@ function renderQueue() {
     actions.append(remove);
     details.append(actions);
     row.append(details);
+    const plan = queuePlans.get(item);
+    if (plan && queueNeedsPackage(item)) appendQueuePlan(row, item, plan);
     list.append(row);
   }
+  list.scrollTop = scrollTop;
   updateQueueActions();
 }
 
@@ -1153,8 +1271,7 @@ function appendDriverBackup(controls, args, missingBackup, eligible, inbox) {
     setBackupStatus(status, "Поиск сохранённой копии…", "busy");
     const backups = await invoke("list_driver_backups", { instanceId: args.instanceId });
     if (!isCurrent()) return;
-    const matching = backups.find(backup => backup.sha256 && Boolean(backup.inbox) === inbox && backup.driverVersion === args.currentVersion
-      && backup.publishedInf?.toLowerCase() === args.currentInf.toLowerCase());
+    const matching = backups.find(backup => backupMatchesBinding(backup, args.currentInf, args.currentVersion, inbox));
     if (!matching) {
       setBackupStatus(status, inbox ? "Подходящей записи для отката нет." : "Подходящей сохранённой копии нет.", "warning");
       return;
@@ -1164,6 +1281,11 @@ function appendDriverBackup(controls, args, missingBackup, eligible, inbox) {
     if (isCurrent()) setBackupStatus(status,
       parts(" ", "Не удалось найти сохранённую копию.", errorDetails(error)), "error");
   }));
+}
+
+function backupMatchesBinding(backup, inf, version, inbox) {
+  return backup.sha256 && Boolean(backup.inbox) === inbox && backup.driverVersion === version
+    && backup.publishedInf?.toLowerCase() === inf?.toLowerCase();
 }
 
 function appendBackupVerification(section, args, isCurrent, device, afterVerified, inbox = false) {
@@ -1420,6 +1542,7 @@ function clearPackagePreview(message = "Здесь появятся INF из п�
 function resetChecks() {
   byId("update-count").textContent = "";
   clearPackagePreview();
+  queuePlans.clear();
   windowsCandidates = null;
   windowsSearchPartial = false;
   updateDevice = null;
@@ -1509,6 +1632,14 @@ function setSearchStatus(message, tone) {
   if (searchFromQueue) setStatus("queue-status", message, tone);
 }
 
+function searchSummary(result) {
+  if (!result.isPartial) return "Поиск завершён.";
+  const warning = result.warnings?.[0];
+  return parts(" ", "Windows Update вернул только часть результатов.",
+    result.skippedEntries ? `Пропущено записей ${numberFormat.format(result.skippedEntries)}.` : "",
+    warning ? parts(" ", warning.description, `(${warning.code})`) : "");
+}
+
 function setSearchCancel(hidden, disabled) {
   for (const id of ["cancel-search", "queue-cancel-search"]) {
     byId(id).hidden = hidden || (id === "queue-cancel-search" && !searchFromQueue);
@@ -1544,7 +1675,7 @@ function searchUpdates(fromQueue = false) {
     }
     windowsCandidates = result.candidates ?? [];
     windowsSearchPartial = result.isPartial;
-    const summary = windowsSearchPartial ? "Windows Update вернул только часть результатов." : "Поиск завершён.";
+    const summary = searchSummary(result);
     try {
       await readUpdateRules();
     } catch (error) {
@@ -1561,7 +1692,7 @@ function searchUpdates(fromQueue = false) {
       setSearchStatus("Поиск отменён.");
       return;
     }
-    setSearchStatus(parts(" ", "Не удалось выполнить поиск в Windows Update.", errorDetails(error)), "error");
+    setSearchStatus(errorDetails(error) || "Не удалось выполнить поиск в Windows Update.", "error");
   });
 }
 
@@ -1724,6 +1855,8 @@ problemsOnly.addEventListener("change", filterDevices);
 byId("search-updates").addEventListener("click", () => searchUpdates());
 byId("queue-next").addEventListener("click", prepareNextInQueue);
 byId("queue-check").addEventListener("click", checkQueue);
+byId("queue-plan").addEventListener("click", buildQueuePlan);
+byId("queue-cancel-plan").addEventListener("click", cancelQueuePlan);
 byId("refresh-backups").addEventListener("click", loadBackupLibrary);
 backupFilter.addEventListener("input", filterBackupLibrary);
 byId("queue-cancel-search").addEventListener("click", cancelSearch);

@@ -175,7 +175,12 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     let backup = super::backup_current(work.path(), &fixture.id, &published, &original.1).unwrap();
     let directory = Path::new(&backup.directory);
     super::verify_backup(work.path(), directory, None, &fixture.id).unwrap();
-    let candidate = Path::new(r"C:\BindingTest\update.cab");
+    let zip = Path::new(r"C:\BindingTest\update.zip");
+    let candidate = if zip.is_file() {
+        zip
+    } else {
+        Path::new(r"C:\BindingTest\update.cab")
+    };
     if candidate.is_file() {
         exercise_oem_update(candidate, work.path(), &backup, &fixture.id, &original);
     }
@@ -291,7 +296,7 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
 }
 
 fn exercise_oem_update(
-    cab: &Path,
+    package: &Path,
     work: &Path,
     backup: &super::DriverBackup,
     instance_id: &str,
@@ -299,7 +304,7 @@ fn exercise_oem_update(
 ) {
     use super::restore_process::{DriverRequest, RestoreOutcome, RestoreRequest, UpdateSource};
     let snapshot = inventory::scan().unwrap();
-    let report = crate::packages::inspect(cab, &work.join("packages"), &snapshot).unwrap();
+    let report = crate::packages::inspect(package, &work.join("packages"), &snapshot).unwrap();
     let driver = report
         .drivers
         .iter()
@@ -329,6 +334,14 @@ fn exercise_oem_update(
     let fingerprint = super::package_fingerprint(driver).unwrap();
     assert_eq!(fingerprint, expected_fingerprint);
     println!("Verified offline ZIP transfer and exact device match.");
+    if package
+        .extension()
+        .is_some_and(|extension| extension == "cab")
+    {
+        std::fs::copy(&bundle, r"C:\BindingResult\portable-update.zip").unwrap();
+    } else {
+        println!("Verified a bundle brought from a separate guest.");
+    }
 
     let device = super::current_binding(&snapshot, instance_id, &original.0, &original.1).unwrap();
     let plan = super::preview(device, driver, matched, &report).unwrap();

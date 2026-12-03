@@ -478,6 +478,8 @@ fn diagnostic_content(
     let windows_update = updates.map(|updates| json!({
         "partial": updates.is_partial,
         "candidates": updates.candidates.len(),
+        "skippedEntries": updates.skipped_entries,
+        "warningCodes": updates.warnings.iter().map(|warning| &warning.code).collect::<Vec<_>>(),
         "packagesAvailable": updates.candidates.iter().filter(|candidate| !candidate.packages.is_empty()).count(),
     }));
     json!({
