@@ -19,6 +19,7 @@ const packageAddress = byId("package-url");
 let inventory = null;
 let devices = [];
 let devicesById = new Map();
+let deviceListDirty = false;
 const deviceSearchFields = new WeakMap();
 let selectedDeviceId = null;
 let packageReport = null;
@@ -388,11 +389,17 @@ const deviceResults = resultList("device", device => ({
       parts(" ", "Не удалось сохранить профиль устройства.", errorDetails(error)), "error")));
   }
   appendDriverHistory(details, device.instanceId);
-  appendFields(detailGroup(details, "Идентификаторы"), [
-    ["Экземпляр устройства", device.instanceId], ["Родительский экземпляр", device.parentInstanceId],
-    ["ИД оборудования", (device.hardwareIds ?? []).join("\n")],
-    ["Совместимые ИД", (device.compatibleIds ?? []).join("\n")]
-  ]);
+  const identifiers = element("details", "detail-group device-identifiers");
+  identifiers.append(element("summary", "", "Идентификаторы устройства"));
+  identifiers.addEventListener("toggle", () => {
+    if (!identifiers.open || identifiers.querySelector("dl")) return;
+    appendFields(identifiers, [
+      ["Экземпляр устройства", device.instanceId], ["Родительский экземпляр", device.parentInstanceId],
+      ["ИД оборудования", (device.hardwareIds ?? []).join("\n")],
+      ["Совместимые ИД", (device.compatibleIds ?? []).join("\n")]
+    ]);
+  });
+  details.append(identifiers);
 }, true);
 
 function appendBackupHistory(parent, device) {
@@ -562,6 +569,7 @@ function setBackupStatus(node, text, tone = "") {
 
 function filterDevices() {
   if (!inventory) return;
+  deviceListDirty = false;
   const query = deviceFilter.value.trim().toLocaleLowerCase("ru");
   const state = deviceState.value;
   const focusedReset = resetDeviceFilters === document.activeElement;
@@ -1681,7 +1689,8 @@ async function refreshInventory(message = "Сканирование заверш
     time.dateTime = date.toISOString();
     time.textContent = "Сканирование " + timeFormat.format(date);
   }
-  filterDevices();
+  deviceListDirty = true;
+  if (!byId("devices").hidden) filterDevices();
   filterBackupLibrary();
   resetChecks();
   setStatus("inventory-status", message, tone);
@@ -1928,6 +1937,7 @@ function selectTab(tab, focus = false) {
     byId(other.getAttribute("aria-controls")).hidden = !active;
   }
   if (focus) tab.focus();
+  if (tab.id === "devices-tab" && deviceListDirty) filterDevices();
   if (tab.id === "backups-tab" && !backupLibrary && !busy) loadBackupLibrary();
 }
 

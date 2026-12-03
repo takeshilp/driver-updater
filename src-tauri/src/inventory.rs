@@ -74,11 +74,18 @@ fn scan_inventory() -> io::Result<InventorySnapshot> {
             info: &info,
         };
         let is_present = match properties
-            .value(&DEVPKEY_Device_IsPresent, DEVPROP_TYPE_BOOLEAN)?
-            .as_deref()
+            .value(
+                &DEVPKEY_Device_IsPresent,
+                DEVPROP_TYPE_BOOLEAN,
+                |bytes| match bytes {
+                    [value] => Some(*value != 0),
+                    _ => None,
+                },
+            )?
+            .flatten()
         {
-            Some([value]) => *value != 0,
-            _ => {
+            Some(present) => present,
+            None => {
                 if present_ids.is_none() {
                     let present = DeviceSet::open(DIGCF_ALLCLASSES | DIGCF_PRESENT)?;
                     let mut ids = HashSet::new();
@@ -208,30 +215,33 @@ impl DeviceProperties<'_> {
 
     fn text(&self, key: &DEVPROPKEY, kind: DEVPROPTYPE) -> io::Result<Option<Vec<u16>>> {
         Ok(self
-            .value(key, kind)?
-            .filter(|bytes| bytes.len() % 2 == 0)
-            .map(|bytes| {
-                bytes
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                    .collect()
-            }))
+            .value(key, kind, |bytes| {
+                (bytes.len() % 2 == 0).then(|| {
+                    bytes
+                        .chunks_exact(2)
+                        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                        .collect()
+                })
+            })?
+            .flatten())
     }
 
     fn number(&self, key: &DEVPROPKEY) -> io::Result<Option<u32>> {
         Ok(self
-            .value(key, DEVPROP_TYPE_UINT32)?
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(u32::from_le_bytes))
+            .value(key, DEVPROP_TYPE_UINT32, |bytes| {
+                bytes.try_into().ok().map(u32::from_le_bytes)
+            })?
+            .flatten())
     }
 
     fn file_time(&self, key: &DEVPROPKEY) -> io::Result<Option<OffsetDateTime>> {
         const TICKS_PER_SECOND: i64 = 10_000_000;
         const UNIX_EPOCH: i64 = 11_644_473_600;
         Ok(self
-            .value(key, DEVPROP_TYPE_FILETIME)?
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(i64::from_le_bytes)
+            .value(key, DEVPROP_TYPE_FILETIME, |bytes| {
+                bytes.try_into().ok().map(i64::from_le_bytes)
+            })?
+            .flatten()
             .filter(|&ticks| (1..=2_650_467_743_999_999_999).contains(&ticks))
             .and_then(|ticks| {
                 OffsetDateTime::from_unix_timestamp_nanos(
@@ -242,48 +252,69 @@ impl DeviceProperties<'_> {
             }))
     }
 
-    fn value(&self, key: &DEVPROPKEY, expected: DEVPROPTYPE) -> io::Result<Option<Vec<u8>>> {
-        let mut buffer: Vec<u8> = Vec::new();
-        // Retry if the property changes between the buffer size query and the read.
-        for _ in 0..4 {
-            let (mut kind, mut size) = (0, 0);
-            let data = if buffer.is_empty() {
-                null_mut()
-            } else {
-                buffer.as_mut_ptr()
-            };
+    fn value<T>(
+        &self,
+        key: &DEVPROPKEY,
+        expected: DEVPROPTYPE,
+        decode: impl FnOnce(&[u8]) -> T,
+    ) -> io::Result<Option<T>> {
+        read_property(expected, decode, |buffer, kind, size| {
             let success = unsafe {
                 SetupDiGetDevicePropertyW(
                     self.set.0,
                     self.info,
                     key,
-                    &mut kind,
-                    data,
+                    kind,
+                    buffer.as_mut_ptr(),
                     buffer.len() as u32,
-                    &mut size,
+                    size,
                     0,
                 )
             };
             if success != 0 {
-                if kind != expected || size as usize > buffer.len() {
-                    return Ok(None);
-                }
-                buffer.truncate(size as usize);
-                return Ok(Some(buffer));
+                Ok(())
+            } else {
+                Err(unsafe { GetLastError() })
             }
-            match unsafe { GetLastError() } {
-                ERROR_INSUFFICIENT_BUFFER if (1..=65536).contains(&size) => {
-                    buffer.resize(size as usize, 0)
-                }
+        })
+    }
+}
+
+fn read_property<T>(
+    expected: DEVPROPTYPE,
+    decode: impl FnOnce(&[u8]) -> T,
+    mut read: impl FnMut(&mut [u8], &mut DEVPROPTYPE, &mut u32) -> Result<(), u32>,
+) -> io::Result<Option<T>> {
+    let mut inline = [0; 512];
+    let mut large = Vec::new();
+    for _ in 0..4 {
+        let buffer = if large.is_empty() {
+            &mut inline[..]
+        } else {
+            &mut large[..]
+        };
+        let (mut kind, mut size) = (0, 0);
+        match read(buffer, &mut kind, &mut size) {
+            Ok(()) => {
+                return Ok(if kind == expected {
+                    buffer.get(..size as usize).map(decode)
+                } else {
+                    None
+                });
+            }
+            Err(ERROR_INSUFFICIENT_BUFFER) if size as usize > buffer.len() && size <= 65_536 => {
+                large.resize(size as usize, 0);
+            }
+            Err(
                 ERROR_INSUFFICIENT_BUFFER
                 | ERROR_NOT_FOUND
                 | ERROR_NO_SUCH_DEVINST
-                | ERROR_ACCESS_DENIED => return Ok(None),
-                error => return Err(io::Error::from_raw_os_error(error as i32)),
-            }
+                | ERROR_ACCESS_DENIED,
+            ) => return Ok(None),
+            Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
         }
-        Ok(None)
     }
+    Ok(None)
 }
 
 fn read_wide(data: &[u16]) -> Option<String> {
@@ -513,6 +544,56 @@ fn numeric_version(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setupapi_property_buffer_grows_only_when_required() {
+        let mut capacities = Vec::new();
+        let result = read_property(
+            DEVPROP_TYPE_STRING,
+            |value| value.len(),
+            |buffer, kind, size| {
+                capacities.push(buffer.len());
+                *kind = DEVPROP_TYPE_STRING;
+                *size = 2048;
+                if buffer.len() < *size as usize {
+                    Err(ERROR_INSUFFICIENT_BUFFER)
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(capacities, [512, 2048]);
+        assert_eq!(result, Some(2048));
+
+        assert_eq!(
+            read_property(
+                DEVPROP_TYPE_STRING,
+                |_| {
+                    panic!("a property with a different type must not be decoded");
+                },
+                |_, kind, size| {
+                    *kind = DEVPROP_TYPE_UINT32;
+                    *size = 4;
+                    Ok(())
+                }
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            read_property(
+                DEVPROP_TYPE_STRING,
+                |value| value.len(),
+                |_, _, size| {
+                    *size = 65_537;
+                    Err(ERROR_INSUFFICIENT_BUFFER)
+                }
+            )
+            .unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn setupapi_lists_devices_and_driver_metadata() {

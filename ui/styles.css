@@ -191,6 +191,8 @@ input[type="search"] { padding-left: 38px; }
 .detail-title { font-size: 19px; margin-bottom: 13px; overflow-wrap: anywhere; }
 .detail-group { margin-bottom: 16px; }
 .detail-group h3 { margin-bottom: 8px; }
+.device-identifiers summary { cursor: pointer; font-weight: 600; padding-block: 4px; }
+.device-identifiers[open] summary { margin-bottom: 8px; }
 .field { margin-bottom: 8px; }
 .field dt { color: var(--muted); font-size: 13px; margin-bottom: 2px; }
 .field dd { white-space: pre-line; overflow-wrap: anywhere; }

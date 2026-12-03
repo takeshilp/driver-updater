@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const binary = resolve(process.argv[2] ?? ".local/rust-target/debug/driver-updater.exe");
+const args = process.argv.slice(2);
+const performanceOnly = args.includes("--inventory-performance");
+const binary = resolve(args.find(arg => arg !== "--inventory-performance") ?? ".local/rust-target/debug/driver-updater.exe");
 await mkdir(".local", { recursive: true });
 const work = await mkdtemp(resolve(".local/queue-webview-"));
 const server = createServer();
@@ -74,10 +77,58 @@ async function attach(exclude) {
   return { id: tab.id, evaluate, command };
 }
 
-try {
+async function benchmarkInventory() {
+  const started = performance.now();
+  launch();
+  const app = await attach();
+  const freshProfileReadyMs = Math.round(performance.now() - started);
+  await app.evaluate(`setTimeout(async () => {
+    try {
+      let snapshot = await invoke("scan_inventory");
+      const samples = [];
+      for (let attempt = 0; attempt < 30; attempt++) {
+        const start = performance.now();
+        snapshot = await invoke("scan_inventory");
+        samples.push(performance.now() - start);
+      }
+      window.inventoryBenchmark = { samples, devices: snapshot.devices, computer: snapshot.computer };
+    } catch (error) {
+      window.inventoryBenchmark = { error: String(error) };
+    }
+  }, 0)`);
+  const result = await until("Inventory benchmark did not complete", () => app.evaluate("window.inventoryBenchmark"));
+  if (result.error) throw Error(result.error);
+  const samples = result.samples.sort((a, b) => a - b);
+  const fingerprint = createHash("sha256").update(JSON.stringify([
+    result.computer, result.devices.sort((a, b) => a.instanceId.localeCompare(b.instanceId))
+  ])).digest("hex");
+  console.log(JSON.stringify({
+    freshProfileReadyMs, devices: result.devices.length, samples: samples.length,
+    inventoryMedianMs: (samples[14] + samples[15]) / 2, inventoryP95Ms: samples[28], fingerprint
+  }));
+}
+
+async function testWebview() {
   const writer = launch();
   const first = await attach();
   await until("Queue lock unavailable", () => first.evaluate("queueWritable"));
+  assert.equal(await first.evaluate('!!document.querySelector(".device-identifiers > summary") && !document.querySelector(".device-identifiers dl")'), true);
+  await first.evaluate('document.querySelector(".device-identifiers summary").click()');
+  await until("Device identifiers did not expand",
+    () => first.evaluate('!!document.querySelector(".device-identifiers[open] dl dd")'));
+  await first.evaluate('document.querySelector(".device-identifiers summary").click()');
+  await first.evaluate(`(() => {
+    const list = byId("device-list");
+    const kept = list.firstElementChild;
+    selectTab(byId("updates-tab"), true);
+    refreshInventory().then(() => {
+      const deferred = deviceListDirty && list.firstElementChild === kept;
+      selectTab(byId("devices-tab"), true);
+      window.inventoryListRefresh = { deferred, refreshed: !deviceListDirty && list.firstElementChild !== kept };
+    }).catch(error => { window.inventoryListRefresh = { error: String(error) }; });
+  })()`);
+  assert.deepEqual(await until("Deferred inventory rendering did not complete",
+    () => first.evaluate("window.inventoryListRefresh")), { deferred: true, refreshed: true });
   const filters = await first.evaluate(`(() => {
     const realDevices = devices;
     const template = devices[0];
@@ -227,6 +278,11 @@ try {
   await until("A recorded failure was treated as an unknown outcome",
     () => second.evaluate('!busy && loadDriverQueue()[0]?.state === "review"'));
   console.log("WebView queue ownership, interrupted handoff, durable ID and cancelled retry passed.");
+}
+
+try {
+  if (performanceOnly) await benchmarkInventory();
+  else await testWebview();
 } finally {
   for (const socket of sockets) socket.close();
   for (const child of children) child.kill();
