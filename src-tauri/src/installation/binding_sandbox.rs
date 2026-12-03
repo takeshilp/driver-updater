@@ -309,11 +309,32 @@ fn exercise_oem_update(
             })
         })
         .unwrap();
+    let expected_fingerprint = super::package_fingerprint(driver).unwrap();
+    let bundle = work.join("transfer.zip");
+    report.export_driver(driver, &bundle).unwrap();
+    drop(report);
+
+    let report = crate::packages::inspect(&bundle, &work.join("packages"), &snapshot).unwrap();
+    let [driver] = report.drivers.as_slice() else {
+        panic!("expected one driver in the imported bundle");
+    };
+    let matched = driver
+        .candidates
+        .iter()
+        .find(|candidate| {
+            candidate.instance_id == instance_id && candidate.match_kind == "hardware"
+        })
+        .unwrap();
+    assert!(driver.files_verified && driver.issues.is_empty());
+    let fingerprint = super::package_fingerprint(driver).unwrap();
+    assert_eq!(fingerprint, expected_fingerprint);
+    println!("Verified offline ZIP transfer and exact device match.");
+
     let device = super::current_binding(&snapshot, instance_id, &original.0, &original.1).unwrap();
-    let plan = super::preview(device, driver, &driver.candidates[0], &report).unwrap();
+    let plan = super::preview(device, driver, matched, &report).unwrap();
     assert_eq!(plan.blockers, ["backup_not_created"]);
     let source = report.driver_source(driver).unwrap();
-    let fingerprint = super::package_fingerprint(driver).unwrap();
+    crate::packages::approved_install_source(work, &source).unwrap();
     if !backup.inbox {
         let staged = super::recovery::StagedOem::new(&source).unwrap();
         let stage_name = staged.name.clone();
