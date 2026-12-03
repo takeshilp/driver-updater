@@ -5,7 +5,7 @@ use reqwest::{Url, blocking::Client, redirect::Policy};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,8 @@ pub enum Outcome<T> {
     NoRelease,
     Declined,
     Busy,
+    UpdatingElsewhere,
+    AlreadyInstalled,
     Restart(T),
 }
 
@@ -165,10 +167,9 @@ pub fn try_forward(root: &Path) -> bool {
         && forward_from(root, env!("CARGO_PKG_VERSION")).is_some()
 }
 
-fn forward_from(root: &Path, current: &str) -> Option<Child> {
+fn active_version(root: &Path) -> Option<(String, [u32; 3])> {
     let marker = root.join(ACTIVE);
-    let versions = root.join("versions");
-    if !safe(&marker, false) || !safe(&versions, true) {
+    if !safe(&marker, false) {
         return None;
     }
     let mut name = String::new();
@@ -178,6 +179,15 @@ fn forward_from(root: &Path, current: &str) -> Option<Child> {
         .read_to_string(&mut name)
         .ok()?;
     let active = version(&name)?;
+    Some((name, active))
+}
+
+fn forward_from(root: &Path, current: &str) -> Option<Child> {
+    let versions = root.join("versions");
+    if !safe(&versions, true) {
+        return None;
+    }
+    let (name, active) = active_version(root)?;
     let current = version(current)?;
     if active <= current {
         return None;
@@ -335,6 +345,12 @@ pub fn check_and_prompt<T>(
     let Some(new) = newer_version(&release, env!("CARGO_PKG_VERSION"))? else {
         return Ok(Outcome::Current);
     };
+    let Some(update) = UpdateLock::acquire(root)? else {
+        return Ok(Outcome::UpdatingElsewhere);
+    };
+    if update.already_installed(new) {
+        return Ok(Outcome::AlreadyInstalled);
+    }
     let (signed, archive_url) = signed_release(&client, &release, new)?;
     let expected_digest = archive_digest(&signed.manifest)?;
     let Some(guard) = acquire() else {
@@ -351,7 +367,7 @@ pub fn check_and_prompt<T>(
         return Ok(Outcome::Declined);
     }
     on_approved();
-    install_release(root, &signed, expected_digest, || {
+    install_release(&update, &signed, expected_digest, || {
         Ok(client.get(archive_url).send()?.error_for_status()?)
     })?;
     Ok(Outcome::Restart(guard))
@@ -366,29 +382,58 @@ fn archive_digest(manifest: &Manifest) -> Result<[u8; 32]> {
         .map_err(|_| "Некорректная контрольная сумма архива выпуска.".into())
 }
 
+struct UpdateLock<'a> {
+    root: &'a Path,
+    versions: PathBuf,
+    _lock: File,
+}
+
+impl<'a> UpdateLock<'a> {
+    fn acquire(root: &'a Path) -> Result<Option<Self>> {
+        let versions = root.join("versions");
+        fs::create_dir_all(&versions)?;
+        if !safe(&versions, true) {
+            return Err("Каталог версий недоступен.".into());
+        }
+        let lock_path = versions.join(".update.lock");
+        if fs::symlink_metadata(&lock_path).is_ok() && !safe(&lock_path, false) {
+            return Err("Недопустимый файл блокировки.".into());
+        }
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        match lock.try_lock() {
+            Ok(()) => Ok(Some(Self {
+                root,
+                versions,
+                _lock: lock,
+            })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    fn already_installed(&self, candidate: &str) -> bool {
+        let Some((name, active)) = active_version(self.root) else {
+            return false;
+        };
+        version(candidate).is_some_and(|candidate| active >= candidate)
+            && check_attestation(&self.versions.join(&name), &name).is_ok()
+    }
+}
+
 fn install_release<R: Read>(
-    root: &Path,
+    update: &UpdateLock<'_>,
     signed: &SignedRelease,
     expected_digest: [u8; 32],
     open_archive: impl FnOnce() -> Result<R>,
 ) -> Result<Child> {
     let manifest = &signed.manifest;
     let new = &manifest.version;
-    let versions = root.join("versions");
-    fs::create_dir_all(&versions)?;
-    if !safe(&versions, true) {
-        return Err("Каталог версий недоступен.".into());
-    }
-    let lock_path = versions.join(".update.lock");
-    if fs::symlink_metadata(&lock_path).is_ok() && !safe(&lock_path, false) {
-        return Err("Недопустимый файл блокировки.".into());
-    }
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
-    lock.try_lock()?;
+    let root = update.root;
+    let versions = &update.versions;
     let target = versions.join(new);
     if fs::symlink_metadata(&target).is_ok() && !safe(&target, true) {
         return Err("Каталог версии недоступен.".into());
@@ -396,7 +441,7 @@ fn install_release<R: Read>(
     if check_attestation(&target, new).is_ok_and(|cached| cached == *manifest) {
         return activate(root, &target, new);
     }
-    let scratch = tempfile::tempdir_in(&versions)?;
+    let scratch = tempfile::tempdir_in(versions)?;
     let input = scratch.path().join("release.zip");
     let mut writer = File::create(&input)?;
     let mut download = open_archive()?.take(manifest.size + 1);
@@ -631,9 +676,9 @@ fn unpack(input: &Path, target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTIVE, APP, MARKER, Release, STANDARD, SignedRelease, archive_digest, check_attestation,
-        forward_from, github_client, install_release, latest_release, newer_version,
-        signed_release, verify_manifest, version,
+        ACTIVE, APP, MARKER, Release, STANDARD, SignedRelease, UpdateLock, archive_digest,
+        check_attestation, forward_from, github_client, install_release, latest_release,
+        newer_version, signed_release, verify_manifest, version,
     };
     use base64::Engine as _;
     use std::{fs, io::Read, path::PathBuf};
@@ -656,6 +701,17 @@ mod tests {
         assert!(version("0.10.0") > version("0.2.0"));
         assert_eq!(version("0.02.0"), None);
         assert_eq!(version("../0.2.0"), None);
+    }
+
+    #[test]
+    fn only_one_updater_can_hold_the_portable_installation() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let active = UpdateLock::acquire(first.path()).unwrap().unwrap();
+        assert!(UpdateLock::acquire(first.path()).unwrap().is_none());
+        assert!(UpdateLock::acquire(second.path()).unwrap().is_some());
+        drop(active);
+        assert!(UpdateLock::acquire(first.path()).unwrap().is_some());
     }
 
     #[test]
@@ -695,8 +751,9 @@ mod tests {
         fs::write(root.join(MARKER), b"fixture").unwrap();
         fs::write(root.join(APP), b"fixture launcher").unwrap();
         fs::write(&active, "0.0.0").unwrap();
+        let update = UpdateLock::acquire(root).unwrap().unwrap();
 
-        let error = install_release(root, &signed, digest, || {
+        let error = install_release(&update, &signed, digest, || {
             let mut input = fs::File::open(&archive)?;
             let mut first = [0];
             input.read_exact(&mut first)?;
@@ -710,13 +767,15 @@ mod tests {
 
         fs::remove_file(&active).unwrap();
         fs::create_dir(&active).unwrap();
-        assert!(install_release(root, &signed, digest, || Ok(fs::File::open(&archive)?)).is_err());
+        assert!(
+            install_release(&update, &signed, digest, || Ok(fs::File::open(&archive)?)).is_err()
+        );
         check_attestation(&target, &manifest.version)
             .expect("prepared files survive a failed activation");
         fs::remove_dir(&active).unwrap();
         fs::write(&active, "0.0.0").unwrap();
         assert!(forward_from(root, "0.0.0").is_none());
-        let mut child = install_release::<fs::File>(root, &signed, digest, || {
+        let mut child = install_release::<fs::File>(&update, &signed, digest, || {
             panic!("a verified candidate should not be downloaded again")
         })
         .expect("the prepared portable executable signals its readiness");
@@ -727,10 +786,16 @@ mod tests {
         assert_eq!(fs::read_to_string(&active).unwrap(), manifest.version);
         assert!(target.join(APP).is_file());
         check_attestation(&target, &manifest.version).unwrap();
+        drop(update);
+        let update = UpdateLock::acquire(root).unwrap().unwrap();
+        assert!(update.already_installed(&manifest.version));
+        assert!(update.already_installed("0.8.1"));
+        assert!(!update.already_installed("999.0.0"));
         fs::write(target.join(APP), b"corrupted executable").unwrap();
         assert!(check_attestation(&target, &manifest.version).is_err());
+        assert!(!update.already_installed(&manifest.version));
         let mut child =
-            install_release(root, &signed, digest, || Ok(fs::File::open(&archive)?)).unwrap();
+            install_release(&update, &signed, digest, || Ok(fs::File::open(&archive)?)).unwrap();
         let _ = child.kill();
         child.wait().unwrap();
         check_attestation(&target, &manifest.version).unwrap();
@@ -755,7 +820,8 @@ mod tests {
         let digest = archive_digest(&signed.manifest).unwrap();
         let portable = tempfile::tempdir().unwrap();
         let root = portable.path();
-        let mut child = install_release(root, &signed, digest, || {
+        let update = UpdateLock::acquire(root).unwrap().unwrap();
+        let mut child = install_release(&update, &signed, digest, || {
             Ok(client.get(archive_url).send()?.error_for_status()?)
         })
         .unwrap();

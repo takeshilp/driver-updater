@@ -909,6 +909,8 @@ async fn check_app_update(
             self_update::Outcome::Current => "current",
             self_update::Outcome::NoRelease => "no_release",
             self_update::Outcome::Busy => "busy",
+            self_update::Outcome::UpdatingElsewhere => "updating_elsewhere",
+            self_update::Outcome::AlreadyInstalled => "already_installed",
             self_update::Outcome::Declined => "declined",
             self_update::Outcome::Restart(_guard) => {
                 app.exit(0);
