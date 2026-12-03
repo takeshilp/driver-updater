@@ -263,7 +263,8 @@ function resultList(prefix, describe, show) {
   });
 
   return {
-    set(items, message, selection = 0) {
+    set(items, message, selection = items.indexOf(rows[selected])) {
+      const hadFocus = list.contains(document.activeElement);
       rows = items;
       const buttons = items.map((item, index) => {
         const data = describe(item);
@@ -286,7 +287,15 @@ function resultList(prefix, describe, show) {
       list.hidden = items.length === 0;
       empty.hidden = items.length > 0;
       empty.textContent = message;
-      choose(Math.max(0, Math.min(selection, items.length - 1)));
+      choose(Math.max(0, Math.min(selection, items.length - 1)), hadFocus);
+      if (hadFocus && !items.length) {
+        const filter = list.parentElement.querySelector('input[type="search"]:enabled');
+        if (filter) filter.focus();
+        else {
+          empty.tabIndex = -1;
+          empty.focus();
+        }
+      }
     }
   };
 }
@@ -1691,7 +1700,10 @@ function setSearchStatus(message, tone) {
 }
 
 function searchSummary(result) {
-  if (!result.isPartial) return "Поиск завершён.";
+  if (!result.isPartial) {
+    const count = result.candidates?.length ?? 0;
+    return count ? "Найдено обновлений: " + numberFormat.format(count) + "." : "Windows Update не нашёл обновлений.";
+  }
   const warning = result.warnings?.[0];
   return parts(" ", "Windows Update вернул только часть результатов.",
     result.skippedEntries ? `Пропущено записей ${numberFormat.format(result.skippedEntries)}.` : "",
@@ -1700,8 +1712,13 @@ function searchSummary(result) {
 
 function setSearchCancel(hidden, disabled) {
   for (const id of ["cancel-search", "queue-cancel-search"]) {
-    byId(id).hidden = hidden || (id === "queue-cancel-search" && !searchFromQueue);
-    byId(id).disabled = disabled;
+    const button = byId(id);
+    const hide = hidden || (id === "queue-cancel-search" && !searchFromQueue);
+    if ((hide || disabled) && button === document.activeElement) {
+      byId(button.closest('[role="tabpanel"]').getAttribute("aria-labelledby")).focus();
+    }
+    button.hidden = hide;
+    button.disabled = disabled;
   }
 }
 
@@ -1946,16 +1963,27 @@ byId("package-form").addEventListener("submit", event => {
 });
 
 document.addEventListener("keydown", event => {
+  if (event.defaultPrevented || event.isComposing || event.getModifierState("AltGraph")) return;
   const key = event.key.toLowerCase();
   if (key === "f5" && !event.ctrlKey && !event.altKey) {
     event.preventDefault();
     scan();
-  } else if (event.ctrlKey && !event.altKey && !event.shiftKey && key === "f") {
+  } else if (event.ctrlKey && !event.altKey && !event.shiftKey && (key === "f" || event.code === "KeyF")) {
     event.preventDefault();
-    selectTab(tabs[0]);
-    deviceFilter.focus();
-    deviceFilter.select();
-  } else if (event.ctrlKey && event.shiftKey && !event.altKey && key === "s") {
+    const tab = tabs.find(tab => tab.getAttribute("aria-selected") === "true");
+    const panel = byId(tab.getAttribute("aria-controls"));
+    let field = panel.querySelector('input[type="search"]');
+    if (!field) {
+      selectTab(tabs[0]);
+      field = deviceFilter;
+    }
+    if (!field.disabled) {
+      field.focus();
+      field.select();
+    } else if (tab.id === "updates-tab" && !byId("search-updates").disabled) {
+      byId("search-updates").focus();
+    }
+  } else if (event.ctrlKey && event.shiftKey && !event.altKey && (key === "s" || event.code === "KeyS")) {
     event.preventDefault();
     saveReport();
   }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -51,7 +51,7 @@ async function attach(exclude) {
     socket.addEventListener("error", reject, { once: true });
   });
   let id = 0;
-  const evaluate = expression => new Promise((resolve, reject) => {
+  const command = (method, params) => new Promise((resolve, reject) => {
     const request = ++id;
     const done = () => {
       clearTimeout(timer);
@@ -64,21 +64,62 @@ async function attach(exclude) {
       done();
       const error = response.error?.message ?? response.result?.exceptionDetails?.exception?.description;
       if (error) reject(Error(error));
-      else resolve(response.result.result.value);
+      else resolve(response.result);
     };
     socket.addEventListener("message", receive);
-    socket.send(JSON.stringify({
-      id: request, method: "Runtime.evaluate", params: { expression, returnByValue: true }
-    }));
+    socket.send(JSON.stringify({ id: request, method, params }));
   });
+  const evaluate = async expression => (await command("Runtime.evaluate", { expression, returnByValue: true })).result.value;
   await until("Inventory did not load", () => evaluate('typeof inventory !== "undefined" && !!inventory && !busy'));
-  return { id: tab.id, evaluate };
+  return { id: tab.id, evaluate, command };
 }
 
 try {
   const writer = launch();
   const first = await attach();
   await until("Queue lock unavailable", () => first.evaluate("queueWritable"));
+  const keyboard = await first.evaluate(`(() => {
+    const shortcut = () => document.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "а", code: "KeyF", ctrlKey: true, bubbles: true, cancelable: true
+    }));
+    shortcut();
+    const device = document.activeElement.id;
+    const hits = [
+      { key: "first", title: "Test update one", matches: [] },
+      { key: "second", title: "Test update two", matches: [] }
+    ];
+    windowsCandidates = hits;
+    displayUpdateResults();
+    updateActions();
+    selectTab(byId("updates-tab"), true);
+    shortcut();
+    const update = document.activeElement.id;
+    byId("update-list").children[1].focus();
+    byId("update-list").children[1].click();
+    displayUpdateResults();
+    const preserved = document.activeElement === byId("update-list").children[1] &&
+      document.activeElement.getAttribute("aria-selected") === "true";
+    setSearchCancel(false, false);
+    byId("cancel-search").focus();
+    setSearchCancel(true, false);
+    return { device, update, preserved, afterCancel: document.activeElement.id, summary: searchSummary({ candidates: hits }) };
+  })()`);
+  assert.deepEqual(keyboard, {
+    device: "filter", update: "update-filter", preserved: true, afterCancel: "updates-tab", summary: "Найдено обновлений: 2."
+  });
+  for (const [width, height] of [[1180, 756], [780, 576]]) {
+    await first.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+    assert.equal(await first.evaluate(`
+      document.documentElement.scrollWidth <= innerWidth &&
+      [...document.querySelectorAll(".header button")].every(button => button.getBoundingClientRect().right <= innerWidth)
+    `), true, `Header overflow at ${width}px`);
+    if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
+      const { data } = await first.command("Page.captureScreenshot", { format: "png" });
+      await writeFile(join(work, `updates-${width}.png`), data, "base64");
+    }
+  }
+  await first.command("Emulation.clearDeviceMetricsOverride", {});
+  if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") console.log(work);
   launch();
   const second = await attach(first.id);
   assert.equal(await second.evaluate("queueWritable"), false);

@@ -8,6 +8,7 @@
   <script src="app.js" defer></script>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">К содержимому</a>
   <header class="window-bar" data-tauri-drag-region="deep">
     <div class="window-brand">
       <span class="brand-icon" aria-hidden="true">&#xE950;</span>
@@ -19,14 +20,14 @@
       <button type="button" id="window-close" aria-label="Закрыть" title="Закрыть"><span aria-hidden="true">&#xE8BB;</span></button>
     </div>
   </header>
-  <main class="app">
+  <main id="main-content" class="app" tabindex="-1">
     <section class="overview card" aria-labelledby="page-title">
       <header class="header">
         <h1 id="page-title">Драйверы Windows</h1>
         <div class="actions">
-          <button id="export-report" class="button" type="button" disabled title="Сохранить отчёт в JSON (Ctrl+Shift+S)">Экспорт отчёта</button>
-          <button id="scan" class="button" type="button" title="Обновить список устройств (F5)">Обновить устройства</button>
           <button id="search-updates" class="button primary" type="button">Проверить обновления</button>
+          <button id="scan" class="button secondary" type="button" aria-keyshortcuts="F5" title="Обновить список устройств (F5)">Обновить устройства</button>
+          <button id="export-report" class="button secondary" type="button" disabled aria-keyshortcuts="Control+Shift+S" title="Сохранить отчёт в JSON (Ctrl+Shift+S)">Экспорт отчёта</button>
         </div>
       </header>
 
@@ -51,7 +52,7 @@
           <div class="card-header"><h2 id="devices-title">Устройства</h2><span id="device-count" class="label"></span></div>
           <label class="search">
             <span class="icon" aria-hidden="true">&#xE721;</span>
-            <input type="search" id="filter" aria-label="Поиск устройств" placeholder="Имя, класс, версия или идентификатор" autocomplete="off" spellcheck="false">
+            <input type="search" id="filter" aria-label="Поиск устройств" aria-keyshortcuts="Control+F" placeholder="Имя, класс, версия или идентификатор" autocomplete="off" spellcheck="false">
           </label>
           <label class="check"><input id="problems-only" type="checkbox">Только с проблемами</label>
           <div id="device-list" role="listbox" aria-labelledby="devices-title" class="result-list" hidden></div>
@@ -83,7 +84,7 @@
           <div class="card-header"><h2 id="update-list-title">Результаты проверки</h2><span id="update-count" class="label"></span></div>
           <label class="search">
             <span class="icon" aria-hidden="true">&#xE721;</span>
-            <input type="search" id="update-filter" aria-label="Поиск по результатам проверки" placeholder="Устройство, драйвер или поставщик" autocomplete="off" spellcheck="false" disabled>
+            <input type="search" id="update-filter" aria-label="Поиск по результатам проверки" aria-keyshortcuts="Control+F" placeholder="Устройство, драйвер или поставщик" autocomplete="off" spellcheck="false" disabled>
           </label>
           <div id="update-list" role="listbox" aria-labelledby="update-list-title" class="result-list" hidden></div>
           <p id="update-empty" class="empty">Нажмите «Проверить обновления»</p>
@@ -151,7 +152,7 @@
           <div class="card-header"><h2 id="backup-title">Сохранённые копии</h2><span id="backup-count" class="label"></span></div>
           <label class="search">
             <span class="icon" aria-hidden="true">&#xE721;</span>
-            <input id="backup-filter" type="search" aria-label="Поиск резервных копий" placeholder="Устройство, версия или INF" autocomplete="off" spellcheck="false" disabled>
+            <input id="backup-filter" type="search" aria-label="Поиск резервных копий" aria-keyshortcuts="Control+F" placeholder="Устройство, версия или INF" autocomplete="off" spellcheck="false" disabled>
           </label>
           <div id="backup-list" role="listbox" aria-labelledby="backup-title" class="result-list" hidden></div>
           <p id="backup-empty" class="empty">Здесь появятся сохранённые копии.</p>
