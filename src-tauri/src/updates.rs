@@ -34,7 +34,18 @@ pub struct DriverCandidate {
     pub date: Option<NaiveDateTime>,
     pub driver_class: Option<String>,
     pub is_optional: Option<bool>,
+    pub auto_selection: Option<UpdateSelection>,
+    pub security_severity: Option<&'static str>,
     pub matches: Vec<DriverCandidateMatch>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSelection {
+    WindowsPolicy,
+    IfDownloaded,
+    Never,
+    Always,
 }
 
 #[derive(Serialize)]
@@ -253,6 +264,28 @@ fn read_update(
         } else {
             Vec::new()
         };
+        let automatic = driver
+            .cast::<IWindowsDriverUpdate5>()
+            .ok()
+            .and_then(|entry| entry.AutoSelection().ok())
+            .and_then(|mode| match mode.0 {
+                value if value == asLetWindowsUpdateDecide.0 => {
+                    Some(UpdateSelection::WindowsPolicy)
+                }
+                value if value == asAutoSelectIfDownloaded.0 => Some(UpdateSelection::IfDownloaded),
+                value if value == asNeverAutoSelect.0 => Some(UpdateSelection::Never),
+                value if value == asAlwaysAutoSelect.0 => Some(UpdateSelection::Always),
+                _ => None,
+            });
+        let severity = update.MsrcSeverity().ok().and_then(|value| {
+            match value.to_string().trim().to_ascii_lowercase().as_str() {
+                "critical" => Some("critical"),
+                "important" => Some("important"),
+                "moderate" => Some("moderate"),
+                "low" => Some("low"),
+                _ => None,
+            }
+        });
         Ok(Some(DriverCandidate {
             source: DriverCandidateSource::WindowsUpdate,
             key: identity
@@ -267,12 +300,14 @@ fn read_update(
             date: optional(driver.DriverVerDate())?.and_then(update_date),
             driver_class,
             is_optional,
+            auto_selection: automatic,
+            security_severity: severity,
             matches,
         }))
     }
 }
 
-fn valid_update_id(value: &str) -> bool {
+pub(crate) fn valid_update_id(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| {
             if matches!(index, 8 | 13 | 18 | 23) {

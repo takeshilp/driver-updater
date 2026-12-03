@@ -22,6 +22,9 @@ pub struct InstallationPreview {
     package_sha256: String,
     match_kind: &'static str,
     matched_id: String,
+    install_sections: Vec<String>,
+    target_windows: String,
+    target_architecture: String,
     files_verified: bool,
     rollback_state: &'static str,
     pub(crate) blockers: Vec<&'static str>,
@@ -56,6 +59,9 @@ pub fn preview(
     }
     if !driver.files_verified || !driver.issues.is_empty() {
         blockers.push("package_unverified");
+    }
+    if evidence.install_sections.len() != 1 {
+        blockers.push("ambiguous_inf");
     }
     if evidence.match_kind != "hardware" || !exact {
         blockers.push("compatible_id_only");
@@ -123,6 +129,9 @@ pub fn preview(
             "compatible"
         },
         matched_id: evidence.matched_id.clone(),
+        install_sections: evidence.install_sections.clone(),
+        target_windows: report.target_windows.clone(),
+        target_architecture: report.target_architecture.clone(),
         files_verified: driver.files_verified,
         rollback_state,
         blockers,
@@ -393,6 +402,8 @@ pub struct VerifiedBackup {
     original_hash_checked: bool,
     inbox: bool,
     pub(crate) restore_supported: bool,
+    #[serde(skip)]
+    pub(crate) expected_driver: history::ExpectedDriver,
 }
 
 fn is_backup_directory(directory: &Path) -> bool {
@@ -599,6 +610,10 @@ fn checked_backup(
                 original_hash_checked,
                 inbox: true,
                 restore_supported: true,
+                expected_driver: history::ExpectedDriver::Inbox {
+                    inf: manifest.published_inf.clone(),
+                    anchor: actual,
+                },
             },
             manifest,
             None,
@@ -657,6 +672,9 @@ fn checked_backup(
         sha256,
         original_hash_checked,
         restore_supported: manifest.schema_version == 2,
+        expected_driver: history::ExpectedDriver::Oem {
+            fingerprint: package_fingerprint(&driver)?,
+        },
         inbox: false,
     };
     Ok((result, manifest, Some(driver)))
@@ -910,6 +928,26 @@ DriverVer=01/02/2025,12.34.56.78
                     std::fs::remove_file(&extra).unwrap();
 
                     let copied_inf = path.join("package").join(record["inf"].as_str().unwrap());
+                    let inspected =
+                        crate::packages::inspect(&copied_inf, work.path(), &inventory).unwrap();
+                    let [driver] = inspected.drivers.as_slice() else {
+                        panic!("a single INF in the OEM backup");
+                    };
+                    assert!(driver.files_verified);
+                    let bundle = work.path().join("portable-driver.zip");
+                    inspected.export_driver(driver, &bundle).unwrap();
+                    let imported =
+                        crate::packages::inspect(&bundle, work.path(), &inventory).unwrap();
+                    let [imported_driver] = imported.drivers.as_slice() else {
+                        panic!("a single INF in the imported bundle");
+                    };
+                    assert!(imported_driver.files_verified);
+                    assert_eq!(imported_driver.driver_version, driver.driver_version);
+                    assert!(imported_driver.candidates.iter().any(|candidate| {
+                        candidate.instance_id == device.instance_id
+                            && candidate.match_kind == "hardware"
+                    }));
+
                     let original_inf = std::fs::read(&copied_inf).unwrap();
                     let mut changed = original_inf.clone();
                     changed[0] ^= 1;

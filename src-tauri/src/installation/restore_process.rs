@@ -1,4 +1,4 @@
-use super::recovery::{PreparedBinding, UpdateBackup};
+use super::recovery::{BindingOutcome, PreparedBinding, UpdateBackup};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -35,17 +35,29 @@ const APPLIED: i32 = 0;
 const DECLINED: i32 = 20;
 const RESTART: i32 = 21;
 const FAILED: i32 = 22;
+const PARTIAL: i32 = 23;
+const UNCHANGED: i32 = 24;
+const NO_BACKUP: i32 = 25;
 const LIMIT: usize = 16 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct RestoreRequest {
     pub work: PathBuf,
-    pub directory: PathBuf,
-    pub sha256: String,
     pub instance_id: String,
     pub current_inf: String,
     pub current_version: String,
-    pub update: Option<UpdateSource>,
+    pub action: DriverRequest,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum DriverRequest {
+    Backup {
+        directory: PathBuf,
+        sha256: String,
+        update: Option<UpdateSource>,
+    },
+    SystemRollback,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -60,6 +72,9 @@ pub(crate) enum RestoreOutcome {
     Applied,
     Cancelled,
     RestartRequired,
+    Partial,
+    Unchanged,
+    NoBackup,
     Failed,
 }
 
@@ -77,19 +92,28 @@ fn digest(value: &str) -> bool {
 impl RestoreRequest {
     fn validate(&self) -> Result<(), String> {
         if !local_path(&self.work)
-            || !local_path(&self.directory)
             || self.instance_id.is_empty()
             || self.instance_id.chars().any(char::is_control)
             || !self.current_inf.to_ascii_lowercase().ends_with(".inf")
             || self.current_inf.chars().any(char::is_control)
-            || !digest(&self.sha256)
-            || self
-                .update
-                .as_ref()
-                .is_some_and(|update| !local_path(&update.path) || !digest(&update.fingerprint))
             || super::parse_version(&self.current_version).is_none()
         {
             return Err("Некорректный запрос на восстановление драйвера.".into());
+        }
+        if let DriverRequest::Backup {
+            directory,
+            sha256,
+            update,
+        } = &self.action
+        {
+            if !local_path(directory)
+                || !digest(sha256)
+                || update
+                    .as_ref()
+                    .is_some_and(|update| !local_path(&update.path) || !digest(&update.fingerprint))
+            {
+                return Err("Некорректный запрос на изменение драйвера.".into());
+            }
         }
         Ok(())
     }
@@ -189,6 +213,9 @@ impl RestoreChild {
             DECLINED => Ok(RestoreOutcome::Cancelled),
             RESTART => Ok(RestoreOutcome::RestartRequired),
             FAILED => Ok(RestoreOutcome::Failed),
+            PARTIAL => Ok(RestoreOutcome::Partial),
+            UNCHANGED => Ok(RestoreOutcome::Unchanged),
+            NO_BACKUP => Ok(RestoreOutcome::NoBackup),
             code => Err(format!("Процесс восстановления завершился с кодом {code}.")),
         }
     }
@@ -217,13 +244,40 @@ fn run(payload: Option<OsString>) -> Result<i32, String> {
     require_elevated()?;
     let request = decode(payload.as_ref().and_then(|value| value.to_str()))?;
     let _lock = acquire_lock()?;
-    let (prepared, action) = if let Some(update) = &request.update {
+    let DriverRequest::Backup {
+        directory,
+        sha256,
+        update,
+    } = &request.action
+    else {
+        let snapshot = crate::inventory::scan()?;
+        let current = super::current_binding(
+            &snapshot,
+            &request.instance_id,
+            &request.current_inf,
+            &request.current_version,
+        )?;
+        if !confirm(
+            &request,
+            &current.name,
+            "Откатить драйвер средствами Windows",
+            "Windows сама выберет предыдущий пакет из своего хранилища.",
+        ) {
+            return Ok(DECLINED);
+        }
+        return Ok(outcome_code(super::recovery::system_rollback(
+            &request.instance_id,
+            &request.current_inf,
+            &request.current_version,
+        )?));
+    };
+    let (prepared, action) = if let Some(update) = update {
         (
             PreparedBinding::prepare_update(
                 UpdateBackup {
                     work: &request.work,
-                    directory: &request.directory,
-                    sha256: &request.sha256,
+                    directory,
+                    sha256,
                 },
                 &update.path,
                 &update.fingerprint,
@@ -237,8 +291,8 @@ fn run(payload: Option<OsString>) -> Result<i32, String> {
         (
             PreparedBinding::prepare_restore(
                 &request.work,
-                &request.directory,
-                &request.sha256,
+                directory,
+                sha256,
                 &request.instance_id,
                 &request.current_inf,
                 &request.current_version,
@@ -246,8 +300,19 @@ fn run(payload: Option<OsString>) -> Result<i32, String> {
             "Восстановить драйвер",
         )
     };
-    let device_name: String = prepared
-        .device_name
+    if !confirm(
+        &request,
+        &prepared.device_name,
+        action,
+        &format!("Выбранная версия: {}", prepared.target_version()),
+    ) {
+        return Ok(DECLINED);
+    }
+    Ok(outcome_code(prepared.apply()?))
+}
+
+fn confirm(request: &RestoreRequest, device_name: &str, action: &str, detail: &str) -> bool {
+    let device_name: String = device_name
         .chars()
         .filter(|ch| {
             !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
@@ -255,17 +320,20 @@ fn run(payload: Option<OsString>) -> Result<i32, String> {
         .take(200)
         .collect();
     let prompt = format!(
-        "{action} для устройства «{device_name}»?\n\nЭкземпляр: {}\nТекущий драйвер: {} ({})\nВыбранная версия: {}",
-        request.instance_id,
-        request.current_version,
-        request.current_inf,
-        prepared.target_version(),
+        "{action} для устройства «{device_name}»?\n\nЭкземпляр: {}\nТекущий драйвер: {} ({})\n{detail}",
+        request.instance_id, request.current_version, request.current_inf,
     );
-    if show_message(&prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
-        return Ok(DECLINED);
+    show_message(&prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+}
+
+fn outcome_code(outcome: BindingOutcome) -> i32 {
+    match outcome {
+        BindingOutcome::Applied => APPLIED,
+        BindingOutcome::RestartRequired => RESTART,
+        BindingOutcome::Partial => PARTIAL,
+        BindingOutcome::Unchanged => UNCHANGED,
+        BindingOutcome::NoBackup => NO_BACKUP,
     }
-    let (_, reboot) = prepared.apply()?;
-    Ok(if reboot { RESTART } else { APPLIED })
 }
 
 fn decode(payload: Option<&str>) -> Result<RestoreRequest, String> {
@@ -344,14 +412,21 @@ mod tests {
 
     #[test]
     fn restoration_arguments_preserve_unicode_and_require_local_paths() {
+        let work = PathBuf::from(r"D:\копии драйверов");
+        let directory = PathBuf::from(r"\\?\D:\копии драйверов\backups\backup-example");
         let mut request = RestoreRequest {
-            work: PathBuf::from(r"D:\копии драйверов"),
-            directory: PathBuf::from(r"\\?\D:\копии драйверов\backups\backup-example"),
-            sha256: "a".repeat(64),
+            work: work.clone(),
             instance_id: r"SWD\DRIVERENUM\0".into(),
             current_inf: "oem0.inf".into(),
             current_version: "1.2.3.4".into(),
-            update: None,
+            action: DriverRequest::Backup {
+                directory: directory.clone(),
+                sha256: "a".repeat(64),
+                update: Some(UpdateSource {
+                    path: directory.join("update.inf"),
+                    fingerprint: "b".repeat(64),
+                }),
+            },
         };
         let payload = request.encode().unwrap();
         assert!(
@@ -360,25 +435,25 @@ mod tests {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
         );
         let decoded = decode(Some(&payload)).unwrap();
-        assert_eq!(decoded.directory, request.directory);
-        assert_eq!(decoded.work, request.work);
-        request.update = Some(UpdateSource {
-            path: request.directory.join("update.inf"),
-            fingerprint: "b".repeat(64),
-        });
-        let update = decode(Some(&request.encode().unwrap()))
-            .unwrap()
-            .update
-            .unwrap();
-        assert_eq!(update.path, request.update.as_ref().unwrap().path);
-        request.update.as_mut().unwrap().fingerprint = "bad".into();
+        assert_eq!(decoded.work, work);
+        let DriverRequest::Backup {
+            directory: saved,
+            update,
+            ..
+        } = decoded.action
+        else {
+            panic!("Backup action changed")
+        };
+        assert_eq!(saved, directory);
+        assert_eq!(update.unwrap().path, directory.join("update.inf"));
+
+        let DriverRequest::Backup { directory, .. } = &mut request.action else {
+            unreachable!()
+        };
+        *directory = PathBuf::from(r"\\server\share\backup");
         assert!(request.encode().is_err());
-        request.update = None;
-        request.directory = PathBuf::from(r"\\server\share\backup");
-        assert!(request.encode().is_err());
-        request.directory = decoded.directory;
-        request.sha256.push('!');
-        assert!(request.encode().is_err());
+        request.action = DriverRequest::SystemRollback;
+        assert!(decode(Some(&request.encode().unwrap())).is_ok());
         assert!(decode(Some("not json")).is_err());
     }
 }

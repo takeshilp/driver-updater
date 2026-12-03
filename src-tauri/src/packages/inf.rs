@@ -24,9 +24,15 @@ pub(super) struct CatalogTrust(isize);
 pub(super) struct Layout {
     pub catalog: Option<String>,
     pub payload: Vec<PathBuf>,
-    pub ids: HashMap<String, String>,
+    pub ids: HashMap<String, ModelMatch>,
     pub firmware: bool,
     pub unsupported: bool,
+}
+
+pub(super) struct ModelMatch {
+    pub id: String,
+    pub primary_sections: Vec<String>,
+    pub compatible_sections: Vec<String>,
 }
 
 impl Drop for Inf {
@@ -189,9 +195,33 @@ impl Inf {
         })
     }
 
-    fn models(&self) -> Result<HashMap<String, String>, String> {
+    pub(super) fn install_section(&self, name: &str) -> Result<String, String> {
+        let name = wide(name);
+        let mut section = [0u16; 256];
+        let status = unsafe {
+            SetupDiGetActualSectionToInstallW(
+                self.0,
+                name.as_ptr(),
+                section.as_mut_ptr(),
+                section.len() as u32,
+                null_mut(),
+                null_mut(),
+            )
+        };
+        if status == 0 {
+            return Err("Windows could not resolve the INF install section".into());
+        }
+        let section = string(&section);
+        if section.is_empty() {
+            return Err("Windows returned an empty INF install section".into());
+        }
+        Ok(section)
+    }
+
+    fn models(&self) -> Result<HashMap<String, ModelMatch>, String> {
         let mut ids = HashMap::new();
         let mut visited = HashSet::new();
+        let mut sections = HashMap::<String, String>::new();
         for context in self.lines("Manufacturer")? {
             let mut section = [0; 256];
             let found = unsafe {
@@ -212,9 +242,38 @@ impl Inf {
                 continue;
             }
             for model in self.lines(&section)? {
+                if fields(&model) < 2 {
+                    continue;
+                }
+                let name = field(&model, 1)
+                    .filter(|value| !value.is_empty())
+                    .ok_or("INF model has no install section")?;
+                let install = match sections.entry(name.to_ascii_uppercase()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(self.install_section(&name)?)
+                    }
+                };
                 for index in 2..=fields(&model) {
                     if let Some(id) = field(&model, index).filter(|id| !id.is_empty()) {
-                        ids.entry(id.to_ascii_uppercase()).or_insert(id);
+                        let evidence =
+                            ids.entry(id.to_ascii_uppercase())
+                                .or_insert_with(|| ModelMatch {
+                                    id,
+                                    primary_sections: Vec::new(),
+                                    compatible_sections: Vec::new(),
+                                });
+                        let relevant = if index == 2 {
+                            &mut evidence.primary_sections
+                        } else {
+                            &mut evidence.compatible_sections
+                        };
+                        if !relevant
+                            .iter()
+                            .any(|section| section.eq_ignore_ascii_case(install))
+                        {
+                            relevant.push(install.clone());
+                        }
                         if ids.len() > MAX_ENTRIES {
                             return Err("The INF declares too many hardware IDs".into());
                         }

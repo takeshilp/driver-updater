@@ -10,6 +10,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::{
@@ -25,6 +26,15 @@ const EVENT_PREFIX: &str = r"Local\DriverUpdater.UpdateReady.";
 const KEY: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEyb6DnxdBgmhy0kDtPWK/PvgsqskWrl2+mj/eXlFvstQCirdtz47EaAYziF82P2kAjxDMnguGi+7Fb+8qihmEgg==";
 const LIMIT: u64 = 256 * 1024 * 1024;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+static CHECK: Mutex<()> = Mutex::new(());
+
+pub enum Outcome<T> {
+    Current,
+    NoRelease,
+    Declined,
+    Busy,
+    Restart(T),
+}
 
 #[derive(Deserialize)]
 struct Release {
@@ -163,8 +173,18 @@ pub fn try_forward(root: &Path) -> bool {
     portable_directory(&target) && launch(&target).is_ok()
 }
 
-pub fn check_and_prompt(root: &Path) -> Result<bool> {
-    let client = Client::builder()
+fn newer_version<'a>(release: &'a Release, current: &str) -> Result<Option<&'a str>> {
+    let name = release
+        .tag_name
+        .strip_prefix('v')
+        .ok_or("Неподдерживаемый тег версии выпуска.")?;
+    let next = version(name).ok_or("Неподдерживаемый тег версии выпуска.")?;
+    let current = version(current).ok_or("Не удалось определить текущую версию приложения.")?;
+    Ok((next > current).then_some(name))
+}
+
+fn github_client() -> Result<Client> {
+    Ok(Client::builder()
         .user_agent("DriverUpdater")
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(240))
@@ -185,7 +205,10 @@ pub fn check_and_prompt(root: &Path) -> Result<bool> {
                 attempt.error("Неподдерживаемый адрес перенаправления.")
             }
         }))
-        .build()?;
+        .build()?)
+}
+
+fn latest_release(client: &Client) -> Result<Option<Release>> {
     let response = client
         .get(format!(
             "https://api.github.com/repos/{REPO}/releases/latest"
@@ -193,19 +216,13 @@ pub fn check_and_prompt(root: &Path) -> Result<bool> {
         .timeout(Duration::from_secs(20))
         .send()?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(false);
+        return Ok(None);
     }
     let release: Release = serde_json::from_reader(response.error_for_status()?.take(1024 * 1024))?;
-    let Some(new) = release
-        .tag_name
-        .strip_prefix('v')
-        .filter(|name| version(name).is_some())
-    else {
-        return Ok(false);
-    };
-    if release.draft || release.prerelease || version(new) <= version(env!("CARGO_PKG_VERSION")) {
-        return Ok(false);
-    }
+    Ok((!release.draft && !release.prerelease).then_some(release))
+}
+
+fn signed_release(client: &Client, release: &Release, new: &str) -> Result<(Manifest, Url)> {
     let asset_url = |name: &str| -> Result<Url> {
         let url = format!(
             "https://github.com/{REPO}/releases/download/{}/{name}",
@@ -221,18 +238,40 @@ pub fn check_and_prompt(root: &Path) -> Result<bool> {
         Ok(Url::parse(&url)?)
     };
     let archive = format!("DriverUpdater-{new}-win-x64.zip");
-    let manifest = read_asset(&client, asset_url("updater-win-x64.manifest.json")?, 8192)?;
-    let signature = read_asset(&client, asset_url("updater-win-x64.manifest.sig")?, 128)?;
+    let archive_url = asset_url(&archive)?;
+    let manifest = read_asset(client, asset_url("updater-win-x64.manifest.json")?, 8192)?;
+    let signature = read_asset(client, asset_url("updater-win-x64.manifest.sig")?, 128)?;
     let manifest = verify_manifest(&manifest, &signature)?;
-    let expected_digest = hex::decode(&manifest.sha256)?;
-    if manifest.version != new
-        || manifest.asset != archive
-        || expected_digest.len() != 32
-        || manifest.size == 0
-        || manifest.size > LIMIT
-    {
+    if manifest.version != new || manifest.asset != archive {
         return Err("Манифест выпуска неполный.".into());
     }
+    Ok((manifest, archive_url))
+}
+
+pub fn check_and_prompt<T>(
+    root: &Path,
+    acquire: impl FnOnce() -> Option<T>,
+    on_approved: impl FnOnce(),
+) -> Result<Outcome<T>> {
+    let _check = match CHECK.try_lock() {
+        Ok(check) => check,
+        Err(std::sync::TryLockError::WouldBlock) => return Ok(Outcome::Busy),
+        Err(std::sync::TryLockError::Poisoned(_)) => {
+            return Err("Проверка обновлений приложения недоступна.".into());
+        }
+    };
+    let client = github_client()?;
+    let Some(release) = latest_release(&client)? else {
+        return Ok(Outcome::NoRelease);
+    };
+    let Some(new) = newer_version(&release, env!("CARGO_PKG_VERSION"))? else {
+        return Ok(Outcome::Current);
+    };
+    let (manifest, archive_url) = signed_release(&client, &release, new)?;
+    let expected_digest = archive_digest(&manifest)?;
+    let Some(guard) = acquire() else {
+        return Ok(Outcome::Busy);
+    };
     let response = rfd::MessageDialog::new()
         .set_title("Обновление Driver Updater")
         .set_description(format!(
@@ -241,9 +280,31 @@ pub fn check_and_prompt(root: &Path) -> Result<bool> {
         .set_buttons(rfd::MessageButtons::YesNo)
         .show();
     if response != rfd::MessageDialogResult::Yes {
-        return Ok(false);
+        return Ok(Outcome::Declined);
     }
+    on_approved();
+    install_release(root, &manifest, expected_digest, || {
+        Ok(client.get(archive_url).send()?.error_for_status()?)
+    })?;
+    Ok(Outcome::Restart(guard))
+}
 
+fn archive_digest(manifest: &Manifest) -> Result<[u8; 32]> {
+    if version(&manifest.version).is_none() || manifest.size == 0 || manifest.size > LIMIT {
+        return Err("Манифест выпуска неполный.".into());
+    }
+    hex::decode(&manifest.sha256)?
+        .try_into()
+        .map_err(|_| "Некорректная контрольная сумма архива выпуска.".into())
+}
+
+fn install_release<R: Read>(
+    root: &Path,
+    manifest: &Manifest,
+    expected_digest: [u8; 32],
+    open_archive: impl FnOnce() -> Result<R>,
+) -> Result<Child> {
+    let new = &manifest.version;
     let versions = root.join("versions");
     fs::create_dir_all(&versions)?;
     if !safe(&versions, true) {
@@ -262,11 +323,7 @@ pub fn check_and_prompt(root: &Path) -> Result<bool> {
     let scratch = tempfile::tempdir_in(&versions)?;
     let input = scratch.path().join("release.zip");
     let mut writer = File::create(&input)?;
-    let mut download = client
-        .get(asset_url(&archive)?)
-        .send()?
-        .error_for_status()?
-        .take(manifest.size + 1);
+    let mut download = open_archive()?.take(manifest.size + 1);
     let mut hash = Sha256::new();
     let mut buffer = [0; 65536];
     let mut copied = 0;
@@ -315,7 +372,7 @@ pub fn check_and_prompt(root: &Path) -> Result<bool> {
         let _ = child.wait();
         return Err(error);
     }
-    Ok(true)
+    Ok(child)
 }
 
 fn matches_payload(expected: &Path, actual: &Path) -> Result<bool> {
@@ -415,8 +472,12 @@ fn unpack(input: &Path, target: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        ACTIVE, APP, Release, STANDARD, archive_digest, github_client, install_release,
+        latest_release, newer_version, signed_release, verify_manifest, version,
+    };
     use base64::Engine as _;
-    use super::{STANDARD, verify_manifest, version};
+    use std::{fs, io::Read, path::PathBuf};
 
     #[test]
     fn published_manifest_verifies_and_changes_are_rejected() {
@@ -436,5 +497,80 @@ mod tests {
         assert!(version("0.10.0") > version("0.2.0"));
         assert_eq!(version("0.02.0"), None);
         assert_eq!(version("../0.2.0"), None);
+    }
+
+    #[test]
+    fn compares_release_versions_numerically_and_rejects_unknown_tags() {
+        let mut release = Release {
+            tag_name: "v0.10.0".into(),
+            draft: false,
+            prerelease: false,
+            assets: Vec::new(),
+        };
+        assert_eq!(newer_version(&release, "0.9.9").unwrap(), Some("0.10.0"));
+        assert_eq!(newer_version(&release, "0.10.0").unwrap(), None);
+        assert_eq!(newer_version(&release, "1.0.0").unwrap(), None);
+        release.tag_name = "v0.10.0-preview".into();
+        assert!(newer_version(&release, "0.9.9").is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a signed portable build in DRIVERUPDATER_RELEASE_FIXTURE"]
+    fn activates_a_signed_portable_release_only_after_startup() {
+        let fixture = PathBuf::from(std::env::var_os("DRIVERUPDATER_RELEASE_FIXTURE").unwrap());
+        let manifest = fs::read(fixture.join("updater-win-x64.manifest.json")).unwrap();
+        let signature = fs::read(fixture.join("updater-win-x64.manifest.sig")).unwrap();
+        let manifest = verify_manifest(&manifest, &signature).unwrap();
+        assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
+        let archive = fixture.join(&manifest.asset);
+        let digest = archive_digest(&manifest).unwrap();
+        let portable = tempfile::tempdir().unwrap();
+        let root = portable.path();
+        let active = root.join(ACTIVE);
+        let target = root.join("versions").join(&manifest.version);
+        fs::write(&active, "0.0.0").unwrap();
+
+        let error = install_release(root, &manifest, digest, || {
+            let mut input = fs::File::open(&archive)?;
+            let mut first = [0];
+            input.read_exact(&mut first)?;
+            first[0] ^= 1;
+            Ok(std::io::Cursor::new(first).chain(input))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("SHA-256"));
+        assert_eq!(fs::read_to_string(&active).unwrap(), "0.0.0");
+        assert!(!target.exists());
+
+        let mut child = install_release(root, &manifest, digest, || Ok(fs::File::open(&archive)?))
+            .expect("the portable executable signals its readiness");
+        let running = child.try_wait();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(running.unwrap().is_none());
+        assert_eq!(fs::read_to_string(active).unwrap(), manifest.version);
+        assert!(target.join(APP).is_file());
+    }
+
+    #[test]
+    #[ignore = "downloads and launches the public stable GitHub release"]
+    fn downloads_and_starts_the_public_stable_release() {
+        let client = github_client().unwrap();
+        let release = latest_release(&client).unwrap().expect("stable release");
+        let next = newer_version(&release, "0.0.0").unwrap().unwrap();
+        let (manifest, archive_url) = signed_release(&client, &release, next).unwrap();
+        let digest = archive_digest(&manifest).unwrap();
+        let portable = tempfile::tempdir().unwrap();
+        let root = portable.path();
+        let mut child = install_release(root, &manifest, digest, || {
+            Ok(client.get(archive_url).send()?.error_for_status()?)
+        })
+        .unwrap();
+        let running = child.try_wait();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(running.unwrap().is_none());
+        assert_eq!(fs::read_to_string(root.join(ACTIVE)).unwrap(), next);
+        println!("Downloaded, verified and started GitHub release v{next}.");
     }
 }

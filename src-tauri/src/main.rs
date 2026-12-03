@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod device_profile;
 mod installation;
 mod inventory;
 mod packages;
 mod self_update;
+mod update_rules;
 mod updates;
 
 use std::{
@@ -18,8 +20,27 @@ use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 struct AppState {
     view: Mutex<CheckedView>,
     work: PathBuf,
+    portable_root: Option<PathBuf>,
     update_cancel: Mutex<Option<Arc<AtomicBool>>>,
     package_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    change_in_progress: Arc<AtomicBool>,
+}
+
+struct ChangeGuard(Arc<AtomicBool>);
+
+impl ChangeGuard {
+    fn acquire(active: &Arc<AtomicBool>) -> Option<Self> {
+        active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(active.clone()))
+    }
+}
+
+impl Drop for ChangeGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -61,12 +82,25 @@ async fn scan_inventory(
         snapshot: Some(snapshot.clone()),
         ..Default::default()
     };
+    let history_snapshot = snapshot.clone();
+    let work = state.work.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        installation::history::reconcile_all(&work, &history_snapshot)
+    });
     Ok(snapshot)
 }
 
 #[tauri::command]
 async fn save_report(state: State<'_, AppState>) -> AppResult<Option<String>> {
-    let snapshot = state.snapshot()?;
+    let (snapshot, package, updates) = {
+        let view = state.view.lock().map_err(|error| error.to_string())?;
+        let snapshot = view
+            .snapshot
+            .clone()
+            .ok_or("Сначала просканируйте устройства.")?;
+        (snapshot, view.package.clone(), view.updates.clone())
+    };
+    let work = state.work.clone();
     blocking(move || {
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Отчёт JSON", &["json"])
@@ -76,7 +110,13 @@ async fn save_report(state: State<'_, AppState>) -> AppResult<Option<String>> {
             return Ok(None);
         };
 
-        inventory::save_report(&snapshot, &path)?;
+        inventory::save_report(
+            &snapshot,
+            &path,
+            &work,
+            package.as_deref(),
+            updates.as_deref(),
+        )?;
         Ok(Some(path.to_string_lossy().into_owned()))
     })
     .await
@@ -84,6 +124,7 @@ async fn save_report(state: State<'_, AppState>) -> AppResult<Option<String>> {
 
 #[tauri::command]
 async fn search_updates(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> AppResult<Arc<updates::WindowsUpdateResult>> {
     let snapshot = state.snapshot()?;
@@ -98,17 +139,19 @@ async fn search_updates(
         }
         *active = Some(token.clone());
     }
+    let _ = app.emit("update-search-started", ());
     let checked_snapshot = snapshot.clone();
     let worker_token = token.clone();
     let result = blocking(move || updates::search_cancellable(&snapshot, &worker_token)).await;
-    *state
+    let mut active = state
         .update_cancel
         .lock()
-        .map_err(|error| error.to_string())? = None;
-    let result = Arc::new(result?);
+        .map_err(|error| error.to_string())?;
+    *active = None;
     if token.load(Ordering::Relaxed) {
         return Err("Поиск обновлений отменён.".into());
     }
+    let result = Arc::new(result?);
     let mut view = state.view.lock().map_err(|error| error.to_string())?;
     if !view
         .snapshot
@@ -122,7 +165,7 @@ async fn search_updates(
 }
 
 #[tauri::command]
-fn cancel_search(state: State<'_, AppState>) -> AppResult<()> {
+fn cancel_search(state: State<'_, AppState>) -> AppResult<bool> {
     if let Some(token) = state
         .update_cancel
         .lock()
@@ -130,8 +173,9 @@ fn cancel_search(state: State<'_, AppState>) -> AppResult<()> {
         .as_ref()
     {
         token.store(true, Ordering::Relaxed);
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[tauri::command]
@@ -148,12 +192,54 @@ fn open_catalog(
         .find(|device| device.instance_id.eq_ignore_ascii_case(&instance_id))
         .and_then(|device| device.hardware_ids.first())
         .ok_or("У устройства нет аппаратного идентификатора.")?;
+    app.opener()
+        .open_url(catalog_search_url(id)?, None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
+fn catalog_search_url(id: &str) -> AppResult<String> {
     let mut url = reqwest::Url::parse("https://www.catalog.update.microsoft.com/Search.aspx")
         .map_err(|error| error.to_string())?;
     url.query_pairs_mut().append_pair("q", id);
-    app.opener()
-        .open_url(url.to_string(), None::<&str>)
-        .map_err(|error| error.to_string())
+    Ok(url.to_string())
+}
+
+#[tauri::command]
+async fn export_device_profile(state: State<'_, AppState>, instance_id: String) -> AppResult<bool> {
+    let snapshot = state.snapshot()?;
+    blocking(move || {
+        let Some(destination) = rfd::FileDialog::new()
+            .add_filter("Профиль устройства JSON", &["json"])
+            .set_file_name("device-profile.json")
+            .save_file()
+        else {
+            return Ok(false);
+        };
+        device_profile::save(&snapshot, &instance_id, &destination)?;
+        Ok(true)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn open_device_profile_catalog(app: tauri::AppHandle) -> AppResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let id = blocking(move || {
+        let Some(profile) = rfd::FileDialog::new()
+            .add_filter("Профиль устройства JSON", &["json"])
+            .pick_file()
+        else {
+            return Ok(None);
+        };
+        device_profile::read_catalog_id(&profile).map(Some)
+    })
+    .await?;
+    if let Some(id) = id {
+        app.opener()
+            .open_url(catalog_search_url(&id)?, None::<&str>)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn find_update<'a>(view: &'a CheckedView, key: &str) -> AppResult<&'a updates::DriverCandidate> {
@@ -166,6 +252,32 @@ fn find_update<'a>(view: &'a CheckedView, key: &str) -> AppResult<&'a updates::D
                 .find(|candidate| candidate.key.as_deref() == Some(key))
         })
         .ok_or_else(|| "Запустите поиск Windows Update повторно.".into())
+}
+
+#[tauri::command]
+async fn list_update_rules(state: State<'_, AppState>) -> AppResult<Vec<update_rules::UpdateRule>> {
+    let work = state.work.clone();
+    blocking(move || update_rules::list(&work)).await
+}
+
+#[tauri::command]
+async fn set_update_rule(
+    state: State<'_, AppState>,
+    key: String,
+    action: update_rules::RuleAction,
+) -> AppResult<update_rules::UpdateRule> {
+    let title = {
+        let view = state.view.lock().map_err(|error| error.to_string())?;
+        find_update(&view, &key)?.title.clone()
+    };
+    let work = state.work.clone();
+    blocking(move || update_rules::set(&work, key, title, action)).await
+}
+
+#[tauri::command]
+async fn clear_update_rule(state: State<'_, AppState>, key: String) -> AppResult<()> {
+    let work = state.work.clone();
+    blocking(move || update_rules::clear(&work, &key)).await
 }
 
 #[tauri::command]
@@ -191,13 +303,15 @@ fn open_update_catalog(
 }
 
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct UpdateDownload {
     key: String,
     index: usize,
+    instance_id: Option<String>,
 }
 
 #[tauri::command]
-fn cancel_package(state: State<'_, AppState>) -> AppResult<()> {
+fn cancel_package(state: State<'_, AppState>) -> AppResult<bool> {
     if let Some(token) = state
         .package_cancel
         .lock()
@@ -205,8 +319,9 @@ fn cancel_package(state: State<'_, AppState>) -> AppResult<()> {
         .as_ref()
     {
         token.store(true, Ordering::Relaxed);
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 #[tauri::command]
@@ -237,7 +352,8 @@ async fn inspect_package(
                     .iter()
                     .map(|target| target.instance_id.to_ascii_uppercase())
                     .collect();
-                Ok((package.url.clone(), targets))
+                let targets = restrict_update_targets(targets, selection.instance_id.as_deref())?;
+                Ok((package.url.clone(), targets, selection.key))
             })
             .transpose()?;
         (snapshot, linked)
@@ -254,11 +370,18 @@ async fn inspect_package(
         }
         *active = Some(token.clone());
     }
+    if linked.is_some() || url.is_some() {
+        let _ = app.emit("package-inspection-started", ());
+    }
     let checked_snapshot = snapshot.clone();
     let worker_cancel = token.clone();
     let result = blocking(move || {
         let token = worker_cancel;
-        if let Some((url, targets)) = linked {
+        if let Some((url, targets, key)) = linked {
+            if update_rules::is_hidden(work.parent().ok_or("Папка приложения недоступна.")?, &key)?
+            {
+                return Err("Сначала верните обновление из скрытых.".into());
+            }
             let mut package =
                 packages::download_and_inspect_cancellable(url.as_str(), &work, &snapshot, &token)?;
             for driver in &mut package.drivers {
@@ -267,11 +390,17 @@ async fn inspect_package(
                     .retain(|match_| targets.contains(&match_.instance_id.to_ascii_uppercase()));
             }
             package.drivers.sort_by_key(|driver| {
-                !driver
+                let exact = driver
                     .candidates
                     .iter()
-                    .any(|match_| match_.match_kind == "hardware")
+                    .any(|match_| match_.match_kind == "hardware");
+                (
+                    !exact || !driver.files_verified || !driver.issues.is_empty(),
+                    !exact,
+                    driver.candidates.is_empty(),
+                )
             });
+            package.update_key = Some(key);
             return Ok(Some(package));
         }
         if let Some(url) = url {
@@ -289,16 +418,17 @@ async fn inspect_package(
         packages::inspect_cancellable(&path, &work, &snapshot, &token).map(Some)
     })
     .await;
-    *state
+    let mut active = state
         .package_cancel
         .lock()
-        .map_err(|error| error.to_string())? = None;
-    let Some(package) = result? else {
-        return Ok(None);
-    };
+        .map_err(|error| error.to_string())?;
+    *active = None;
     if token.load(Ordering::Relaxed) {
         return Err("Проверка пакета отменена.".into());
     }
+    let Some(package) = result? else {
+        return Ok(None);
+    };
     let mut view = state.view.lock().map_err(|error| error.to_string())?;
     if !view
         .snapshot
@@ -310,6 +440,73 @@ async fn inspect_package(
     let package = Arc::new(package);
     view.package = Some(package.clone());
     Ok(Some(package))
+}
+
+fn restrict_update_targets(
+    mut targets: std::collections::HashSet<String>,
+    requested: Option<&str>,
+) -> AppResult<std::collections::HashSet<String>> {
+    if let Some(requested) = requested {
+        targets.retain(|target| target.eq_ignore_ascii_case(requested));
+        if targets.is_empty() {
+            return Err(
+                "Windows Update не сопоставил это обновление с выбранным устройством.".into(),
+            );
+        }
+    }
+    Ok(targets)
+}
+
+#[cfg(test)]
+mod update_download_tests {
+    use super::restrict_update_targets;
+    use std::collections::HashSet;
+
+    #[test]
+    fn limits_download_to_the_selected_matching_device() {
+        let targets = HashSet::from(["PCI\\FIRST".to_owned(), "PCI\\SECOND".to_owned()]);
+        let selected = restrict_update_targets(targets.clone(), Some("pci\\second")).unwrap();
+        assert_eq!(selected, HashSet::from(["PCI\\SECOND".to_owned()]));
+        assert_eq!(
+            restrict_update_targets(targets.clone(), None).unwrap(),
+            targets
+        );
+        assert!(restrict_update_targets(targets, Some("PCI\\OTHER")).is_err());
+    }
+}
+
+#[tauri::command]
+async fn export_driver_bundle(
+    state: State<'_, AppState>,
+    package_sha256: String,
+    inf_path: String,
+) -> AppResult<bool> {
+    let package = {
+        let view = state.view.lock().map_err(|error| error.to_string())?;
+        view.package
+            .as_ref()
+            .filter(|report| report.sha256 == package_sha256)
+            .cloned()
+            .ok_or("Проверьте этот пакет повторно.")?
+    };
+    blocking(move || {
+        let driver = package
+            .drivers
+            .iter()
+            .find(|driver| driver.inf_path == inf_path)
+            .filter(|driver| driver.files_verified && driver.issues.is_empty())
+            .ok_or("Выберите полностью проверенный INF.")?;
+        let Some(destination) = rfd::FileDialog::new()
+            .add_filter("Переносимый пакет ZIP", &["zip"])
+            .set_file_name("driver-package.zip")
+            .save_file()
+        else {
+            return Ok(false);
+        };
+        package.export_driver(driver, &destination)?;
+        Ok(true)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -333,6 +530,11 @@ async fn preview_installation(
             .ok_or("Проверьте этот пакет повторно.")?;
         (snapshot, package)
     };
+    if let Some(key) = &package.update_key {
+        if update_rules::is_hidden(&state.work, key)? {
+            return Err("Сначала верните обновление из скрытых.".into());
+        }
+    }
     let preview = {
         let inspected = package.clone();
         blocking(move || {
@@ -440,8 +642,11 @@ async fn restore_driver_backup(
         &current_inf,
         &current_version,
     )?;
+    let guard = ChangeGuard::acquire(&state.change_in_progress)
+        .ok_or("Дождитесь завершения текущей операции.")?;
     let work = state.work.clone();
     blocking(move || {
+        let _guard = guard;
         let verified =
             installation::verify_backup(&work, &directory, Some(&expected_sha256), &instance_id)?;
         if !verified.restore_supported {
@@ -449,17 +654,20 @@ async fn restore_driver_backup(
         }
         let request = installation::restore_process::RestoreRequest {
             work,
-            directory,
-            sha256: expected_sha256,
-            update: None,
             instance_id,
             current_inf,
             current_version,
+            action: installation::restore_process::DriverRequest::Backup {
+                directory,
+                sha256: expected_sha256,
+                update: None,
+            },
         };
         installation::history::launch(
             request,
             installation::history::DriverAction::Restore,
-            verified.driver_version,
+            Some(verified.driver_version),
+            Some(verified.expected_driver),
         )
     })
     .await
@@ -509,8 +717,11 @@ async fn apply_driver_update(
             .cloned()
             .ok_or("Проверьте пакет повторно.")?
     };
+    let guard = ChangeGuard::acquire(&state.change_in_progress)
+        .ok_or("Дождитесь завершения текущей операции.")?;
     let work = state.work.clone();
     blocking(move || {
+        let _guard = guard;
         let driver = package
             .drivers
             .iter()
@@ -520,26 +731,67 @@ async fn apply_driver_update(
             path: package.driver_source(driver)?,
             fingerprint: installation::package_fingerprint(driver)?,
         };
+        let expected = installation::history::ExpectedDriver::Oem {
+            fingerprint: update.fingerprint.clone(),
+        };
         let selected_version = driver
             .driver_version
             .clone()
             .ok_or("Версия драйвера неизвестна.")?;
         let request = installation::restore_process::RestoreRequest {
             work,
-            directory: selection.backup_directory,
-            sha256: selection.backup_sha256,
             instance_id: selection.instance_id,
             current_inf: selection.current_inf,
             current_version: selection.current_version,
-            update: Some(update),
+            action: installation::restore_process::DriverRequest::Backup {
+                directory: selection.backup_directory,
+                sha256: selection.backup_sha256,
+                update: Some(update),
+            },
         };
         let outcome = installation::history::launch(
             request,
             installation::history::DriverAction::Update,
-            selected_version,
+            Some(selected_version),
+            Some(expected),
         );
         drop(package);
         outcome
+    })
+    .await
+}
+
+#[tauri::command]
+async fn rollback_driver_with_windows(
+    state: State<'_, AppState>,
+    instance_id: String,
+    current_inf: String,
+    current_version: String,
+) -> AppResult<installation::history::ChangeResult> {
+    installation::current_binding(
+        state.snapshot()?.as_ref(),
+        &instance_id,
+        &current_inf,
+        &current_version,
+    )?;
+    let guard = ChangeGuard::acquire(&state.change_in_progress)
+        .ok_or("Дождитесь завершения текущей операции.")?;
+    let work = state.work.clone();
+    blocking(move || {
+        let _guard = guard;
+        let request = installation::restore_process::RestoreRequest {
+            work,
+            instance_id,
+            current_inf,
+            current_version,
+            action: installation::restore_process::DriverRequest::SystemRollback,
+        };
+        installation::history::launch(
+            request,
+            installation::history::DriverAction::SystemRollback,
+            None,
+            None,
+        )
     })
     .await
 }
@@ -550,7 +802,64 @@ async fn list_driver_changes(
     instance_id: String,
 ) -> AppResult<Vec<installation::history::DriverChange>> {
     let work = state.work.clone();
-    blocking(move || installation::history::list(&work, &instance_id)).await
+    let snapshot = state.snapshot().ok();
+    blocking(move || installation::history::list(&work, &instance_id, snapshot.as_deref())).await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppUpdateInfo {
+    version: &'static str,
+    can_update: bool,
+}
+
+#[tauri::command]
+fn app_update_info(state: State<'_, AppState>) -> AppUpdateInfo {
+    AppUpdateInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        can_update: state.portable_root.is_some(),
+    }
+}
+
+#[tauri::command]
+async fn check_app_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> AppResult<&'static str> {
+    let root = state
+        .portable_root
+        .clone()
+        .ok_or("В этой сборке обновление приложения недоступно.")?;
+    let active = state.change_in_progress.clone();
+    blocking(move || {
+        let mut approved = false;
+        let outcome = self_update::check_and_prompt(
+            &root,
+            || ChangeGuard::acquire(&active),
+            || {
+                approved = true;
+                let _ = app.emit("app-update-downloading", ());
+            },
+        )
+        .map_err(|error| {
+            let message = error.to_string();
+            if approved {
+                let _ = app.emit("app-update-download-failed", &message);
+            }
+            message
+        })?;
+        Ok(match outcome {
+            self_update::Outcome::Current => "current",
+            self_update::Outcome::NoRelease => "no_release",
+            self_update::Outcome::Busy => "busy",
+            self_update::Outcome::Declined => "declined",
+            self_update::Outcome::Restart(_guard) => {
+                app.exit(0);
+                "restarting"
+            }
+        })
+    })
+    .await
 }
 
 fn main() {
@@ -567,6 +876,18 @@ fn main() {
     }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window
+                    .state::<AppState>()
+                    .change_in_progress
+                    .load(Ordering::Acquire)
+                {
+                    api.prevent_close();
+                    let _ = window.emit("operation-in-progress", ());
+                }
+            }
+        })
         .setup(move |app| {
             let executable = std::env::current_exe()?;
             let work = std::env::var_os("DRIVERUPDATER_RUST_WORKDIR")
@@ -580,11 +901,14 @@ fn main() {
             std::fs::create_dir_all(&work)?;
             let work = std::path::absolute(work)?;
             let webview_data = work.join("webview");
+            let change_in_progress = Arc::new(AtomicBool::new(false));
             app.manage(AppState {
                 view: Mutex::new(CheckedView::default()),
                 work,
+                portable_root: portable_root.clone(),
                 update_cancel: Mutex::new(None),
                 package_cancel: Mutex::new(None),
+                change_in_progress,
             });
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Драйверы Windows")
@@ -597,30 +921,37 @@ fn main() {
                 .build()?;
 
             self_update::signal_ready();
-            if let Some(root) = portable_root.clone() {
+            if portable_root.is_some() {
                 let handle = app.handle().clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    if self_update::check_and_prompt(&root).unwrap_or(false) {
-                        handle.exit(0);
-                    }
+                tauri::async_runtime::spawn(async move {
+                    let _ = check_app_update(handle.clone(), handle.state::<AppState>()).await;
                 });
             }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            app_update_info,
+            check_app_update,
             scan_inventory,
             save_report,
             search_updates,
             cancel_search,
             open_catalog,
+            export_device_profile,
+            open_device_profile_catalog,
             open_update_catalog,
+            list_update_rules,
+            set_update_rule,
+            clear_update_rule,
             inspect_package,
+            export_driver_bundle,
             cancel_package,
             preview_installation,
             create_driver_backup,
             list_driver_backups,
             verify_driver_backup,
             restore_driver_backup,
+            rollback_driver_with_windows,
             apply_driver_update,
             list_driver_changes
         ])

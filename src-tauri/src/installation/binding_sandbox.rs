@@ -214,16 +214,18 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     assert!(super::oem_source(&published).is_none());
     assert_eq!(wait_for_binding(&fixture.id, INBOX), replacement);
 
-    use super::restore_process::{RestoreOutcome, RestoreRequest};
+    use super::restore_process::{DriverRequest, RestoreOutcome, RestoreRequest};
     let executable = Path::new(r"C:\BindingTest\driver-updater.exe");
     let request = || RestoreRequest {
         work: work.path().to_owned(),
-        directory: directory.to_owned(),
-        sha256: expected_sha256.to_owned(),
         instance_id: fixture.id.clone(),
         current_inf: INBOX.to_owned(),
         current_version: replacement.1.clone(),
-        update: None,
+        action: DriverRequest::Backup {
+            directory: directory.to_owned(),
+            sha256: expected_sha256.to_owned(),
+            update: None,
+        },
     };
     let child = request().spawn(executable).unwrap().unwrap();
     reply_to_restore_dialog(child.id(), false, || {});
@@ -295,7 +297,7 @@ fn exercise_oem_update(
     instance_id: &str,
     original: &Binding,
 ) {
-    use super::restore_process::{RestoreOutcome, RestoreRequest, UpdateSource};
+    use super::restore_process::{DriverRequest, RestoreOutcome, RestoreRequest, UpdateSource};
     let snapshot = inventory::scan().unwrap();
     let report = crate::packages::inspect(cab, &work.join("packages"), &snapshot).unwrap();
     let driver = report
@@ -343,12 +345,14 @@ fn exercise_oem_update(
     let target_version = driver.driver_version.as_deref().unwrap();
     let request = |current: &Binding, update| RestoreRequest {
         work: work.to_owned(),
-        directory: Path::new(&backup.directory).to_owned(),
-        sha256: backup.sha256.clone().unwrap(),
         instance_id: instance_id.to_owned(),
         current_inf: current.0.clone(),
         current_version: current.1.clone(),
-        update,
+        action: DriverRequest::Backup {
+            directory: Path::new(&backup.directory).to_owned(),
+            sha256: backup.sha256.clone().unwrap(),
+            update,
+        },
     };
     let executable = Path::new(r"C:\BindingTest\driver-updater.exe");
     let update = || {

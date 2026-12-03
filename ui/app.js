@@ -10,6 +10,7 @@ const timeFormat = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle
 const numberFormat = new Intl.NumberFormat("ru");
 const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
 const deviceFilter = byId("filter");
+const updateFilter = byId("update-filter");
 const problemsOnly = byId("problems-only");
 const packageAddress = byId("package-url");
 
@@ -19,13 +20,39 @@ let selectedDeviceId = null;
 let packageReport = null;
 let planControls = null;
 let busy = false;
+let windowsCandidates = null;
+let windowsSearchPartial = false;
+let updateRules = new Map();
+let showHiddenUpdates = false;
+let updateDevice = null;
 let searchPending = false;
 let searchCancelRequested = false;
 let pendingPackage = null;
+let appDownloadActive = false;
+
+const searchStartListener = window.__TAURI__?.event?.listen("update-search-started", () => {
+  if (searchPending) byId("cancel-search").hidden = false;
+}).then(() => true, () => false) ?? Promise.resolve(false);
 
 const packageStartListener = window.__TAURI__?.event?.listen("package-inspection-started", () => {
   if (pendingPackage && !pendingPackage.started) startPackageInspection(pendingPackage);
 }).then(() => true, () => false) ?? Promise.resolve(false);
+
+window.__TAURI__?.event?.listen("operation-in-progress", () => {
+  setStatus("inventory-status", "Дождитесь завершения текущей операции.", "warning");
+}).catch(() => {});
+
+window.__TAURI__?.event?.listen("app-update-downloading", () => {
+  appDownloadActive = true;
+  setStatus("app-update-status", "Загрузка и проверка версии приложения…", "busy");
+  updateActions();
+}).catch(() => {});
+
+window.__TAURI__?.event?.listen("app-update-download-failed", event => {
+  appDownloadActive = false;
+  showAppUpdateError(event.payload);
+  updateActions();
+}).catch(() => {});
 
 const iconByClass = {
   DISPLAY: "\uE7F4", MONITOR: "\uE7F4", NET: "\uE968", MEDIA: "\uE8D6",
@@ -56,6 +83,7 @@ const rollbackLabels = {
   source_unavailable: "Файлы текущего пакета недоступны"
 };
 const blockerLabels = {
+  ambiguous_inf: "Windows нашла несколько разделов INF для этого аппаратного ID.",
   package_unverified: "В пакете есть файлы, подлинность которых не подтверждена каталогом CAT.",
   compatible_id_only: "Пакет совпал только по совместимому ИД устройства.",
   no_current_package: "Не определён текущий пакет для отката.",
@@ -220,6 +248,7 @@ const deviceResults = resultList("device", device => ({
   const hardwareId = device?.hardwareIds?.find(id => id?.trim());
   catalog.hidden = !hardwareId;
   catalog.title = hardwareId ? "Открыть браузер и найти ИД оборудования " + hardwareId : "";
+  updateDeviceAction();
   if (!device) {
     details.append(element("p", "empty", "Выберите устройство в списке"));
     return;
@@ -235,6 +264,20 @@ const deviceResults = resultList("device", device => ({
     ["Служба", device.service], ["GUID класса", device.classGuid]
   ]);
   appendBackupHistory(details, device);
+  if (device.hardwareIds?.some(id => /^(?:PCI\\VEN_|USB\\VID_)/i.test(id))) {
+    const profile = element("button", "button", "Сохранить профиль устройства");
+    profile.type = "button";
+    profile.dataset.driverAction = "";
+    profile.disabled = busy;
+    details.append(profile);
+    profile.addEventListener("click", () => operation(async () => {
+      const saved = await invoke("export_device_profile", { instanceId: device.instanceId });
+      if (saved) {
+        setStatus("inventory-status", "Профиль сохранён для поиска пакета на другом ПК.", "ok");
+      }
+    }, error => setStatus("inventory-status",
+      parts(" ", "Не удалось сохранить профиль устройства.", errorDetails(error)), "error")));
+  }
   appendDriverHistory(details, device.instanceId);
   appendFields(detailGroup(details, "Идентификаторы"), [
     ["Экземпляр устройства", device.instanceId], ["Родительский экземпляр", device.parentInstanceId],
@@ -251,6 +294,15 @@ function appendBackupHistory(parent, device) {
   const status = element("p", "status");
   status.setAttribute("role", "status");
   const results = element("div");
+  if (device.isPresent && device.driverInfPath && device.driverVersion) {
+    const system = element("div");
+    section.append(system);
+    appendDriverChangeAction(system, {
+      instanceId: device.instanceId,
+      currentInf: device.driverInfPath,
+      currentVersion: device.driverVersion
+    }, "rollback_driver_with_windows", () => { if (button.isConnected) button.click(); });
+  }
   section.append(button, status, results);
   button.disabled = busy;
 
@@ -292,6 +344,8 @@ function appendDriverHistory(parent, instanceId) {
   const statusLabel = {
     applied: ["Подтверждено Windows", "ok"],
     restart_required: ["Требовалась перезагрузка", "warning"],
+    partial: ["Драйвер привязан. Состояние устройства требует проверки.", "warning"],
+    unchanged: ["Windows оставила прежний драйвер", "warning"],
     failed: ["Windows не подтвердила операцию", "error"]
   };
   show.addEventListener("click", () => operation(async () => {
@@ -302,12 +356,17 @@ function appendDriverHistory(parent, instanceId) {
     setBackupStatus(status, history.length ? "" : "Для этого устройства пока нет записей.");
     for (const entry of history) {
       const item = element("div", "detail-item");
-      const [text, tone] = statusLabel[entry.outcome] ?? ["Результат неизвестен", "warning"];
+      const [text, tone] = entry.pending && entry.outcome === "restart_required"
+        ? ["После перезагрузки приложение проверит текущий драйвер", "warning"]
+        : statusLabel[entry.outcome] ?? ["Результат неизвестен", "warning"];
       const badge = element("p", "status", text);
       badge.dataset.tone = tone;
+      const action = entry.action === "system_rollback" ? "Откат средствами Windows"
+        : entry.action === "restore" ? "Восстановление" : "Обновление";
       appendFields(item, [
-        [entry.action === "restore" ? "Восстановление" : "Обновление", parts(" → ", entry.previousVersion, entry.selectedVersion)],
-        ["Когда", backupDate(entry.time)]
+        [action, parts(" → ", entry.previousVersion, entry.selectedVersion)],
+        ["Когда", backupDate(entry.time)],
+        ...(entry.confirmedAt ? [["Подтверждено", backupDate(entry.confirmedAt)]] : [])
       ]);
       item.append(badge);
       results.append(item);
@@ -344,9 +403,26 @@ function filterDevices() {
   deviceResults.set(visible, message, visible.findIndex(device => device.instanceId === selectedDeviceId));
 }
 
+const updateAutoSelectionLabels = {
+  windows_policy: "По настройкам Windows",
+  if_downloaded: "После полной загрузки",
+  never: "Только ручной выбор",
+  always: "Windows выбирает автоматически"
+};
+const securitySeverityLabels = {
+  critical: "Критическая",
+  important: "Высокая",
+  moderate: "Средняя",
+  low: "Низкая"
+};
+
 const updateResults = resultList("update", candidate => ({
   title: candidate.title,
-  subtitle: parts(" • ", candidate.provider, candidate.version, candidate.driverClass)
+  subtitle: parts(" • ", candidate.provider, candidate.version, candidate.driverClass),
+  badge: updateRules.has(candidate.key) ? "Скрыто"
+    : candidate.securitySeverity === "critical" ? "Критическое"
+    : candidate.isOptional ? "Необязательное" : "",
+  warning: !updateRules.has(candidate.key) && candidate.securitySeverity === "critical"
 }), candidate => {
   const details = byId("update-details");
   details.replaceChildren();
@@ -356,15 +432,129 @@ const updateResults = resultList("update", candidate => ({
     return;
   }
   details.append(element("h3", "detail-title", candidate.title));
+  const rule = updateRules.get(candidate.key);
+  if (rule) {
+    const description = rule.until ? "Отложено до " + backupDate(rule.until) : "Обновление скрыто";
+    details.append(element("p", "status", description));
+    appendUpdateRuleActions(details, candidate);
+    if (candidate.matches?.length) appendMatches(details, candidate.matches);
+    return;
+  }
   const fields = [
     ["Источник", "Windows Update"], ["Поставщик", candidate.provider], ["Версия", candidate.version],
     ["Дата", dateOnly(candidate.date)], ["Класс", candidate.driverClass]
   ];
   if (typeof candidate.isOptional === "boolean") fields.push(["Необязательное обновление", candidate.isOptional ? "Да" : "Нет"]);
+  const autoSelection = updateAutoSelectionLabels[candidate.autoSelection];
+  if (autoSelection) fields.push(["Выбор в Windows Update", autoSelection]);
+  const severity = securitySeverityLabels[candidate.securitySeverity];
+  if (severity) fields.push(["Важность для безопасности", severity]);
   appendFields(details, fields);
   appendUpdatePackage(details, candidate);
+  appendUpdateRuleActions(details, candidate);
   appendMatches(details, candidate.matches ?? []);
 });
+
+function displayUpdateResults() {
+  const items = windowsCandidates ?? [];
+  const eligible = showHiddenUpdates
+    ? [...updateRules.values()].map(rule => items.find(candidate => candidate.key === rule.key)
+      ?? { key: rule.key, title: rule.title })
+    : items.filter(candidate => !updateRules.has(candidate.key)
+      && (!updateDevice || matchesDevice(candidate, updateDevice.instanceId)));
+  const query = updateFilter.value.trim().toLocaleLowerCase("ru");
+  const matchesQuery = value => value?.toLocaleLowerCase("ru").includes(query);
+  const visible = query ? eligible.filter(candidate =>
+    [candidate.title, candidate.provider, candidate.driverClass].some(matchesQuery)
+    || candidate.matches?.some(match => [match.deviceName, match.hardwareIdentifier, match.instanceId].some(matchesQuery))) : eligible;
+  byId("update-count").textContent = showHiddenUpdates || windowsCandidates
+    ? numberFormat.format(visible.length) + (visible.length < eligible.length ? " из " + numberFormat.format(eligible.length) : "")
+    : "";
+  const message = eligible.length && !visible.length ? "По этому запросу обновлений нет."
+    : showHiddenUpdates ? "Скрытых обновлений нет."
+    : updateDevice ? "Для выбранного устройства нет видимых обновлений."
+    : !windowsCandidates ? "Нажмите «Проверить обновления»"
+    : items.length ? "Найденные обновления скрыты."
+    : windowsSearchPartial ? "В полученной части списка обновлений нет."
+    : "Windows Update не нашёл обновлений.";
+  const toggle = byId("show-hidden-updates");
+  toggle.setAttribute("aria-pressed", String(showHiddenUpdates));
+  toggle.textContent = showHiddenUpdates ? "Вернуться к результатам" : "Показать скрытые";
+  byId("update-device-context").hidden = !updateDevice;
+  byId("update-device-name").textContent = updateDevice?.name ?? "";
+  updateDeviceAction();
+  updateResults.set(visible, message);
+}
+
+function matchesDevice(candidate, instanceId) {
+  return candidate.matches?.some(match => match.instanceId === instanceId);
+}
+
+function updateDeviceAction() {
+  const action = byId("open-device-updates");
+  action.hidden = !selectedDeviceId || !windowsCandidates?.some(candidate =>
+    !updateRules.has(candidate.key) && matchesDevice(candidate, selectedDeviceId));
+  byId("device-tools").hidden = action.hidden && byId("open-catalog").hidden;
+  action.disabled = busy;
+}
+
+function openDeviceUpdates() {
+  updateDevice = devices.find(device => device.instanceId === selectedDeviceId) ?? null;
+  if (!updateDevice) return;
+  showHiddenUpdates = false;
+  updateFilter.value = "";
+  displayUpdateResults();
+  selectTab(byId("updates-tab"), true);
+}
+
+async function readUpdateRules() {
+  const rules = await invoke("list_update_rules");
+  updateRules = new Map(rules.map(rule => [rule.key, rule]));
+}
+
+function toggleHiddenUpdates() {
+  operation(async () => {
+    if (!showHiddenUpdates) {
+      await readUpdateRules();
+      updateDevice = null;
+    }
+    showHiddenUpdates = !showHiddenUpdates;
+    displayUpdateResults();
+  }, error => setStatus("update-status",
+    parts(" ", "Не удалось открыть скрытые обновления.", errorDetails(error)), "error"));
+}
+
+function appendUpdateRuleActions(parent, candidate) {
+  if (!candidate.key) return;
+  const rule = updateRules.get(candidate.key);
+  const section = detailGroup(parent, "Показ обновления");
+  const actions = element("div", "tools");
+  section.append(actions);
+  const buttons = rule
+    ? [[null, "Вернуть в список"]]
+    : [["hide", "Скрыть"], ["snooze", "Отложить на неделю"]];
+  for (const [action, label] of buttons) {
+    const button = element("button", "button", label);
+    button.type = "button";
+    button.dataset.updateAction = "";
+    button.disabled = busy;
+    actions.append(button);
+    button.addEventListener("click", () => operation(async () => {
+      if (action) {
+        const saved = await invoke("set_update_rule", { key: candidate.key, action });
+        updateRules.set(saved.key, saved);
+      } else {
+        await invoke("clear_update_rule", { key: candidate.key });
+        updateRules.delete(candidate.key);
+      }
+      displayUpdateResults();
+      setStatus("update-status", action === "hide" ? "Обновление скрыто."
+        : action === "snooze" ? "Обновление отложено на неделю." : "Правило удалено.", "ok");
+      byId("show-hidden-updates").focus();
+    }, error => setStatus("update-status",
+      parts(" ", "Не удалось изменить правило обновления.", errorDetails(error)), "error")));
+  }
+}
 
 function appendUpdatePackage(parent, candidate) {
   if (!candidate.key) return;
@@ -395,7 +585,9 @@ function appendUpdatePackage(parent, candidate) {
       event.preventDefault();
       if (busy || !section.isConnected) return;
       selectTab(byId("packages-tab"), true);
-      inspectPackage(undefined, { key: candidate.key, index: Number(select?.value ?? 0) });
+      inspectPackage(undefined, {
+        key: candidate.key, index: Number(select?.value ?? 0), instanceId: updateDevice?.instanceId
+      });
     });
   } else {
     section.append(element("p", "label", "Windows Update не предоставил прямую ссылку на полный пакет."));
@@ -498,6 +690,8 @@ function renderInstallationPlan(controls, plan, selection) {
   appendFields(output, [
     ["Устройство", parts("\n", plan.deviceName, plan.instanceId)],
     ["Совпадение", parts(" • ", matchReason, plan.matchedId)],
+    ["Раздел INF", (plan.installSections ?? []).join(", ")],
+    ["Платформа", parts(" • ", plan.targetWindows, plan.targetArchitecture)],
     ["SHA-256 пакета", plan.packageSha256],
     ["Сверка с CAT", plan.filesVerified ? "Подтверждена" : "Не подтверждена"],
     ["Источник для отката", rollbackLabels[plan.rollbackState] ?? "Не определён"]
@@ -648,9 +842,11 @@ function appendBackupVerification(section, args, isCurrent, device, afterVerifie
   return button;
 }
 
-function appendDriverChangeAction(parent, args, command) {
+function appendDriverChangeAction(parent, args, command, onNoBackup) {
   const update = command === "apply_driver_update";
-  const button = element("button", "button primary", update ? "Установить обновление" : "Восстановить драйвер");
+  const system = command === "rollback_driver_with_windows";
+  const button = element("button", system ? "button" : "button primary", system
+    ? "Откатить средствами Windows" : update ? "Установить обновление" : "Восстановить драйвер");
   button.type = "button";
   button.dataset.driverAction = "";
   button.disabled = busy;
@@ -660,14 +856,22 @@ function appendDriverChangeAction(parent, args, command) {
 
   button.addEventListener("click", async () => {
     if (!button.isConnected) return;
-    let applied = false;
+    let refreshMessage = "";
+    let refreshTone = "ok";
     let historySaved = true;
+    let noSystemBackup = false;
     await operation(async () => {
       setBackupStatus(status, "Ожидание разрешения Windows и подтверждения…", "busy");
       const { outcome, historySaved: recorded } = await invoke(command, args);
       historySaved = recorded;
       if (outcome === "applied") {
-        applied = true;
+        refreshMessage = update ? "Обновление установлено. Список устройств обновлён."
+          : "Драйвер восстановлен. Список устройств обновлён.";
+      } else if (outcome === "partial" || outcome === "unchanged") {
+        refreshTone = "warning";
+        refreshMessage = outcome === "partial"
+          ? "Windows привязала драйвер. Проверьте состояние устройства."
+          : "Windows оставила прежний драйвер. Список устройств обновлён.";
       } else if (outcome === "restart_required") {
         button.hidden = true;
         const message = update
@@ -675,6 +879,9 @@ function appendDriverChangeAction(parent, args, command) {
           : "Чтобы завершить восстановление, перезагрузите Windows.";
         setBackupStatus(status, parts(" ", message, recorded ? null : "Историю записать не удалось."), "warning");
         setStatus("inventory-status", message, "warning");
+      } else if (outcome === "no_backup") {
+        noSystemBackup = true;
+        setBackupStatus(status, "У Windows нет предыдущего драйвера для отката. Проверьте сохранённые копии.", "warning");
       } else if (outcome === "cancelled") {
         setBackupStatus(status, update ? "Установка обновления отменена." : "Восстановление отменено.");
       } else {
@@ -682,9 +889,9 @@ function appendDriverChangeAction(parent, args, command) {
       }
     }, error => setBackupStatus(status,
       parts(" ", update ? "Не удалось запустить установку." : "Не удалось запустить восстановление.", errorDetails(error)), "error"));
-    if (applied) scan(parts(" ",
-      update ? "Обновление установлено. Список устройств обновлён." : "Драйвер восстановлен. Список устройств обновлён.",
-      historySaved ? null : "Историю записать не удалось."), historySaved ? "ok" : "warning");
+    if (noSystemBackup) onNoBackup?.();
+    if (refreshMessage) scan(parts(" ", refreshMessage, historySaved ? null : "Историю записать не удалось."),
+      historySaved ? refreshTone : "warning");
   });
 }
 
@@ -715,6 +922,9 @@ const packageResults = resultList("package", driver => ({
       hardwareIdentifier: candidate.matchedId,
       kind: candidate.matchKind
     }));
+    if (driver.filesVerified && !driver.issues?.length) {
+      appendBundleExport(details, packageReport, driver);
+    }
     appendInstallationPlan(details, packageReport, driver, matches);
     appendMatches(details, matches,
       (driver.issues ?? []).some(issue => ["invalidinf", "devicematchunavailable"].includes(keyOf(issue.code)))
@@ -722,6 +932,27 @@ const packageResults = resultList("package", driver => ({
   }
   appendFields(detailGroup(details, "Исходный пакет"), [["Имя", packageReport.name], ["SHA-256", packageReport.sha256]]);
 });
+
+function appendBundleExport(parent, report, driver) {
+  const section = detailGroup(parent, "Перенос пакета");
+  const button = element("button", "button", "Сохранить ZIP для другого ПК");
+  button.type = "button";
+  button.dataset.bundleAction = "";
+  button.disabled = busy;
+  const status = element("p", "status");
+  status.setAttribute("role", "status");
+  section.append(button, status);
+  button.addEventListener("click", () => operation(async () => {
+    setBackupStatus(status, "Подготовка ZIP…", "busy");
+    const saved = await invoke("export_driver_bundle", {
+      packageSha256: report.sha256,
+      infPath: driver.infPath
+    });
+    setBackupStatus(status, saved
+      ? "ZIP сохранён. На другом ПК откройте его на вкладке «Пакеты»." : "", saved ? "ok" : "");
+  }, error => setBackupStatus(status,
+    parts(" ", "Не удалось сохранить ZIP.", errorDetails(error)), "error")));
+}
 
 function updatePlanActions() {
   if (!planControls) return;
@@ -734,7 +965,13 @@ function updatePlanActions() {
 
 function updateActions() {
   byId("scan").disabled = busy;
-  for (const id of ["export-report", "open-catalog", "search-updates", "open-package", "download-package"]) {
+  byId("search-updates").disabled = busy;
+  byId("check-app-update").disabled = busy || appDownloadActive;
+  byId("open-device-profile").disabled = busy;
+  byId("clear-update-device").disabled = busy;
+  updateDeviceAction();
+  updateFilter.disabled = busy || (!windowsCandidates && !showHiddenUpdates);
+  for (const id of ["export-report", "open-catalog", "show-hidden-updates", "open-package", "download-package"]) {
     byId(id).disabled = busy || !inventory;
   }
   packageAddress.readOnly = busy;
@@ -743,6 +980,9 @@ function updateActions() {
   }
   for (const control of byId("update-details").querySelectorAll("[data-update-action]")) {
     control.disabled = busy;
+  }
+  for (const button of byId("package-details").querySelectorAll("[data-bundle-action]")) {
+    button.disabled = busy;
   }
   updatePlanActions();
 }
@@ -769,44 +1009,51 @@ function resetChecks() {
   byId("update-count").textContent = "";
   byId("package-count").textContent = "";
   packageReport = null;
-  updateResults.set([], "Запустите поиск в Windows Update");
+  windowsCandidates = null;
+  windowsSearchPartial = false;
+  updateDevice = null;
+  showHiddenUpdates = false;
+  displayUpdateResults();
   packageResults.set([], "Здесь появятся INF из пакета");
   setStatus("update-status", "");
   setStatus("package-status", "");
 }
 
-function scan(message = "Сканирование завершено", tone = "ok") {
-  operation(async () => {
-    const wasUninitialized = !inventory;
-    setStatus("inventory-status", "Сканирование устройств…", "busy");
-    if (wasUninitialized) byId("device-empty").textContent = "Чтение списка устройств Windows…";
-    inventory = await invoke("scan_inventory");
-    devices = [...inventory.devices].sort((a, b) =>
-      Number(b.isPresent) - Number(a.isPresent) || ru.compare(a.name, b.name) || ru.compare(a.instanceId, b.instanceId));
-    const computer = inventory.computer;
-    byId("computer").textContent = readable(parts(" ", computer.manufacturer, computer.model, computer.systemSku));
-    byId("system").textContent = readable(parts(" • ", computer.windowsVersion, computer.architecture));
-    const date = new Date(inventory.capturedAt);
-    const time = byId("scan-time");
-    if (!Number.isNaN(date.getTime())) {
-      time.dateTime = date.toISOString();
-      time.textContent = "Сканирование " + timeFormat.format(date);
-    }
-    filterDevices();
-    resetChecks();
-    setStatus("inventory-status", message, tone);
-  }, error => {
-    if (inventory) {
-      setStatus("inventory-status", "Не удалось завершить сканирование. Показаны предыдущие результаты.", "error");
-      return;
-    }
-    byId("computer").textContent = "Модель неизвестна";
-    byId("system").textContent = "Версия неизвестна";
-    byId("device-empty").textContent = "Не удалось получить список устройств";
-    setStatus("update-status", "Список устройств недоступен.");
-    setStatus("package-status", "Список устройств недоступен.");
-    setStatus("inventory-status", parts(" ", "Не удалось получить список устройств.", errorDetails(error)), "error");
-  });
+async function refreshInventory(message = "Сканирование завершено", tone = "ok") {
+  setStatus("inventory-status", "Сканирование устройств…", "busy");
+  if (!inventory) byId("device-empty").textContent = "Чтение списка устройств Windows…";
+  inventory = await invoke("scan_inventory");
+  devices = [...inventory.devices].sort((a, b) =>
+    Number(b.isPresent) - Number(a.isPresent) || ru.compare(a.name, b.name) || ru.compare(a.instanceId, b.instanceId));
+  const computer = inventory.computer;
+  byId("computer").textContent = readable(parts(" ", computer.manufacturer, computer.model, computer.systemSku));
+  byId("system").textContent = readable(parts(" • ", computer.windowsVersion, computer.architecture));
+  const date = new Date(inventory.capturedAt);
+  const time = byId("scan-time");
+  if (!Number.isNaN(date.getTime())) {
+    time.dateTime = date.toISOString();
+    time.textContent = "Сканирование " + timeFormat.format(date);
+  }
+  filterDevices();
+  resetChecks();
+  setStatus("inventory-status", message, tone);
+}
+
+function showInventoryError(error) {
+  if (inventory) {
+    setStatus("inventory-status", "Не удалось завершить сканирование. Показаны предыдущие результаты.", "error");
+    return;
+  }
+  byId("computer").textContent = "Модель неизвестна";
+  byId("system").textContent = "Версия неизвестна";
+  byId("device-empty").textContent = "Не удалось получить список устройств";
+  setStatus("update-status", "Список устройств недоступен.");
+  setStatus("package-status", "Список устройств недоступен.");
+  setStatus("inventory-status", parts(" ", "Не удалось получить список устройств.", errorDetails(error)), "error");
+}
+
+function scan(message, tone) {
+  return operation(() => refreshInventory(message, tone), showInventoryError);
 }
 
 function saveReport() {
@@ -819,26 +1066,72 @@ function saveReport() {
   }, () => setStatus("inventory-status", "Не удалось сохранить отчёт. Проверьте доступ к выбранной папке.", "error"));
 }
 
+async function loadAppUpdateInfo() {
+  const info = await invoke("app_update_info");
+  const version = byId("app-version");
+  version.textContent = "Версия " + info.version;
+  version.hidden = false;
+  byId("check-app-update").hidden = !info.canUpdate;
+}
+
+function showAppUpdateError(error) {
+  setStatus("app-update-status", parts(" ", "Не удалось обновить приложение.", errorDetails(error)), "error");
+}
+
+function checkAppUpdate() {
+  return operation(async () => {
+    setStatus("app-update-status", "Проверка версии приложения…", "busy");
+    const outcome = await invoke("check_app_update");
+    const status = {
+      current: ["Более новой стабильной версии нет.", "ok"],
+      no_release: ["Публичный стабильный выпуск недоступен.", "warning"],
+      busy: ["Дождитесь завершения текущей операции и повторите проверку.", "warning"],
+      declined: ["Обновление приложения отменено.", ""],
+      restarting: ["Запуск новой версии…", "busy"]
+    }[outcome];
+    if (status && !(outcome === "busy" && appDownloadActive)) setStatus("app-update-status", ...status);
+  }, showAppUpdateError);
+}
+
 function searchUpdates() {
-  if (!inventory) return;
-  operation(async () => {
+  return operation(async () => {
+    selectTab(byId("updates-tab"), true);
+    setStatus("update-status", "Обновление списка устройств…", "busy");
+    try {
+      await refreshInventory();
+    } catch (error) {
+      showInventoryError(error);
+      setStatus("update-status", parts(" ", "Проверка обновлений прервана. Не удалось обновить список устройств.",
+        errorDetails(error)), "error");
+      return;
+    }
+
+    const listenForStart = await searchStartListener;
     searchPending = true;
     searchCancelRequested = false;
     const cancel = byId("cancel-search");
-    cancel.hidden = false;
+    cancel.hidden = listenForStart;
     cancel.disabled = false;
     setStatus("update-status", "Поиск в Windows Update…", "busy");
+    let result;
     try {
-      const result = await invoke("search_updates");
-      const candidates = result.candidates ?? [];
-      byId("update-count").textContent = numberFormat.format(candidates.length);
-      const message = result.isPartial ? "Windows Update вернул только часть результатов." : "Windows Update не нашёл обновлений.";
-      updateResults.set(candidates, message);
-      setStatus("update-status", result.isPartial ? message : "Поиск завершён", result.isPartial ? "warning" : "ok");
+      result = await invoke("search_updates");
     } finally {
       searchPending = false;
       cancel.hidden = true;
     }
+    windowsCandidates = result.candidates ?? [];
+    windowsSearchPartial = result.isPartial;
+    const summary = windowsSearchPartial ? "Windows Update вернул только часть результатов." : "Поиск завершён.";
+    try {
+      await readUpdateRules();
+    } catch (error) {
+      displayUpdateResults();
+      setStatus("update-status", parts(" ", summary, "Не удалось прочитать список скрытых.", errorDetails(error)), "warning");
+      return;
+    }
+    displayUpdateResults();
+    setStatus("update-status", summary, windowsSearchPartial ? "warning" : "ok");
   }, error => {
     if (searchCancelRequested) {
       setStatus("update-status", "Поиск отменён.");
@@ -854,7 +1147,12 @@ async function cancelSearch() {
   byId("cancel-search").disabled = true;
   setStatus("update-status", "Остановка поиска…", "busy");
   try {
-    await invoke("cancel_search");
+    const accepted = await invoke("cancel_search");
+    if (!accepted && searchPending) {
+      searchCancelRequested = false;
+      byId("cancel-search").disabled = false;
+      setStatus("update-status", "Поиск в Windows Update…", "busy");
+    }
   } catch (error) {
     if (!searchPending) return;
     searchCancelRequested = false;
@@ -880,8 +1178,9 @@ function inspectPackage(url, update) {
     const previousTone = status.dataset.tone;
     const cancel = byId("cancel-package");
     try {
-      setStatus("package-status", "Выберите файл в открывшемся окне…", "busy");
-      if (url || update || !(await packageStartListener)) startPackageInspection(request);
+      setStatus("package-status", url || update
+        ? "Подготовка загрузки…" : "Выберите файл в открывшемся окне…", "busy");
+      if (!(await packageStartListener)) startPackageInspection(request);
       const result = await invoke("inspect_package", { url, update });
       if (!result) {
         if (request.cancelRequested) setStatus("package-status", "Подготовка пакета отменена.");
@@ -892,8 +1191,10 @@ function inspectPackage(url, update) {
       const drivers = result.drivers ?? [];
       byId("package-count").textContent = numberFormat.format(drivers.length);
       packageResults.set(drivers, "В пакете нет файлов INF");
-      const warning = !drivers.length || drivers.some(driver => !driver.filesVerified || driver.issues?.length);
-      setStatus("package-status", warning && drivers.length ? "Проверка завершена. Подробности в отчётах INF." : "Проверка завершена",
+      const noMatch = update && !drivers.some(driver => driver.candidates?.length);
+      const warning = noMatch || !drivers.length || drivers.some(driver => !driver.filesVerified || driver.issues?.length);
+      setStatus("package-status", noMatch ? "В пакете нет INF, совпавшего с устройством из результатов поиска."
+        : warning && drivers.length ? "Проверка завершена. Подробности в отчётах INF." : "Проверка завершена",
         warning ? "warning" : "ok");
     } finally {
       pendingPackage = null;
@@ -920,7 +1221,11 @@ async function cancelPackage() {
   byId("cancel-package").disabled = true;
   setStatus("package-status", "Остановка подготовки пакета…", "busy");
   try {
-    await invoke("cancel_package");
+    const accepted = await invoke("cancel_package");
+    if (!accepted && pendingPackage === request) {
+      request.cancelRequested = false;
+      startPackageInspection(request);
+    }
   } catch (error) {
     if (pendingPackage !== request) return;
     request.cancelRequested = false;
@@ -973,11 +1278,25 @@ for (const [index, tab] of tabs.entries()) {
 }
 
 byId("scan").addEventListener("click", () => scan());
+byId("check-app-update").addEventListener("click", checkAppUpdate);
 byId("export-report").addEventListener("click", saveReport);
 byId("open-catalog").addEventListener("click", openCatalog);
+byId("open-device-updates").addEventListener("click", openDeviceUpdates);
+byId("clear-update-device").addEventListener("click", () => {
+  updateDevice = null;
+  displayUpdateResults();
+  updateFilter.focus();
+});
 deviceFilter.addEventListener("input", filterDevices);
 problemsOnly.addEventListener("change", filterDevices);
 byId("search-updates").addEventListener("click", searchUpdates);
+updateFilter.addEventListener("input", displayUpdateResults);
+byId("show-hidden-updates").addEventListener("click", toggleHiddenUpdates);
+byId("open-device-profile").addEventListener("click", () => operation(
+  () => invoke("open_device_profile_catalog"),
+  error => setStatus("package-status",
+    parts(" ", "Не удалось открыть профиль устройства.", errorDetails(error)), "error")
+));
 byId("cancel-search").addEventListener("click", cancelSearch);
 byId("open-package").addEventListener("click", () => inspectPackage(null));
 byId("cancel-package").addEventListener("click", cancelPackage);
@@ -1018,4 +1337,5 @@ resetChecks();
 setStatus("update-status", "Ожидание списка устройств…");
 setStatus("package-status", "Ожидание списка устройств…");
 bindWindowControls();
+loadAppUpdateInfo().catch(() => {});
 scan();

@@ -375,23 +375,34 @@ fn read_bios(name: *const u16) -> Option<String> {
     read_wide(&data)
 }
 
-pub fn save_report(snapshot: &InventorySnapshot, path: &Path) -> Result<(), String> {
-    write_report(snapshot, path)
+pub fn save_report(
+    snapshot: &InventorySnapshot,
+    path: &Path,
+    work: &Path,
+    package: Option<&crate::packages::PackageReport>,
+    updates: Option<&crate::updates::WindowsUpdateResult>,
+) -> Result<(), String> {
+    let aliases = device_aliases(snapshot);
+    let mut report = report_content(snapshot, &aliases);
+    report["diagnostics"] = diagnostic_content(snapshot, &aliases, work, package, updates);
+    write_report_content(&report, path)
         .map_err(|error| format!("Не удалось сохранить диагностику ({error})."))
 }
 
-fn write_report(snapshot: &InventorySnapshot, path: &Path) -> io::Result<()> {
-    let directory = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+fn device_aliases(snapshot: &InventorySnapshot) -> HashMap<String, usize> {
     let mut aliases = HashMap::new();
     for (index, device) in snapshot.devices.iter().enumerate() {
         aliases
             .entry(device.instance_id.to_ascii_uppercase())
             .or_insert(index + 1);
     }
+    aliases
+}
 
+fn report_content(
+    snapshot: &InventorySnapshot,
+    aliases: &HashMap<String, usize>,
+) -> serde_json::Value {
     let devices: Vec<_> = snapshot.devices.iter().map(|device| json!({
         "device": aliases[&device.instance_id.to_ascii_uppercase()],
         "parent": device.parent_instance_id.as_ref().and_then(|id| aliases.get(&id.to_ascii_uppercase())),
@@ -405,7 +416,7 @@ fn write_report(snapshot: &InventorySnapshot, path: &Path) -> io::Result<()> {
         "compatibleIdCount": device.compatible_ids.len(),
     })).collect();
 
-    let report = json!({
+    json!({
         "schemaVersion": 1,
         "capturedAt": snapshot.captured_at,
         "computer": {
@@ -413,14 +424,68 @@ fn write_report(snapshot: &InventorySnapshot, path: &Path) -> io::Result<()> {
             "architecture": snapshot.computer.architecture,
         },
         "devices": devices,
-    });
+    })
+}
 
+fn write_report_content(report: &serde_json::Value, path: &Path) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer_pretty(temporary.as_file_mut(), &report)?;
+    serde_json::to_writer_pretty(temporary.as_file_mut(), report)?;
     temporary.flush()?;
     temporary.as_file().sync_all()?;
     temporary.persist(path)?;
     Ok(())
+}
+
+fn diagnostic_content(
+    snapshot: &InventorySnapshot,
+    aliases: &HashMap<String, usize>,
+    work: &Path,
+    package: Option<&crate::packages::PackageReport>,
+    updates: Option<&crate::updates::WindowsUpdateResult>,
+) -> serde_json::Value {
+    let mut history = Vec::new();
+    let mut history_incomplete = false;
+    for device in &snapshot.devices {
+        match crate::installation::history::diagnostics(work, &device.instance_id) {
+            Ok(entries) if !entries.is_empty() => history.push(json!({
+                "device": aliases[&device.instance_id.to_ascii_uppercase()],
+                "operations": entries,
+            })),
+            Ok(_) => {}
+            Err(_) => history_incomplete = true,
+        }
+    }
+    let package = package.map(|package| json!({
+        "sha256": package.sha256,
+        "drivers": package.drivers.iter().map(|driver| json!({
+            "classGuid": driver.class_guid.as_deref().filter(|value| value.trim_matches(['{', '}']).len() == 36
+                && value.bytes().all(|byte| byte.is_ascii_hexdigit() || b"{}-".contains(&byte))),
+            "version": driver.driver_version.as_deref().and_then(numeric_version),
+            "filesVerified": driver.files_verified,
+            "fileCount": driver.file_count,
+            "exactMatches": driver.candidates.iter().filter(|item| item.match_kind == "hardware").count(),
+            "compatibleMatches": driver.candidates.iter().filter(|item| item.match_kind == "compatible").count(),
+            "issues": driver.issues.iter().map(|issue| json!({
+                "code": issue.code,
+                "windowsCode": issue.native_code,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    }));
+    let windows_update = updates.map(|updates| json!({
+        "partial": updates.is_partial,
+        "candidates": updates.candidates.len(),
+        "packagesAvailable": updates.candidates.iter().filter(|candidate| !candidate.packages.is_empty()).count(),
+    }));
+    json!({
+        "windowsUpdate": windows_update,
+        "package": package,
+        "history": history,
+        "historyIncomplete": history_incomplete,
+    })
 }
 
 fn numeric_version(value: &str) -> Option<String> {
@@ -513,7 +578,7 @@ mod tests {
                 })
                 .collect(),
         };
-        save_report(&snapshot, &path).unwrap();
+        save_report(&snapshot, &path, dir.path(), None, None).unwrap();
 
         let content = std::fs::read_to_string(path).unwrap();
         assert!(!content.to_ascii_lowercase().contains("private"));

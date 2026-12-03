@@ -1,4 +1,5 @@
 mod archive;
+mod bundle;
 mod download;
 mod inf;
 
@@ -23,13 +24,24 @@ const REPARSE_POINT: u32 = 0x400;
 #[serde(rename_all = "camelCase")]
 pub struct PackageReport {
     pub name: String,
+    pub target_windows: String,
+    pub target_architecture: String,
     pub sha256: String,
     pub drivers: Vec<DriverReport>,
+    #[serde(skip)]
+    pub(crate) update_key: Option<String>,
     #[serde(skip)]
     staging: tempfile::TempDir,
 }
 
 impl PackageReport {
+    pub(crate) fn export_driver(
+        &self,
+        driver: &DriverReport,
+        destination: &Path,
+    ) -> Result<(), String> {
+        bundle::export(&self.driver_source(driver)?, driver, destination)
+    }
     pub(crate) fn driver_source(&self, driver: &DriverReport) -> Result<PathBuf, String> {
         Ok(self
             .staging
@@ -37,6 +49,12 @@ impl PackageReport {
             .join("files")
             .join(checked_relative(&driver.inf_path)?))
     }
+}
+
+pub(crate) fn resolve_inf_section(path: &Path, section: &str) -> Result<String, String> {
+    inf::Inf::open(path)
+        .map_err(|code| format!("Windows could not open the INF (0x{:08X})", code as u32))?
+        .install_section(section)
 }
 
 pub(crate) fn approved_install_source(work: &Path, path: &Path) -> Result<(), String> {
@@ -97,6 +115,7 @@ pub struct DeviceMatch {
     pub instance_id: String,
     pub name: String,
     pub matched_id: String,
+    pub install_sections: Vec<String>,
     pub match_kind: &'static str,
 }
 
@@ -164,11 +183,17 @@ pub fn inspect_cancellable(
         drivers.push(inspect_inf(inf, &content, source_root, snapshot, cancel));
     }
     check_cancel(cancel)?;
+    if !direct {
+        bundle::validate(&content, &drivers)?;
+    }
     Ok(PackageReport {
         name: name.to_owned(),
+        target_windows: snapshot.computer.windows_version.clone(),
+        target_architecture: snapshot.computer.architecture.clone(),
         sha256,
         drivers,
         staging: temp,
+        update_key: None,
     })
 }
 
@@ -349,29 +374,38 @@ impl DriverReport {
 
 fn match_devices(
     snapshot: &InventorySnapshot,
-    models: &HashMap<String, String>,
+    models: &HashMap<String, inf::ModelMatch>,
 ) -> Vec<DeviceMatch> {
     snapshot
         .devices
         .iter()
         .filter(|device| device.is_present)
         .filter_map(|device| {
-            let (kind, id) = device
+            let primary = device
                 .hardware_ids
                 .iter()
-                .find_map(|id| models.get(&id.to_ascii_uppercase()))
-                .map(|id| ("hardware", id))
-                .or_else(|| {
-                    device
-                        .compatible_ids
-                        .iter()
-                        .find_map(|id| models.get(&id.to_ascii_uppercase()))
-                        .map(|id| ("compatible", id))
-                })?;
+                .filter_map(|id| models.get(&id.to_ascii_uppercase()))
+                .find(|evidence| !evidence.primary_sections.is_empty());
+            let (kind, id, sections) = if let Some(evidence) = primary {
+                ("hardware", &evidence.id, &evidence.primary_sections)
+            } else {
+                let evidence = device
+                    .hardware_ids
+                    .iter()
+                    .chain(&device.compatible_ids)
+                    .find_map(|id| models.get(&id.to_ascii_uppercase()))?;
+                let sections = if evidence.primary_sections.is_empty() {
+                    &evidence.compatible_sections
+                } else {
+                    &evidence.primary_sections
+                };
+                ("compatible", &evidence.id, sections)
+            };
             Some(DeviceMatch {
                 instance_id: device.instance_id.clone(),
                 name: device.name.clone(),
                 matched_id: id.clone(),
+                install_sections: sections.clone(),
                 match_kind: kind,
             })
         })

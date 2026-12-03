@@ -8,7 +8,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
-use windows_sys::Win32::Foundation::{ERROR_FILE_EXISTS, INVALID_HANDLE_VALUE, LocalFree};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_EXISTS, ERROR_NO_MORE_ITEMS, INVALID_HANDLE_VALUE, LocalFree,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -29,6 +31,14 @@ pub(super) struct PreparedBinding<'a> {
     instance_id: &'a str,
     current_inf: &'a str,
     current_version: &'a str,
+}
+
+pub(super) enum BindingOutcome {
+    Applied,
+    RestartRequired,
+    Partial,
+    Unchanged,
+    NoBackup,
 }
 
 enum BindingTarget {
@@ -152,7 +162,7 @@ impl<'a> PreparedBinding<'a> {
         &self.target_version
     }
 
-    pub(super) fn apply(self) -> Result<(String, bool), String> {
+    pub(super) fn apply(self) -> Result<BindingOutcome, String> {
         let Self {
             private,
             inf_name,
@@ -179,13 +189,15 @@ impl<'a> PreparedBinding<'a> {
             None
         };
         let mut staged = None;
-        let published = match &target {
+        let (published, section) = match &target {
             BindingTarget::Inbox(expected) => {
                 let (actual, _) = inbox_anchor(instance_id, &inf_name, &target_version, false)?;
                 if &actual != expected {
                     return Err("Встроенный драйвер изменился перед восстановлением.".into());
                 }
-                inf_name
+                let source =
+                    oem_source(&inf_name).ok_or("Встроенный INF исчез из хранилища Windows.")?;
+                (inf_name, Some((source, expected.section.clone())))
             }
             BindingTarget::Oem(fingerprint) => {
                 let reservation = StagedOem::new(&private.0.join("package").join(&inf_name))?;
@@ -201,21 +213,33 @@ impl<'a> PreparedBinding<'a> {
                     .drivers
                     .first()
                     .ok_or("Принятый Windows INF не найден.")?;
+                let evidence = accepted.candidates.iter().find(|target| {
+                    target.match_kind == "hardware"
+                        && target.instance_id.eq_ignore_ascii_case(instance_id)
+                });
                 if !accepted.files_verified
                     || !accepted.issues.is_empty()
                     || !accepted
                         .class_guid
                         .as_deref()
                         .is_some_and(|class| super::same_class(class, &active.class_guid))
-                    || !accepted.candidates.iter().any(|target| {
-                        target.match_kind == "hardware"
-                            && target.instance_id.eq_ignore_ascii_case(instance_id)
-                    })
+                    || evidence.is_none()
                     || &package_fingerprint(accepted)? != fingerprint
                 {
                     return Err("Принятый Windows пакет отличается от проверенного или больше не соответствует устройству.".into());
                 }
-                published
+                let section = evidence.and_then(|evidence| {
+                    let [only] = evidence.install_sections.as_slice() else {
+                        return None;
+                    };
+                    Some((stored, only.clone()))
+                });
+                if update_backup.is_some() && section.is_none() {
+                    return Err(
+                        "Пакет содержит несколько разделов для выбранного устройства.".into(),
+                    );
+                }
+                (published, section)
             }
         };
 
@@ -224,6 +248,13 @@ impl<'a> PreparedBinding<'a> {
         let driver = select_driver(device.handle, &mut info, &published)?;
         if !driver_has_version(&driver, &target_version) {
             return Err("Версия выбранного Windows драйвера отличается от резервной копии.".into());
+        }
+        if let Some((source, expected)) = section {
+            let base = driver_section(device.handle, &info, &driver)?;
+            let actual = crate::packages::resolve_inf_section(&source, &base)?;
+            if !actual.eq_ignore_ascii_case(&expected) {
+                return Err("Windows выбрала раздел INF, отличный от проверенного.".into());
+            }
         }
         let parameters = driver_parameters(device.handle, &info, &driver)?;
         if matches!(target, BindingTarget::Inbox(_)) && parameters.Flags & DNF_INBOX_DRIVER == 0 {
@@ -243,22 +274,99 @@ impl<'a> PreparedBinding<'a> {
         if let Some(package) = &mut staged {
             package.keep = true;
         }
-        let reboot = install_driver(device.handle, &info, &driver)?;
-        if !reboot {
-            for _ in 0..20 {
-                if inventory::scan().is_ok_and(|snapshot| {
-                    current_binding(&snapshot, instance_id, &published, &target_version).is_ok()
-                }) {
-                    return Ok((published, false));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-            return Err(
-                "Windows приняла команду, но не подтвердила привязку выбранного драйвера.".into(),
-            );
+        if install_driver(device.handle, &info, &driver)? {
+            return Ok(BindingOutcome::RestartRequired);
         }
-        Ok((published, true))
+
+        let mut observed = None;
+        for _ in 0..20 {
+            if let Ok(snapshot) = inventory::scan() {
+                observed = if let Ok(device) =
+                    current_binding(&snapshot, instance_id, &published, &target_version)
+                {
+                    if device.problem_code == Some(0) {
+                        return Ok(BindingOutcome::Applied);
+                    }
+                    Some(BindingOutcome::Partial)
+                } else if current_binding(&snapshot, instance_id, current_inf, current_version)
+                    .is_ok()
+                {
+                    Some(BindingOutcome::Unchanged)
+                } else {
+                    None
+                };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        observed.ok_or_else(|| {
+            "Windows приняла команду, но не подтвердила привязку выбранного драйвера.".into()
+        })
     }
+}
+
+pub(super) fn system_rollback(
+    instance_id: &str,
+    current_inf: &str,
+    current_version: &str,
+) -> Result<BindingOutcome, String> {
+    current_binding(
+        &inventory::scan()?,
+        instance_id,
+        current_inf,
+        current_version,
+    )?;
+    let device = DeviceSet::open(instance_id)?;
+    let mut restart = 0;
+    let status = unsafe {
+        DiRollbackDriver(
+            device.handle,
+            &device.info,
+            null_mut(),
+            ROLLBACK_FLAG_NO_UI,
+            &mut restart,
+        )
+    };
+    if status == 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) {
+            return Ok(BindingOutcome::NoBackup);
+        }
+        return Err(format!(
+            "Не удалось выполнить откат средствами Windows ({error})."
+        ));
+    }
+    if restart != 0 {
+        return Ok(BindingOutcome::RestartRequired);
+    }
+    let mut observed = None;
+    for _ in 0..20 {
+        if let Ok(snapshot) = inventory::scan() {
+            observed = snapshot
+                .devices
+                .iter()
+                .find(|entry| {
+                    entry.is_present
+                        && entry.instance_id.eq_ignore_ascii_case(instance_id)
+                        && entry.driver_inf_path.is_some()
+                        && entry.driver_version.is_some()
+                })
+                .and_then(|entry| {
+                    if current_binding(&snapshot, instance_id, current_inf, current_version).is_ok()
+                    {
+                        Some(BindingOutcome::Unchanged)
+                    } else if entry.problem_code == Some(0) {
+                        Some(BindingOutcome::Applied)
+                    } else {
+                        Some(BindingOutcome::Partial)
+                    }
+                });
+            if matches!(observed, Some(BindingOutcome::Applied)) {
+                return Ok(BindingOutcome::Applied);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    observed.ok_or_else(|| "После отката Windows не сообщила текущую привязку драйвера.".into())
 }
 
 pub(super) struct UpdateBackup<'a> {
@@ -480,9 +588,9 @@ pub(super) fn install_driver(
     Ok(reboot != 0)
 }
 
-#[derive(PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct InboxAnchor {
+pub(crate) struct InboxAnchor {
     pub(super) sha256: String,
     section: String,
 }
@@ -528,7 +636,7 @@ pub(super) fn inbox_anchor(
     if params.Flags & DNF_INBOX_DRIVER == 0 || !driver_has_version(&driver, version) {
         return Err("Windows не подтвердила встроенный драйвер или его версию.".into());
     }
-    let section = effective_section(
+    let section = crate::packages::resolve_inf_section(
         &source,
         &driver_section(device.handle, &device.info, &driver)?,
     )?;
@@ -601,35 +709,6 @@ impl DriverPreference {
             || (self.rank == current.rank
                 && (self.date, self.version) > (current.date, current.version))
     }
-}
-
-fn effective_section(inf: &Path, section: &str) -> Result<String, String> {
-    let path: Vec<u16> = inf.as_os_str().encode_wide().chain([0]).collect();
-    let section: Vec<u16> = section.encode_utf16().chain([0]).collect();
-    let handle = unsafe { SetupOpenInfFileW(path.as_ptr(), null(), INF_STYLE_WIN4, null_mut()) };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(format!(
-            "Не удалось открыть встроенный INF ({})",
-            io::Error::last_os_error()
-        ));
-    }
-    let mut decorated = [0u16; 256];
-    let result = native(
-        unsafe {
-            SetupDiGetActualSectionToInstallW(
-                handle,
-                section.as_ptr(),
-                decorated.as_mut_ptr(),
-                decorated.len() as u32,
-                null_mut(),
-                null_mut(),
-            )
-        },
-        "Не удалось определить раздел INF для этой версии Windows",
-    );
-    unsafe { SetupCloseInfFile(handle) };
-    result?;
-    wide_text(&decorated)
 }
 
 fn system_driver_store() -> Result<PathBuf, String> {
