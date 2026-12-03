@@ -1,8 +1,10 @@
 param(
-    [ValidateSet('Build', 'Test', 'Run', 'Check', 'Publish', 'TestBinding', 'TestRestart')]
+    [ValidateSet('Build', 'Test', 'Run', 'Check', 'Publish', 'TestBinding', 'TestRestart', 'TestUpgrade')]
     [string]$Action = 'Build',
     [string]$OemFixture,
-    [string]$UpdateFixture
+    [string]$UpdateFixture,
+    [string]$FromVersion,
+    [string]$ToVersion
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +37,10 @@ try {
     switch ($Action) {
         'Build' { cargo build --locked --manifest-path $manifest }
         'Test' { cargo test --locked --manifest-path $manifest }
+        'TestUpgrade' {
+            & (Join-Path $PSScriptRoot 'tests/Invoke-UpgradeSmoke.ps1') -LocalState $local -FromVersion $FromVersion -ToVersion $ToVersion
+            return
+        }
         { $_ -in 'TestBinding', 'TestRestart' } {
             $artifacts = cargo test --locked --manifest-path $manifest --no-run --message-format=json
             if ($LASTEXITCODE -ne 0) { throw 'Rust sandbox test build failed.' }
