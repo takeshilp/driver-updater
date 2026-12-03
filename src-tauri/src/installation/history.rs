@@ -289,7 +289,13 @@ fn reconcile(
     device: &Device,
     history: &mut [(PathBuf, DriverChange)],
 ) -> Result<(), String> {
-    let Some((path, change)) = history.first_mut() else {
+    // A newer operation that did not touch the binding cannot supersede a pending change.
+    let Some((path, change)) = history.iter_mut().find(|(_, change)| {
+        !matches!(
+            change.outcome,
+            RestoreOutcome::Cancelled | RestoreOutcome::NoBackup
+        )
+    }) else {
         return Ok(());
     };
     let Some(pending) = change.pending.as_ref() else {
@@ -636,10 +642,18 @@ mod tests {
             };
             fs::create_dir(work).unwrap();
             let id = save(work, &device.instance_id, &change, None).unwrap().0;
+            let cancelled = DriverChange {
+                time: change.time + time::Duration::seconds(1),
+                pending: None,
+                outcome: RestoreOutcome::Cancelled,
+                ..change
+            };
+            save(work, &device.instance_id, &cancelled, None).unwrap();
             let fresh = crate::inventory::scan().unwrap();
             let entries = list(work, &device.instance_id, Some(&fresh)).unwrap();
-            assert_eq!(entries[0].outcome, RestoreOutcome::RestartRequired);
-            assert!(entries[0].confirmed_at.is_none());
+            assert_eq!(entries[0].outcome, RestoreOutcome::Cancelled);
+            assert_eq!(entries[1].outcome, RestoreOutcome::RestartRequired);
+            assert!(entries[1].confirmed_at.is_none());
             println!("History remained pending before the guest restarted.");
             (device.instance_id.clone(), id)
         };

@@ -986,11 +986,15 @@ function updateQueueActions() {
   button.disabled = busy || !queueWritable || !inventory || !next;
   byId("queue-check").disabled = busy || !queueWritable || !inventory || !driverQueue.some(queueNeedsPackage);
   byId("queue-plan").disabled = byId("queue-check").disabled;
-  button.textContent = next?.state === "restart" || (next?.state === "interrupted" && next.historyId) ? "Проверить результат"
+  button.textContent = queueNeedsHistory(next) ? "Проверить результат"
     : ["review", "interrupted"].includes(next?.state) ? "Подготовить повторно" : "Подготовить следующий";
   for (const action of byId("queue-list").querySelectorAll("button")) {
     action.disabled = busy || (action.hasAttribute("data-queue-write") && !queueWritable);
   }
+}
+
+function queueNeedsHistory(item) {
+  return item?.state === "restart" || (item?.state === "interrupted" && !!item.historyId);
 }
 
 function renderQueue() {
@@ -1078,22 +1082,34 @@ async function prepareNextInQueue() {
     selectTab(byId("packages-tab"), true);
     return;
   }
-  if (item.state === "restart" || (item.state === "interrupted" && item.historyId)) {
+  if (queueNeedsHistory(item)) {
     await operation(async () => {
       await refreshInventory();
       const changes = await invoke("list_driver_changes", { instanceId: item.instanceId });
       const change = queueHistoryRecord(item, changes);
       if (!change) {
+        if (item.state === "interrupted" && /^[\da-f]{32}$/i.test(item.historyId)) {
+          item.state = "review";
+          saveDriverQueue();
+          setStatus("queue-status", "В журнале нет результата этой попытки. Проверьте текущий драйвер и подготовьте пакет повторно.", "warning");
+          return;
+        }
         setStatus("queue-status", "Запись установки не найдена. Откройте устройство и проверьте его историю.", "warning");
         return;
       }
-      if (change.outcome === "restart_required" || change.outcome === "started") {
-        setStatus("queue-status", "Windows ещё не подтвердила результат. Перезагрузите компьютер и проверьте снова.", "warning");
+      if (change.outcome === "started") {
+        setStatus("queue-status", "В журнале есть начало установки. Откройте устройство и проверьте состояние драйвера.", "warning");
+        return;
+      }
+      if (change.outcome === "restart_required") {
+        setStatus("queue-status", "Windows ещё не подтвердила результат. Если компьютер уже перезагружен, проверьте драйвер в карточке устройства.", "warning");
         return;
       }
       item.state = change.outcome === "applied" ? "installed"
         : change.outcome === "cancelled" ? "pending" : "review";
-      setStatus("queue-status", item.state === "installed" ? "Windows подтвердила обновление." : "Проверьте состояние устройства в истории.",
+      setStatus("queue-status", item.state === "installed" ? "Windows подтвердила обновление."
+        : item.state === "pending" ? "Установка была отменена. Пакет можно подготовить повторно."
+        : "Проверьте состояние устройства в истории.",
         item.state === "installed" ? "ok" : "warning");
       saveDriverQueue();
     }, error => setStatus("queue-status", parts(" ", "Не удалось проверить результат.", errorDetails(error)), "error"));
@@ -1430,12 +1446,12 @@ function appendDriverChangeAction(parent, args, command, onNoBackup) {
         setBackupStatus(status, parts(" ", "Windows не подтвердила операцию. Подробности показаны в системном окне.", recorded ? null : "Историю записать не удалось."), "error");
       }
     }, error => {
-      if (queued) queueOutcome = "failed";
+      if (queued) queueOutcome = "unknown";
       setBackupStatus(status,
         parts(" ", update ? "Не удалось запустить установку." : "Не удалось запустить восстановление.", errorDetails(error)), "error");
     });
     if (queued && queueOutcome) {
-      queued.state = queued.historyId && (!historySaved || queueOutcome === "failed") ? "interrupted"
+      queued.state = queued.historyId && (!historySaved || queueOutcome === "unknown") ? "interrupted"
         : queueOutcome === "cancelled" ? "pending" : queueOutcome === "applied" ? "installed"
         : queueOutcome === "restart_required" ? "restart" : "review";
       saveDriverQueue();

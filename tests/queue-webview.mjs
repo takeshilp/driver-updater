@@ -84,36 +84,64 @@ try {
   assert.equal(await second.evaluate("queueWritable"), false);
   await first.evaluate(`
     driverQueue = [{ key: "fixture", instanceId: "PCI_FIXTURE", device: "Test", title: "Test driver",
-      packageName: "test.cab", packageIndex: 0, state: "installing", historyId: "existing" }];
+      packageName: "test.cab", packageIndex: 0, state: "installing", historyId: "a".repeat(32) }];
     saveDriverQueue();
   `);
   await until("Read-only window did not see the active write", () => second.evaluate('driverQueue[0]?.state === "installing"'));
   assert.equal(await second.evaluate("saveDriverQueue()"), false);
   writer.kill();
   await until("Queue handoff did not preserve the interrupted installation",
-    () => second.evaluate('queueWritable && driverQueue[0]?.state === "interrupted" && driverQueue[0]?.historyId === "existing"'));
+    () => second.evaluate('queueWritable && driverQueue[0]?.state === "interrupted" && driverQueue[0]?.historyId === "a".repeat(32)'));
   await second.evaluate(`(() => {
     const core = window.__TAURI__.core;
     const original = core.invoke;
     window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      if (name === "list_driver_changes") return window.queueTestHistory ?? [
+        { action: "update", outcome: "applied", historyId: "b".repeat(32) }
+      ];
       if (name !== "apply_driver_update") return original(name, args);
       const saved = loadDriverQueue()[0];
       window.queueTestId = args.selection.operationId;
       window.queueTestPersisted = saved.state === "interrupted" && saved.historyId === window.queueTestId;
-      return { outcome: "restart_required", historySaved: true, historyId: window.queueTestId };
+      return { outcome: window.queueTestOutcome ?? "restart_required", historySaved: true, historyId: window.queueTestId };
     } };
-    preparedQueueItem = driverQueue[0];
-    preparedQueueItem.state = "pending";
-    packageReport = { sha256: "fixture" };
-    const host = document.createElement("section");
-    byId("package-details").append(host);
-    appendDriverChangeAction(host, { selection: { packageSha256: "fixture", instanceId: "PCI_FIXTURE" } }, "apply_driver_update");
-    host.querySelector("button").click();
+    byId("queue-next").click();
   })()`);
+  await until("A missing journal entry did not allow a fresh review",
+    () => second.evaluate('!busy && loadDriverQueue()[0]?.state === "review"'));
+  assert.equal(await second.evaluate('byId("queue-next").textContent'), "Подготовить повторно");
+  assert.equal(await second.evaluate("typeof window.queueTestId"), "undefined");
+  await second.evaluate(`
+    window.runQueueTestInstall = () => {
+      preparedQueueItem = driverQueue[0];
+      preparedQueueItem.state = "pending";
+      packageReport = { sha256: "fixture" };
+      const host = document.createElement("section");
+      byId("package-details").append(host);
+      appendDriverChangeAction(host, { selection: { packageSha256: "fixture", instanceId: "PCI_FIXTURE" } }, "apply_driver_update");
+      host.querySelector("button").click();
+    };
+    window.runQueueTestInstall();
+  `);
   await until("Installation result did not reach the queue", () => second.evaluate('loadDriverQueue()[0]?.state === "restart"'));
   assert.equal(await second.evaluate("window.queueTestPersisted"), true);
   assert.match(await second.evaluate("window.queueTestId"), /^[0-9a-f]{32}$/);
-  console.log("WebView queue ownership, interrupted handoff and durable installation ID passed.");
+  await second.evaluate(`
+    window.queueTestHistory = [
+      { action: "update", outcome: "applied", historyId: "b".repeat(32) },
+      { action: "update", outcome: "cancelled", historyId: window.queueTestId }
+    ];
+    byId("queue-next").click();
+  `);
+  await until("The exact cancelled attempt did not return to pending",
+    () => second.evaluate('!busy && loadDriverQueue()[0]?.state === "pending"'));
+  await second.evaluate(`
+    window.queueTestOutcome = "failed";
+    window.runQueueTestInstall();
+  `);
+  await until("A recorded failure was treated as an unknown outcome",
+    () => second.evaluate('!busy && loadDriverQueue()[0]?.state === "review"'));
+  console.log("WebView queue ownership, interrupted handoff, durable ID and cancelled retry passed.");
 } finally {
   for (const socket of sockets) socket.close();
   for (const child of children) child.kill();
