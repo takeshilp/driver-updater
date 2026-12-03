@@ -37,6 +37,8 @@ struct PendingDriver {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct DriverChange {
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    history_id: Option<String>,
     action: DriverAction,
     outcome: RestoreOutcome,
     previous_version: String,
@@ -53,6 +55,7 @@ pub(crate) struct DriverChange {
 pub(crate) struct ChangeResult {
     outcome: RestoreOutcome,
     history_saved: bool,
+    history_id: Option<String>,
 }
 
 pub(crate) fn launch(
@@ -82,6 +85,7 @@ pub(crate) fn launch(
         })
         .unwrap_or_default();
     let change = DriverChange {
+        history_id: None,
         action,
         outcome,
         previous_version,
@@ -95,13 +99,17 @@ pub(crate) fn launch(
             }),
         confirmed_at: None,
     };
-    let history_saved = matches!(
+    let record_skipped = matches!(
         outcome,
         RestoreOutcome::Cancelled | RestoreOutcome::NoBackup
-    ) || save(&work, &device, &change).is_ok();
+    );
+    let history_id = (!record_skipped)
+        .then(|| save(&work, &device, &change).ok())
+        .flatten();
     Ok(ChangeResult {
         outcome,
-        history_saved,
+        history_saved: record_skipped || history_id.is_some(),
+        history_id,
     })
 }
 
@@ -109,7 +117,7 @@ fn history_key(root: &Path, device: &str) -> PathBuf {
     root.join(hex::encode(Sha256::digest(device.to_ascii_uppercase())))
 }
 
-fn save(work: &Path, device: &str, change: &DriverChange) -> Result<(), String> {
+fn save(work: &Path, device: &str, change: &DriverChange) -> Result<String, String> {
     let root = crate::packages::work_directory(&work.join("history"))?;
     let device_dir = crate::packages::work_directory(&history_key(&root, device))?;
     let temp = staged_event(&device_dir, change)?;
@@ -118,10 +126,11 @@ fn save(work: &Path, device: &str, change: &DriverChange) -> Result<(), String> 
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix(".pending-"))
-        .ok_or("Неверное имя записи истории.")?;
+        .ok_or("Неверное имя записи истории.")?
+        .to_owned();
     let target = device_dir.join(format!("event-{suffix}.json"));
     temp.persist_noclobber(target).map_err(error)?;
-    Ok(())
+    Ok(suffix)
 }
 
 fn staged_event(
@@ -151,13 +160,14 @@ fn events(work: &Path, device: &str) -> Result<Vec<(PathBuf, DriverChange)>, Str
     let mut entries = Vec::new();
     for file in fs::read_dir(device_dir).map_err(error)? {
         let path = file.map_err(error)?.path();
-        if !path
+        let Some(history_id) = path
             .file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with("event-") && name.ends_with(".json"))
-        {
+            .and_then(|name| name.strip_prefix("event-"))
+            .and_then(|name| name.strip_suffix(".json"))
+        else {
             continue;
-        }
+        };
         if !crate::packages::checked_metadata(&path)
             .ok()
             .flatten()
@@ -168,7 +178,8 @@ fn events(work: &Path, device: &str) -> Result<Vec<(PathBuf, DriverChange)>, Str
         let Ok(file) = fs::File::open(&path) else {
             continue;
         };
-        if let Ok(entry) = serde_json::from_reader::<_, DriverChange>(file.take(8192)) {
+        if let Ok(mut entry) = serde_json::from_reader::<_, DriverChange>(file.take(8192)) {
+            entry.history_id = Some(history_id.to_owned());
             entries.push((path, entry));
         }
     }
@@ -221,6 +232,9 @@ fn reconcile(
     };
     if change.outcome != RestoreOutcome::RestartRequired
         || snapshot.captured_at < change.time
+        || !restarted_since(change.time, Utc::now(), unsafe {
+            windows_sys::Win32::System::SystemInformation::GetTickCount64()
+        })
         || !device.is_present
         || device.problem_code != Some(0)
         || device
@@ -243,7 +257,8 @@ fn reconcile(
         return Ok(());
     }
 
-    let confirmed = DriverChange {
+    let mut confirmed = DriverChange {
+        history_id: None,
         action: change.action,
         outcome: RestoreOutcome::Applied,
         previous_version: change.previous_version.clone(),
@@ -256,8 +271,17 @@ fn reconcile(
     staged_event(directory, &confirmed)?
         .persist(&*path)
         .map_err(error)?;
+    confirmed.history_id = change.history_id.take();
     *change = confirmed;
     Ok(())
+}
+
+fn restarted_since(event: DateTime<Utc>, now: DateTime<Utc>, uptime_ms: u64) -> bool {
+    let Ok(uptime_ms) = i64::try_from(uptime_ms) else {
+        return false;
+    };
+    // Tick count includes sleep and hibernation, which should not clear a restart requirement.
+    now.timestamp_millis().saturating_sub(uptime_ms) > event.timestamp_millis().saturating_add(100)
 }
 
 fn matches_driver(
@@ -338,6 +362,7 @@ mod tests {
     fn history_persists_per_device_in_reverse_order() {
         let tmp = tempfile::tempdir().unwrap();
         let first = DriverChange {
+            history_id: None,
             action: DriverAction::Update,
             outcome: RestoreOutcome::RestartRequired,
             previous_version: "1.0.0.0".into(),
@@ -351,9 +376,10 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        save(tmp.path(), "ROOT\\DEVICE\\1", &first).unwrap();
-        save(tmp.path(), "ROOT\\DEVICE\\2", &first).unwrap();
+        let first_id = save(tmp.path(), "ROOT\\DEVICE\\1", &first).unwrap();
+        let other_id = save(tmp.path(), "ROOT\\DEVICE\\2", &first).unwrap();
         let second = DriverChange {
+            history_id: None,
             action: DriverAction::Restore,
             outcome: RestoreOutcome::Applied,
             previous_version: first.selected_version.clone(),
@@ -362,14 +388,28 @@ mod tests {
             pending: None,
             confirmed_at: None,
         };
-        save(tmp.path(), "ROOT\\DEVICE\\1", &second).unwrap();
+        let second_id = save(tmp.path(), "ROOT\\DEVICE\\1", &second).unwrap();
         let first_device = history_key(&tmp.path().join("history"), "ROOT\\DEVICE\\1");
         fs::write(first_device.join("event-broken.json"), b"bad").unwrap();
         fs::write(first_device.join(".pending-ignored"), b"bad").unwrap();
         let changes = list(tmp.path(), "root\\device\\1", None).unwrap();
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].action, DriverAction::Restore);
+        assert_eq!(changes[0].history_id.as_deref(), Some(second_id.as_str()));
         assert_eq!(changes[1].outcome, RestoreOutcome::RestartRequired);
-        assert_eq!(list(tmp.path(), "ROOT\\DEVICE\\2", None).unwrap().len(), 1);
+        assert_eq!(changes[1].history_id.as_deref(), Some(first_id.as_str()));
+        let other = list(tmp.path(), "ROOT\\DEVICE\\2", None).unwrap();
+        assert_eq!(other.len(), 1);
+        assert_eq!(other[0].history_id.as_deref(), Some(other_id.as_str()));
+    }
+
+    #[test]
+    fn pending_change_requires_a_newer_boot() {
+        let event = DateTime::from_timestamp_millis(1_000_000).unwrap();
+        let now = event + chrono::Duration::seconds(60);
+        assert!(!restarted_since(event, now, 61_000));
+        assert!(!restarted_since(event, now, 59_999));
+        assert!(restarted_since(event, now, 20_000));
+        assert!(!restarted_since(event, now, u64::MAX));
     }
 }

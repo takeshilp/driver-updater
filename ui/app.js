@@ -32,7 +32,8 @@ let pendingPackage = null;
 let appDownloadActive = false;
 let preparedQueueItem = null;
 const queueStorage = "driver-update-queue-v1";
-const queueStates = { pending: "Ожидает проверки", installed: "Установлен", restart: "Требуется перезагрузка", review: "Требуется проверка" };
+const queueStates = { pending: "Ожидает проверки", installed: "Установлен", restart: "Требуется перезагрузка",
+  review: "Требуется проверка", installing: "Установка выполняется", interrupted: "Установка была прервана" };
 let driverQueue = loadDriverQueue();
 
 const searchStartListener = window.__TAURI__?.event?.listen("update-search-started", () => {
@@ -611,6 +612,7 @@ function appendUpdateRuleActions(parent, candidate) {
         updateRules.delete(candidate.key);
       }
       displayUpdateResults();
+      renderQueue();
       setStatus("update-status", action === "hide" ? "Обновление скрыто."
         : action === "snooze" ? "Обновление отложено на неделю." : "Правило удалено.", "ok");
       byId("show-hidden-updates").focus();
@@ -699,7 +701,8 @@ function loadDriverQueue() {
     const queued = JSON.parse(localStorage.getItem(queueStorage) ?? "[]");
     if (Array.isArray(queued)) return queued.filter(item => item &&
       [item.key, item.instanceId, item.device, item.title, item.packageName].every(value => typeof value === "string" && value)
-      && Number.isInteger(item.packageIndex) && item.packageIndex >= 0 && Object.hasOwn(queueStates, item.state));
+      && Number.isInteger(item.packageIndex) && item.packageIndex >= 0 && Object.hasOwn(queueStates, item.state))
+      .map(item => item.state === "installing" ? { ...item, state: "interrupted" } : item);
   } catch {}
   return [];
 }
@@ -708,8 +711,9 @@ function saveDriverQueue() {
   renderQueue();
   try {
     localStorage.setItem(queueStorage, JSON.stringify(driverQueue));
+    setStatus("queue-storage-warning", "");
   } catch {
-    setStatus("queue-status", "Очередь сохранится только до закрытия приложения.", "warning");
+    setStatus("queue-storage-warning", "Не удалось сохранить очередь на диск. Изменения доступны в текущем сеансе.", "warning");
   }
 }
 
@@ -743,12 +747,41 @@ function nextQueueItem() {
   return driverQueue.find(item => item.state !== "installed");
 }
 
+function queueNeedsPackage(item) {
+  return !["installed", "restart", "installing"].includes(item.state);
+}
+
+function queuePackage(item) {
+  const index = -1;
+  if (!windowsCandidates) return { index, reason: "Нужна новая проверка Windows Update." };
+  if (updateRules.has(item.key)) return { index, reason: "Обновление скрыто." };
+  const candidate = windowsCandidates.find(entry => entry.key === item.key);
+  if (!candidate) return { index, reason: windowsSearchPartial ? "Пакет не найден в частичных результатах."
+    : "Windows Update больше не предлагает этот пакет." };
+  if (!queueTargets(candidate, item.instanceId).length) return { index, reason: "Нет точного совпадения с устройством." };
+  const matches = candidate.packages?.map((pkg, index) => pkg.name === item.packageName ? index : -1)
+    .filter(index => index >= 0) ?? [];
+  const packageIndex = matches.includes(item.packageIndex) ? item.packageIndex : matches.length === 1 ? matches[0] : -1;
+  return { index: packageIndex, reason: packageIndex < 0 ? "Выбранный файл пакета недоступен." : "Пакет доступен для проверки." };
+}
+
+async function checkQueue() {
+  await searchUpdates(true);
+  if (!windowsCandidates) return;
+  const entries = driverQueue.filter(queueNeedsPackage);
+  const available = entries.filter(item => queuePackage(item).index >= 0).length;
+  setStatus("queue-status", parts(" ", `Доступно пакетов ${available} из ${entries.length}.`,
+    windowsSearchPartial ? "Windows Update вернул неполные результаты." : ""),
+    available !== entries.length || windowsSearchPartial ? "warning" : "ok");
+}
+
 function updateQueueActions() {
   const next = nextQueueItem();
   const button = byId("queue-next");
   button.disabled = busy || !inventory || !next;
+  byId("queue-check").disabled = busy || !inventory || !driverQueue.some(queueNeedsPackage);
   button.textContent = next?.state === "restart" ? "Проверить после перезагрузки"
-    : next?.state === "review" ? "Подготовить повторно" : "Подготовить следующий";
+    : ["review", "interrupted"].includes(next?.state) ? "Подготовить повторно" : "Подготовить следующий";
   for (const remove of byId("queue-list").querySelectorAll("button")) remove.disabled = busy;
 }
 
@@ -764,19 +797,59 @@ function renderQueue() {
     row.append(element("strong", "", item.device));
     const details = element("div", "tools");
     details.append(element("span", "label", parts(" • ", item.title === item.device ? "" : item.title,
-      item.packageName, queueStates[item.state])));
+      item.packageName, queueStates[item.state],
+      windowsCandidates && queueNeedsPackage(item) ? queuePackage(item).reason : "")));
     const remove = element("button", "button", "Убрать");
     remove.type = "button";
     remove.setAttribute("aria-label", "Убрать из очереди " + item.device);
     remove.addEventListener("click", () => {
       if (busy) return;
       driverQueue = driverQueue.filter(entry => entry !== item);
-      if (preparedQueueItem === item) preparedQueueItem = null;
+      if (preparedQueueItem === item) clearPackagePreview();
       setStatus("queue-status", "");
       saveDriverQueue();
       byId("queue-tab").focus();
     });
-    details.append(remove);
+    const actions = element("div", "tools");
+    if (item.state === "pending") {
+      for (const [offset, arrow, text] of [[-1, "↑", "Выше"], [1, "↓", "Ниже"]]) {
+        if (driverQueue[driverQueue.indexOf(item) + offset]?.state !== "pending") continue;
+        const move = element("button", "button", arrow);
+        move.type = "button";
+        move.title = text;
+        move.setAttribute("aria-label", text + " в очереди · " + item.device);
+        move.addEventListener("click", () => {
+          if (busy || !row.isConnected) return;
+          const index = driverQueue.indexOf(item);
+          const destination = index + offset;
+          [driverQueue[index], driverQueue[destination]] = [driverQueue[destination], item];
+          if (preparedQueueItem && preparedQueueItem !== nextQueueItem()) clearPackagePreview();
+          setStatus("queue-status", "Порядок очереди изменён.", "ok");
+          saveDriverQueue();
+          list.children[destination].querySelector("button").focus();
+        });
+        actions.append(move);
+      }
+    }
+    if (["restart", "review", "interrupted"].includes(item.state)) {
+      const history = element("button", "button", "Открыть устройство");
+      history.type = "button";
+      history.addEventListener("click", () => {
+        const device = devices.find(device => device.instanceId.toUpperCase() === item.instanceId.toUpperCase());
+        if (!device) {
+          setStatus("queue-status", "Устройство отсутствует в текущем списке. Обновите устройства.", "warning");
+          return;
+        }
+        selectedDeviceId = device.instanceId;
+        deviceFilter.value = device.instanceId;
+        problemsOnly.checked = false;
+        filterDevices();
+        selectTab(byId("devices-tab"), true);
+      });
+      actions.append(history);
+    }
+    actions.append(remove);
+    details.append(actions);
     row.append(details);
     list.append(row);
   }
@@ -794,8 +867,12 @@ async function prepareNextInQueue() {
     await operation(async () => {
       await refreshInventory();
       const changes = await invoke("list_driver_changes", { instanceId: item.instanceId });
-      const change = changes.find(entry => entry.action === "update" && Date.parse(entry.time) >= item.attemptedAt);
-      if (!change || change.outcome === "restart_required") {
+      const change = queueHistoryRecord(item, changes);
+      if (!change) {
+        setStatus("queue-status", "Запись установки не найдена. Откройте устройство и проверьте его историю.", "warning");
+        return;
+      }
+      if (change.outcome === "restart_required") {
         setStatus("queue-status", "Windows ещё не подтвердила результат. Перезагрузите компьютер и проверьте снова.", "warning");
         return;
       }
@@ -808,13 +885,9 @@ async function prepareNextInQueue() {
   }
   if (!windowsCandidates) await searchUpdates(true);
   if (!windowsCandidates || busy || nextQueueItem() !== item) return;
-  const candidate = windowsCandidates.find(entry => entry.key === item.key && !updateRules.has(entry.key));
-  const matchingPackages = candidate?.packages?.map((pkg, index) => pkg.name === item.packageName ? index : -1)
-    .filter(index => index >= 0) ?? [];
-  const index = matchingPackages.includes(item.packageIndex) ? item.packageIndex : matchingPackages.length === 1 ? matchingPackages[0] : -1;
-  if (!candidate || index < 0 || !queueTargets(candidate, item.instanceId).length) {
-    setStatus("queue-status", windowsSearchPartial ? "Результаты Windows Update неполные. Повторите общий поиск."
-      : "В результатах Windows Update нет этого пакета для устройства. Выберите обновление заново или уберите запись.", "warning");
+  const { index, reason } = queuePackage(item);
+  if (index < 0) {
+    setStatus("queue-status", reason, "warning");
     return;
   }
   item.state = "pending";
@@ -822,6 +895,15 @@ async function prepareNextInQueue() {
   saveDriverQueue();
   selectTab(byId("packages-tab"), true);
   inspectPackage(undefined, { key: item.key, index, instanceId: item.instanceId }, item);
+}
+
+function queueHistoryRecord(item, changes) {
+  const updates = changes.filter(entry => entry.action === "update");
+  if (item.historyId) return updates.find(entry => entry.historyId === item.historyId);
+  if (item.historyId === null) return undefined;
+  // shortcut: v0.7.0 did not store history IDs, so only accept an unambiguous legacy record.
+  const legacy = updates.filter(entry => Date.parse(entry.time) >= item.attemptedAt);
+  return legacy.length === 1 ? legacy[0] : undefined;
 }
 
 function verifiedCounts(driver) {
@@ -1085,9 +1167,16 @@ function appendDriverChangeAction(parent, args, command, onNoBackup) {
       && preparedQueueItem.instanceId.toUpperCase() === args.instanceId.toUpperCase() ? preparedQueueItem : null;
     await operation(async () => {
       setBackupStatus(status, "Ожидание разрешения Windows и подтверждения…", "busy");
-      if (queued) queued.attemptedAt = Date.now();
-      const { outcome, historySaved: recorded } = await invoke(command, args);
-      if (queued) queueOutcome = outcome;
+      if (queued) {
+        queued.state = "installing";
+        queued.historyId = null;
+        saveDriverQueue();
+      }
+      const { outcome, historySaved: recorded, historyId } = await invoke(command, args);
+      if (queued) {
+        queueOutcome = outcome;
+        queued.historyId = historyId ?? null;
+      }
       historySaved = recorded;
       if (outcome === "applied") {
         refreshMessage = update ? "Обновление установлено. Список устройств обновлён."
@@ -1117,15 +1206,17 @@ function appendDriverChangeAction(parent, args, command, onNoBackup) {
       setBackupStatus(status,
         parts(" ", update ? "Не удалось запустить установку." : "Не удалось запустить восстановление.", errorDetails(error)), "error");
     });
-    if (queued && queueOutcome && queueOutcome !== "cancelled") {
-      queued.state = queueOutcome === "applied" ? "installed"
+    if (queued && queueOutcome) {
+      queued.state = queueOutcome === "cancelled" ? "pending" : queueOutcome === "applied" ? "installed"
         : queueOutcome === "restart_required" ? "restart" : "review";
-      preparedQueueItem = null;
       saveDriverQueue();
-      setStatus("queue-status", queued.state === "installed" ? "Драйвер установлен. Можно подготовить следующий."
-        : queued.state === "restart" ? "Перезагрузите Windows перед продолжением очереди." : "Очередь остановлена. Проверьте результат установки.",
-        queued.state === "installed" ? "ok" : "warning");
-      if (queued.state !== "review") selectTab(byId("queue-tab"), true);
+      if (queueOutcome !== "cancelled") {
+        preparedQueueItem = null;
+        setStatus("queue-status", queued.state === "installed" ? "Драйвер установлен. Можно подготовить следующий."
+          : queued.state === "restart" ? "Перезагрузите Windows перед продолжением очереди." : "Очередь остановлена. Проверьте результат установки.",
+          queued.state === "installed" ? "ok" : "warning");
+        if (queued.state !== "review") selectTab(byId("queue-tab"), true);
+      }
     }
     if (noSystemBackup) onNoBackup?.();
     if (refreshMessage) scan(parts(" ", refreshMessage, historySaved ? null : "Историю записать не удалось."),
@@ -1247,20 +1338,25 @@ function errorDetails(error) {
   return typeof error === "string" ? error : typeof error?.message === "string" ? error.message : "";
 }
 
-function resetChecks() {
-  byId("update-count").textContent = "";
+function clearPackagePreview(message = "Здесь появятся INF из пакета") {
   byId("package-count").textContent = "";
   packageReport = null;
   preparedQueueItem = null;
   byId("return-to-queue").hidden = true;
+  packageResults.set([], message);
+  setStatus("package-status", "");
+}
+
+function resetChecks() {
+  byId("update-count").textContent = "";
+  clearPackagePreview();
   windowsCandidates = null;
   windowsSearchPartial = false;
   updateDevice = null;
   showHiddenUpdates = false;
   displayUpdateResults();
-  packageResults.set([], "Здесь появятся INF из пакета");
+  renderQueue();
   setStatus("update-status", "");
-  setStatus("package-status", "");
 }
 
 async function refreshInventory(message = "Сканирование завершено", tone = "ok") {
@@ -1382,10 +1478,12 @@ function searchUpdates(fromQueue = false) {
       await readUpdateRules();
     } catch (error) {
       displayUpdateResults();
+      renderQueue();
       setSearchStatus(parts(" ", summary, "Не удалось прочитать список скрытых.", errorDetails(error)), "warning");
       return;
     }
     displayUpdateResults();
+    renderQueue();
     setSearchStatus(summary, windowsSearchPartial ? "warning" : "ok");
   }, error => {
     if (searchCancelRequested) {
@@ -1428,11 +1526,8 @@ function inspectPackage(url, update, queueItem = null) {
   const request = { url, update, started: false, cancelRequested: false };
   operation(async () => {
     if (queueItem) {
-      packageReport = null;
-      preparedQueueItem = null;
-      byId("package-count").textContent = "";
+      clearPackagePreview("Ожидание проверки пакета");
       byId("return-to-queue").hidden = false;
-      packageResults.set([], "Ожидание проверки пакета");
     }
     pendingPackage = request;
     const status = byId("package-status");
@@ -1556,6 +1651,7 @@ deviceFilter.addEventListener("input", filterDevices);
 problemsOnly.addEventListener("change", filterDevices);
 byId("search-updates").addEventListener("click", () => searchUpdates());
 byId("queue-next").addEventListener("click", prepareNextInQueue);
+byId("queue-check").addEventListener("click", checkQueue);
 byId("queue-cancel-search").addEventListener("click", cancelSearch);
 byId("return-to-queue").addEventListener("click", () => selectTab(byId("queue-tab"), true));
 updateFilter.addEventListener("input", displayUpdateResults);
@@ -1606,5 +1702,4 @@ setStatus("update-status", "Ожидание списка устройств…"
 setStatus("package-status", "Ожидание списка устройств…");
 bindWindowControls();
 loadAppUpdateInfo().catch(() => {});
-renderQueue();
 scan();
