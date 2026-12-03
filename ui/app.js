@@ -11,6 +11,7 @@ const numberFormat = new Intl.NumberFormat("ru");
 const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
 const deviceFilter = byId("filter");
 const updateFilter = byId("update-filter");
+const backupFilter = byId("backup-filter");
 const problemsOnly = byId("problems-only");
 const packageAddress = byId("package-url");
 
@@ -30,6 +31,7 @@ let searchCancelRequested = false;
 let searchFromQueue = false;
 let pendingPackage = null;
 let appDownloadActive = false;
+let backupLibrary = null;
 let preparedQueueItem = null;
 const queueStorage = "driver-update-queue-v1";
 const queueStates = { pending: "Ожидает проверки", installed: "Установлен", restart: "Требуется перезагрузка",
@@ -375,12 +377,7 @@ function appendBackupHistory(parent, device) {
     for (const backup of backups) {
       const item = element("div", "detail-item");
       results.append(item);
-      appendFields(item, [
-        ["Драйвер", parts(" • ", backup.driverVersion, backup.publishedInf)],
-        ["Создана", backupDate(backup.createdAt)],
-        backup.inbox ? ["Источник", "Хранилище Windows"] : ["Файлов", numberFormat.format(backup.fileCount)],
-        ["SHA-256 манифеста", backup.sha256]
-      ]);
+      appendBackupFields(item, backup);
       if (device.isPresent) {
         appendBackupVerification(item, {
           directory: backup.directory, expectedSha256: backup.sha256, instanceId: device.instanceId
@@ -389,6 +386,74 @@ function appendBackupHistory(parent, device) {
     }
   }, error => setBackupStatus(status,
     parts(" ", "Не удалось прочитать список резервных копий.", errorDetails(error)), "error")));
+}
+
+function appendBackupFields(parent, backup) {
+  appendFields(parent, [
+    ["Драйвер", parts(" • ", backup.driverVersion, backup.publishedInf)],
+    ["Создана", backupDate(backup.createdAt)],
+    backup.inbox ? ["Источник", "Хранилище Windows"] : ["Файлов", numberFormat.format(backup.fileCount)],
+    ["SHA-256 манифеста", backup.sha256]
+  ]);
+}
+
+function backupDevice(backup) {
+  return devices.find(device => device.instanceId.toUpperCase() === backup.instanceId.toUpperCase());
+}
+
+const backupResults = resultList("backup", backup => {
+  const device = backupDevice(backup);
+  return {
+    title: deviceName(device?.name) || "Устройство вне списка",
+    subtitle: parts(" • ", backup.publishedInf, backup.driverVersion, backupDate(backup.createdAt)),
+    icon: "\uE8B7",
+    badge: device?.isPresent ? "" : "Не подключено"
+  };
+}, backup => {
+  const details = byId("backup-details");
+  details.replaceChildren();
+  details.scrollTop = 0;
+  if (!backup) {
+    details.append(element("p", "empty", "Выберите резервную копию"));
+    return;
+  }
+  const device = backupDevice(backup);
+  details.append(element("h3", "detail-title", deviceName(device?.name) || "Устройство вне списка"));
+  appendBackupFields(details, backup);
+  appendFields(details, [["Экземпляр устройства", backup.instanceId]]);
+  if (!device?.isPresent) {
+    details.append(element("p", "status", inventory
+      ? "Подключите устройство и обновите список устройств, чтобы проверить совместимость."
+      : "Обновите список устройств, чтобы проверить наличие нужного устройства."));
+    return;
+  }
+  const verification = element("div", "");
+  details.append(verification);
+  appendBackupVerification(verification, {
+    directory: backup.directory, expectedSha256: backup.sha256, instanceId: backup.instanceId
+  }, () => verification.isConnected, device, undefined, backup.inbox);
+});
+
+function filterBackupLibrary() {
+  const query = backupFilter.value.trim().toLocaleLowerCase("ru");
+  const visible = (backupLibrary ?? []).filter(backup => {
+    if (!query) return true;
+    const name = backupDevice(backup)?.name;
+    return [name, deviceName(name), backup.instanceId, backup.publishedInf, backup.driverVersion]
+      .some(value => value?.toLocaleLowerCase("ru").includes(query));
+  });
+  byId("backup-count").textContent = backupLibrary ? numberFormat.format(visible.length) : "";
+  backupResults.set(visible, backupLibrary?.length ? "По запросу ничего не найдено."
+    : backupLibrary ? "Резервных копий пока нет." : "Здесь появятся сохранённые копии.");
+}
+
+function loadBackupLibrary() {
+  return operation(async () => {
+    setStatus("library-status", "Чтение сохранённых копий…", "busy");
+    backupLibrary = await invoke("list_driver_backups", { instanceId: null });
+    filterBackupLibrary();
+    setStatus("library-status", "");
+  }, error => setStatus("library-status", parts(" ", "Не удалось прочитать список копий.", errorDetails(error)), "error"));
 }
 
 function appendDriverHistory(parent, instanceId) {
@@ -1075,6 +1140,8 @@ function appendDriverBackup(controls, args, missingBackup, eligible, inbox) {
     if (!isCurrent()) return;
     setBackupStatus(status, inbox ? "Сохранение записи о встроенном драйвере…" : "Создание резервной копии…", "busy");
     const backup = await invoke("create_driver_backup", args);
+    backupLibrary = null;
+    filterBackupLibrary();
     showBackup(backup, inbox ? "Запись для отката сохранена." : "Резервная копия сохранена.");
   }, error => {
     if (isCurrent()) setBackupStatus(status,
@@ -1300,6 +1367,8 @@ function updateActions() {
   byId("search-updates").disabled = busy;
   byId("check-app-update").disabled = busy || appDownloadActive;
   byId("open-device-profile").disabled = busy;
+  byId("refresh-backups").disabled = busy;
+  backupFilter.disabled = busy || !backupLibrary;
   byId("clear-update-device").disabled = busy;
   updateDeviceAction();
   updateQueueActions();
@@ -1311,6 +1380,7 @@ function updateActions() {
   for (const button of byId("device-details").querySelectorAll("[data-driver-action]")) {
     button.disabled = busy;
   }
+  for (const button of byId("backup-details").querySelectorAll("[data-driver-action]")) button.disabled = busy;
   for (const control of byId("update-details").querySelectorAll("[data-update-action]")) {
     control.disabled = busy;
   }
@@ -1375,6 +1445,7 @@ async function refreshInventory(message = "Сканирование заверш
     time.textContent = "Сканирование " + timeFormat.format(date);
   }
   filterDevices();
+  filterBackupLibrary();
   resetChecks();
   setStatus("inventory-status", message, tone);
 }
@@ -1602,6 +1673,7 @@ function selectTab(tab, focus = false) {
     byId(other.getAttribute("aria-controls")).hidden = !active;
   }
   if (focus) tab.focus();
+  if (tab.id === "backups-tab" && !backupLibrary && !busy) loadBackupLibrary();
 }
 
 function bindWindowControls() {
@@ -1652,6 +1724,8 @@ problemsOnly.addEventListener("change", filterDevices);
 byId("search-updates").addEventListener("click", () => searchUpdates());
 byId("queue-next").addEventListener("click", prepareNextInQueue);
 byId("queue-check").addEventListener("click", checkQueue);
+byId("refresh-backups").addEventListener("click", loadBackupLibrary);
+backupFilter.addEventListener("input", filterBackupLibrary);
 byId("queue-cancel-search").addEventListener("click", cancelSearch);
 byId("return-to-queue").addEventListener("click", () => selectTab(byId("queue-tab"), true));
 updateFilter.addEventListener("input", displayUpdateResults);
@@ -1697,6 +1771,7 @@ document.addEventListener("keydown", event => {
 });
 
 deviceResults.set([], "Ожидание сканирования…");
+filterBackupLibrary();
 resetChecks();
 setStatus("update-status", "Ожидание списка устройств…");
 setStatus("package-status", "Ожидание списка устройств…");

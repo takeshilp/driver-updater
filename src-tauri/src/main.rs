@@ -602,10 +602,10 @@ async fn create_driver_backup(
 #[tauri::command]
 async fn list_driver_backups(
     state: State<'_, AppState>,
-    instance_id: String,
+    instance_id: Option<String>,
 ) -> AppResult<Vec<installation::DriverBackup>> {
     let work = state.work.clone();
-    blocking(move || installation::list_backups(&work, &instance_id)).await
+    blocking(move || installation::list_backups(&work, instance_id.as_deref())).await
 }
 
 #[tauri::command]

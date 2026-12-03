@@ -212,6 +212,7 @@ fn oem_source(published_name: &str) -> Option<PathBuf> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriverBackup {
+    instance_id: String,
     directory: String,
     published_inf: String,
     driver_version: String,
@@ -333,6 +334,7 @@ pub fn backup_current(
     let destination = root.join(format!("backup-{id}"));
     std::fs::rename(staging.path(), &destination).map_err(backup_io)?;
     Ok(DriverBackup {
+        instance_id: device.instance_id.clone(),
         directory: destination.display().to_string(),
         published_inf: expected_inf.to_owned(),
         driver_version: expected_version.to_owned(),
@@ -462,7 +464,7 @@ fn backup_root(work: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
-pub fn list_backups(work: &Path, instance_id: &str) -> Result<Vec<DriverBackup>, String> {
+pub fn list_backups(work: &Path, instance_id: Option<&str>) -> Result<Vec<DriverBackup>, String> {
     let Some(root) = backup_root(work)? else {
         return Ok(Vec::new());
     };
@@ -475,7 +477,7 @@ pub fn list_backups(work: &Path, instance_id: &str) -> Result<Vec<DriverBackup>,
         let Ok((manifest, _)) = read_backup_manifest(&directory) else {
             continue;
         };
-        if !manifest.instance_id.eq_ignore_ascii_case(instance_id) {
+        if instance_id.is_some_and(|id| !manifest.instance_id.eq_ignore_ascii_case(id)) {
             continue;
         }
         let sha256 = if matches!(manifest.schema_version, 2 | 3) {
@@ -484,6 +486,7 @@ pub fn list_backups(work: &Path, instance_id: &str) -> Result<Vec<DriverBackup>,
             None
         };
         backups.push(DriverBackup {
+            instance_id: manifest.instance_id,
             directory: directory.display().to_string(),
             published_inf: manifest.published_inf,
             driver_version: manifest.driver_version,
@@ -885,16 +888,19 @@ DriverVer=01/02/2025,12.34.56.78
                     assert_eq!(checked.file_count, saved.file_count);
                     assert!(checked.original_hash_checked);
                     let listed =
-                        list_backups(work.path(), &device.instance_id.to_ascii_lowercase())
+                        list_backups(work.path(), Some(&device.instance_id.to_ascii_lowercase()))
                             .unwrap();
                     assert_eq!(listed.len(), 1);
                     assert_eq!(listed[0].sha256.as_deref(), Some(sha256));
                     assert_eq!(listed[0].driver_version, version.as_str());
                     assert!(
-                        list_backups(work.path(), "ANOTHER-DEVICE")
+                        list_backups(work.path(), Some("ANOTHER-DEVICE"))
                             .unwrap()
                             .is_empty()
                     );
+                    let library = list_backups(work.path(), None).unwrap();
+                    assert_eq!(library.len(), 1);
+                    assert_eq!(library[0].instance_id, device.instance_id);
                     let checksum = path.join("manifest.sha256");
                     std::fs::remove_file(&checksum).unwrap();
                     assert!(verify_backup(work.path(), &path, None, &device.instance_id).is_err());
@@ -977,7 +983,7 @@ DriverVer=01/02/2025,12.34.56.78
                     assert!(verify_backup(work.path(), &path, None, &device.instance_id).is_err());
                     std::fs::remove_file(&checksum).unwrap();
                     assert!(
-                        list_backups(work.path(), &device.instance_id).unwrap()[0]
+                        list_backups(work.path(), Some(&device.instance_id)).unwrap()[0]
                             .sha256
                             .is_none()
                     );
