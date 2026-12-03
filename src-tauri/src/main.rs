@@ -914,7 +914,7 @@ fn main() {
                 .title("Драйверы Windows")
                 .inner_size(1180.0, 800.0)
                 .min_inner_size(780.0, 560.0)
-                .background_color(tauri::window::Color(17, 17, 19, 255))
+                .background_color(tauri::window::Color(17, 22, 25, 255))
                 .decorations(false)
                 .data_directory(webview_data)
                 .center()

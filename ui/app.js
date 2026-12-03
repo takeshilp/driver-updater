@@ -59,6 +59,25 @@ const iconByClass = {
   AUDIOENDPOINT: "\uE8D6", DISKDRIVE: "\uEDA2", VOLUME: "\uEDA2",
   KEYBOARD: "\uE765", MOUSE: "\uE962", BLUETOOTH: "\uE702", USB: "\uE88E", USBDEVICE: "\uE88E"
 };
+const driverTypes = {
+  __proto__: null,
+  display: "Драйвер графики", net: "Сетевой драйвер", media: "Звуковой драйвер",
+  audioendpoint: "Звуковой драйвер", bluetooth: "Драйвер Bluetooth", usb: "Драйвер USB",
+  usbdevice: "Драйвер USB", hidclass: "Драйвер устройства ввода", keyboard: "Драйвер клавиатуры",
+  mouse: "Драйвер мыши", system: "Системный драйвер", softwarecomponent: "Компонент драйвера",
+  extension: "Расширение драйвера", monitor: "Драйвер монитора", camera: "Драйвер камеры",
+  image: "Драйвер камеры или сканера", printer: "Драйвер принтера", printqueue: "Драйвер принтера",
+  hdc: "Драйвер контроллера дисков", scsiadapter: "Драйвер контроллера дисков", diskdrive: "Драйвер накопителя"
+};
+const genericDeviceNames = {
+  __proto__: null,
+  "high definition audio device": "Аудиоустройство HD Audio",
+  "generic usb hub": "USB-концентратор",
+  "generic superspeed usb hub": "Концентратор USB SuperSpeed",
+  "microsoft basic display adapter": "Базовый видеоадаптер Microsoft",
+  "hid-compliant mouse": "HID-мышь",
+  "hid keyboard device": "HID-клавиатура"
+};
 const matchReasons = {
   hardwareid: "Точное совпадение по ИД оборудования",
   hardware: "Точное совпадение по ИД оборудования",
@@ -118,6 +137,40 @@ function dateOnly(value) {
 
 function keyOf(value) {
   return String(value ?? "").toLowerCase().replaceAll(/[^a-z]/g, "");
+}
+
+function shortName(value) {
+  return String(value ?? "").replace(/\((?:r|tm)\)|[®™]/gi, "").replace(/\s+/gu, " ").trim();
+}
+
+function deviceName(value) {
+  const name = shortName(value);
+  return genericDeviceNames[name.toLowerCase()] ?? name;
+}
+
+function commonDeviceName(names) {
+  const unique = new Set(names.map(deviceName).filter(Boolean));
+  return unique.size === 1 ? unique.values().next().value : "";
+}
+
+function updateLabel(candidate) {
+  const source = shortName(candidate.title);
+  const [publisher, category, suffix] = source.split(/\s+[-–—]\s+/u);
+  const listedType = driverTypes[keyOf(category)];
+  const type = driverTypes[keyOf(candidate.driverClass)] ?? listedType;
+  const listedVersion = /^\d+(?:\.\d+){2,3}$/.test(suffix ?? "") ? suffix : "";
+  return {
+    title: commonDeviceName((candidate.matches ?? []).map(match => match.deviceName)) || type
+      || (listedVersion ? category : source) || "Драйвер устройства",
+    subtitle: parts(" • ", shortName(candidate.provider) || (listedType || listedVersion ? publisher : ""),
+      candidate.version?.trim() || listedVersion || dateOnly(candidate.date)),
+    icon: iconByClass[String(candidate.driverClass || category || "").toUpperCase()] || "\uE777",
+    listedVersion
+  };
+}
+
+function packageLabel(driver) {
+  return commonDeviceName((driver.candidates ?? []).map(candidate => candidate.name)) || "Пакет драйвера";
 }
 
 function setStatus(id, text, tone = "") {
@@ -234,8 +287,8 @@ function deviceStatus(device) {
 }
 
 const deviceResults = resultList("device", device => ({
-  title: device.name,
-  subtitle: parts(" • ", device.className, device.driverVersion),
+  title: deviceName(device.name),
+  subtitle: parts(" • ", driverTypes[keyOf(device.className)] ?? device.className, device.driverVersion),
   icon: iconByClass[device.className?.toUpperCase()] || "\uE950",
   badge: deviceStatus(device),
   warning: device.isPresent && device.problemCode > 0
@@ -253,7 +306,7 @@ const deviceResults = resultList("device", device => ({
     details.append(element("p", "empty", "Выберите устройство в списке"));
     return;
   }
-  details.append(element("h3", "detail-title", device.name));
+  details.append(element("h3", "detail-title", deviceName(device.name)));
   appendFields(detailGroup(details, "Драйвер"), [
     ["Поставщик", device.driverProvider], ["Версия", device.driverVersion],
     ["Дата", dateOnly(device.driverDate)], ["Файл INF", device.driverInfPath]
@@ -261,7 +314,8 @@ const deviceResults = resultList("device", device => ({
   appendFields(detailGroup(details, "Устройство"), [
     ["Состояние", deviceStatus(device) || (device.problemCode === 0 ? "Подключено" : "Подключено, код состояния недоступен")],
     ["Производитель", device.manufacturer], ["Класс", device.className],
-    ["Служба", device.service], ["GUID класса", device.classGuid]
+    ["Служба", device.service], ["GUID класса", device.classGuid],
+    ...(deviceName(device.name) !== device.name ? [["Название в Windows", device.name]] : [])
   ]);
   appendBackupHistory(details, device);
   if (device.hardwareIds?.some(id => /^(?:PCI\\VEN_|USB\\VID_)/i.test(id))) {
@@ -392,7 +446,7 @@ function filterDevices() {
   const visible = devices.filter(device => {
     if (onlyProblems && !(device.isPresent && device.problemCode > 0)) return false;
     if (!query) return true;
-    const parts = [device.name, device.className, device.manufacturer, device.driverProvider, device.driverVersion,
+    const parts = [device.name, deviceName(device.name), driverTypes[keyOf(device.className)], device.className, device.manufacturer, device.driverProvider, device.driverVersion,
       device.driverInfPath, device.instanceId, device.service, ...(device.hardwareIds ?? []), ...(device.compatibleIds ?? [])];
     return parts.some(value => value?.toLocaleLowerCase("ru").includes(query));
   });
@@ -417,8 +471,7 @@ const securitySeverityLabels = {
 };
 
 const updateResults = resultList("update", candidate => ({
-  title: candidate.title,
-  subtitle: parts(" • ", candidate.provider, candidate.version, candidate.driverClass),
+  ...updateLabel(candidate),
   badge: updateRules.has(candidate.key) ? "Скрыто"
     : candidate.securitySeverity === "critical" ? "Критическое"
     : candidate.isOptional ? "Необязательное" : "",
@@ -431,19 +484,24 @@ const updateResults = resultList("update", candidate => ({
     details.append(element("p", "empty", "Выберите результат проверки"));
     return;
   }
-  details.append(element("h3", "detail-title", candidate.title));
+  const label = updateLabel(candidate);
+  details.append(element("h3", "detail-title", label.title));
   const rule = updateRules.get(candidate.key);
   if (rule) {
     const description = rule.until ? "Отложено до " + backupDate(rule.until) : "Обновление скрыто";
     details.append(element("p", "status", description));
+    if (candidate.title !== label.title) appendFields(details, [["Название в Windows Update", candidate.title]]);
     appendUpdateRuleActions(details, candidate);
     if (candidate.matches?.length) appendMatches(details, candidate.matches);
     return;
   }
   const fields = [
-    ["Источник", "Windows Update"], ["Поставщик", candidate.provider], ["Версия", candidate.version],
-    ["Дата", dateOnly(candidate.date)], ["Класс", candidate.driverClass]
-  ];
+    ["Источник", "Windows Update"],
+    ["Поставщик", candidate.provider],
+    [candidate.version ? "Версия" : "Версия в названии", candidate.version || label.listedVersion],
+    ["Дата", dateOnly(candidate.date)], ["Класс", candidate.driverClass],
+    ["Название в Windows Update", candidate.title]
+  ].filter(([, value]) => value);
   if (typeof candidate.isOptional === "boolean") fields.push(["Необязательное обновление", candidate.isOptional ? "Да" : "Нет"]);
   const autoSelection = updateAutoSelectionLabels[candidate.autoSelection];
   if (autoSelection) fields.push(["Выбор в Windows Update", autoSelection]);
@@ -465,7 +523,7 @@ function displayUpdateResults() {
   const query = updateFilter.value.trim().toLocaleLowerCase("ru");
   const matchesQuery = value => value?.toLocaleLowerCase("ru").includes(query);
   const visible = query ? eligible.filter(candidate =>
-    [candidate.title, candidate.provider, candidate.driverClass].some(matchesQuery)
+    [updateLabel(candidate).title, candidate.title, candidate.provider, candidate.driverClass].some(matchesQuery)
     || candidate.matches?.some(match => [match.deviceName, match.hardwareIdentifier, match.instanceId].some(matchesQuery))) : eligible;
   byId("update-count").textContent = showHiddenUpdates || windowsCandidates
     ? numberFormat.format(visible.length) + (visible.length < eligible.length ? " из " + numberFormat.format(eligible.length) : "")
@@ -481,7 +539,7 @@ function displayUpdateResults() {
   toggle.setAttribute("aria-pressed", String(showHiddenUpdates));
   toggle.textContent = showHiddenUpdates ? "Вернуться к результатам" : "Показать скрытые";
   byId("update-device-context").hidden = !updateDevice;
-  byId("update-device-name").textContent = updateDevice?.name ?? "";
+  byId("update-device-name").textContent = deviceName(updateDevice?.name);
   updateDeviceAction();
   updateResults.set(visible, message);
 }
@@ -896,9 +954,11 @@ function appendDriverChangeAction(parent, args, command, onNoBackup) {
 }
 
 const packageResults = resultList("package", driver => ({
-  title: driver.infPath,
-  subtitle: parts(" • ", "Сверено " + verifiedCounts(driver),
-    driver.issues?.length ? "Замечаний " + numberFormat.format(driver.issues.length) : "")
+  title: packageLabel(driver),
+  subtitle: parts(" • ", driver.infPath, shortName(driver.driverProvider), driver.driverVersion),
+  icon: "\uE8B7",
+  badge: driver.issues?.length ? "Замечания" : "",
+  warning: Boolean(driver.issues?.length)
 }), driver => {
   const details = byId("package-details");
   planControls = null;
@@ -908,9 +968,10 @@ const packageResults = resultList("package", driver => ({
     details.append(element("p", "empty", "Выберите INF, ZIP или CAB для проверки"));
     return;
   }
-  details.append(element("h3", "detail-title", driver?.infPath || packageReport.name));
+  details.append(element("h3", "detail-title", driver ? packageLabel(driver) : packageReport.name));
   if (driver) {
     appendFields(details, [
+      ["Файл INF", driver.infPath], ["Поставщик", driver.driverProvider], ["Версия", driver.driverVersion],
       ["Каталог CAT", driver.catalogName || "Не указан"],
       ["Сверено файлов с каталогом", verifiedCounts(driver)],
       ["Проверка содержимого", driver.filesVerified ? "Файлы подтверждены каталогом" : "Файлы подтверждены не полностью"]

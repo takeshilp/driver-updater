@@ -20,22 +20,21 @@
     </div>
   </header>
   <main class="app">
-    <header class="header">
-      <div>
-        <h1>Драйверы Windows</h1>
-        <p>Устройства и установленные драйверы</p>
-      </div>
-      <div class="actions">
-        <button id="export-report" class="button" type="button" disabled title="Сохранить отчёт в JSON (Ctrl+Shift+S)">Экспорт отчёта</button>
-        <button id="scan" class="button" type="button" title="Обновить список устройств (F5)">Обновить устройства</button>
-        <button id="search-updates" class="button primary" type="button">Проверить обновления</button>
-      </div>
-    </header>
+    <section class="overview card" aria-labelledby="page-title">
+      <header class="header">
+        <h1 id="page-title">Драйверы Windows</h1>
+        <div class="actions">
+          <button id="export-report" class="button" type="button" disabled title="Сохранить отчёт в JSON (Ctrl+Shift+S)">Экспорт отчёта</button>
+          <button id="scan" class="button" type="button" title="Обновить список устройств (F5)">Обновить устройства</button>
+          <button id="search-updates" class="button primary" type="button">Проверить обновления</button>
+        </div>
+      </header>
 
-    <section class="computer card" aria-label="Компьютер и система">
-      <span class="tile" aria-hidden="true">&#xE7F4;</span>
-      <div><span class="label">Компьютер</span><strong id="computer">Определение модели…</strong></div>
-      <div><span class="label">Система</span><strong id="system">Определение версии…</strong></div>
+      <div class="computer" role="group" aria-label="Компьютер и система">
+        <span class="tile" aria-hidden="true">&#xE7F4;</span>
+        <div><span class="label">Компьютер</span><strong id="computer">Определение модели…</strong></div>
+        <div><span class="label">Система</span><strong id="system">Определение версии…</strong></div>
+      </div>
     </section>
 
     <div class="tabs" role="tablist" aria-label="Разделы">
@@ -71,13 +70,12 @@
       <div class="tools">
         <button id="cancel-search" class="button" type="button" hidden>Отменить поиск</button>
         <button id="show-hidden-updates" class="button" type="button" aria-pressed="false" disabled>Показать скрытые</button>
+        <p id="update-status" class="status" role="status">Ожидание списка устройств…</p>
       </div>
       <div id="update-device-context" class="tools" hidden>
         <span id="update-device-name" class="label"></span>
         <button id="clear-update-device" class="button" type="button">Все устройства</button>
       </div>
-      <p class="hint">Проверка обновляет список устройств и ищет драйверы в Windows Update.</p>
-      <p id="update-status" class="status" role="status">Ожидание списка устройств…</p>
       <div class="split">
         <section class="card list-card" aria-labelledby="update-list-title">
           <div class="card-header"><h2 id="update-list-title">Результаты проверки</h2><span id="update-count" class="label"></span></div>
