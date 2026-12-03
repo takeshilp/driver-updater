@@ -41,6 +41,7 @@
       <button type="button" id="devices-tab" role="tab" aria-controls="devices" aria-selected="true">Устройства</button>
       <button type="button" id="updates-tab" role="tab" aria-controls="updates" aria-selected="false" tabindex="-1">Обновления</button>
       <button type="button" id="packages-tab" role="tab" aria-controls="packages" aria-selected="false" tabindex="-1">Пакеты</button>
+      <button type="button" id="queue-tab" role="tab" aria-controls="queue" aria-selected="false" tabindex="-1">Очередь</button>
     </div>
 
     <section id="devices" class="page" role="tabpanel" aria-labelledby="devices-tab">
@@ -107,6 +108,7 @@
         <p id="package-status" class="status" role="status">Ожидание списка устройств…</p>
         <button id="cancel-package" class="button" type="button" hidden>Отменить подготовку</button>
         <button id="open-device-profile" class="button" type="button">Поиск по профилю устройства</button>
+        <button id="return-to-queue" class="button" type="button" hidden>К очереди</button>
       </div>
       <div class="split">
         <section class="card list-card" aria-labelledby="package-list-title">
@@ -119,6 +121,19 @@
           <div id="package-details" class="details" tabindex="0"></div>
         </section>
       </div>
+    </section>
+
+    <section id="queue" class="page" role="tabpanel" aria-labelledby="queue-tab" hidden>
+      <div class="tools">
+        <button id="queue-next" class="button primary" type="button" disabled>Подготовить следующий</button>
+        <button id="queue-cancel-search" class="button" type="button" hidden>Отменить поиск</button>
+        <p id="queue-status" class="status" role="status"></p>
+      </div>
+      <section class="card list-card queue-card" aria-labelledby="queue-title">
+        <div class="card-header"><h2 id="queue-title">План обновления</h2><span id="queue-count" class="label"></span></div>
+        <ol id="queue-list" class="result-list queue-list"></ol>
+        <p id="queue-empty" class="empty">Добавьте драйверы из результатов Windows Update.</p>
+      </section>
     </section>
 
     <footer class="footer">
