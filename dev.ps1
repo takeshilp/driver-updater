@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Build', 'Test', 'Run', 'Check', 'Publish', 'TestBinding', 'TestRestart', 'TestUpgrade')]
+    [ValidateSet('Build', 'Test', 'Run', 'Check', 'Publish', 'TestBinding', 'TestRestart', 'TestUpgrade', 'TestPortable')]
     [string]$Action = 'Build',
     [string]$OemFixture,
     [string]$UpdateFixture,
@@ -24,6 +24,19 @@ $settings = @{
     TEMP = (Join-Path $local 'tmp')
     TMP = (Join-Path $local 'tmp')
 }
+if ($Action -in 'Publish', 'TestPortable') {
+    $version = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src-tauri/tauri.conf.json')) | ConvertFrom-Json).version
+}
+if ($Action -eq 'TestPortable') {
+    $fixture = Join-Path $local "release/$version"
+    foreach ($asset in @("DriverUpdater-$version-win-x64.zip", 'updater-win-x64.manifest.json', 'updater-win-x64.manifest.sig')) {
+        if (!(Test-Path -LiteralPath (Join-Path $fixture $asset) -PathType Leaf)) {
+            throw "Signed release asset missing: $asset. Build the local release with dev.ps1 Publish."
+        }
+    }
+    $settings.DRIVERUPDATER_RUST_WORKDIR = ''
+    $settings.DRIVERUPDATER_RELEASE_FIXTURE = $fixture
+}
 $previous = @{}
 foreach ($name in $settings.Keys) {
     $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -37,6 +50,9 @@ try {
     switch ($Action) {
         'Build' { cargo build --locked --manifest-path $manifest }
         'Test' { cargo test --locked --manifest-path $manifest }
+        'TestPortable' {
+            cargo test --locked --manifest-path $manifest activates_a_signed_portable_release_only_after_startup -- --ignored --nocapture
+        }
         'TestUpgrade' {
             & (Join-Path $PSScriptRoot 'tests/Invoke-UpgradeSmoke.ps1') -LocalState $local -FromVersion $FromVersion -ToVersion $ToVersion
             return
@@ -65,7 +81,6 @@ try {
         'Publish' {
             cargo build --locked --release --features tauri/custom-protocol --manifest-path $manifest
             if ($LASTEXITCODE -ne 0) { throw 'Rust release build failed.' }
-            $version = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src-tauri/tauri.conf.json')) | ConvertFrom-Json).version
             $binary = Join-Path $settings.CARGO_TARGET_DIR 'release/driver-updater.exe'
             & (Join-Path $PSScriptRoot 'release.ps1') -RustBinary $binary -Version $version -LocalState $local
         }
