@@ -21,9 +21,38 @@ struct AppState {
     view: Mutex<CheckedView>,
     work: PathBuf,
     portable_root: Option<PathBuf>,
-    update_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    update_cancel: Mutex<Option<ActiveSearch>>,
     package_cancel: Mutex<Option<Arc<AtomicBool>>>,
     change_in_progress: Arc<AtomicBool>,
+}
+
+type SearchResult = AppResult<Arc<updates::WindowsUpdateResult>>;
+
+struct ActiveSearch {
+    token: Arc<AtomicBool>,
+    result: tauri::async_runtime::Sender<SearchResult>,
+}
+
+impl ActiveSearch {
+    fn cancel(&self) {
+        self.token.store(true, Ordering::Release);
+        let _ = self
+            .result
+            .try_send(Err("Поиск обновлений отменён.".into()));
+    }
+}
+
+#[test]
+fn search_cancel_answers_before_native_cleanup() {
+    let token = Arc::new(AtomicBool::new(false));
+    let (result, mut receive) = tauri::async_runtime::channel(1);
+    let search = ActiveSearch {
+        token: token.clone(),
+        result,
+    };
+    search.cancel();
+    assert!(matches!(receive.try_recv(), Ok(Err(_))));
+    assert!(token.load(Ordering::Acquire));
 }
 
 struct ChangeGuard(Arc<AtomicBool>);
@@ -123,56 +152,72 @@ async fn save_report(state: State<'_, AppState>) -> AppResult<Option<String>> {
 }
 
 #[tauri::command]
-async fn search_updates(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> AppResult<Arc<updates::WindowsUpdateResult>> {
+async fn search_updates(app: tauri::AppHandle, state: State<'_, AppState>) -> SearchResult {
     let snapshot = state.snapshot()?;
     let token = Arc::new(AtomicBool::new(false));
+    let (result, mut receive) = tauri::async_runtime::channel(1);
     {
         let mut active = state
             .update_cancel
             .lock()
             .map_err(|error| error.to_string())?;
         if active.is_some() {
-            return Err("Поиск обновлений уже выполняется.".into());
+            return Err("Windows Update ещё выполняет или завершает предыдущий поиск.".into());
         }
-        *active = Some(token.clone());
+        *active = Some(ActiveSearch {
+            token: token.clone(),
+            result,
+        });
     }
     let _ = app.emit("update-search-started", ());
-    let checked_snapshot = snapshot.clone();
     let worker_token = token.clone();
-    let result = blocking(move || updates::search_cancellable(&snapshot, &worker_token)).await;
-    let mut active = state
-        .update_cancel
-        .lock()
-        .map_err(|error| error.to_string())?;
-    *active = None;
-    if token.load(Ordering::Relaxed) {
-        return Err("Поиск обновлений отменён.".into());
+    tauri::async_runtime::spawn(async move {
+        let checked_snapshot = snapshot.clone();
+        let cancelled = worker_token.clone();
+        let found = blocking(move || updates::search_cancellable(&snapshot, &cancelled)).await;
+        let state = app.state::<AppState>();
+        let mut active = state
+            .update_cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(search) = active.take() {
+            if !worker_token.load(Ordering::Acquire) {
+                let result = found.and_then(|result| {
+                    let mut view = state.view.lock().map_err(|error| error.to_string())?;
+                    if !view
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &checked_snapshot))
+                    {
+                        return Err("Список устройств изменился. Запустите поиск повторно.".into());
+                    }
+                    let result = Arc::new(result);
+                    view.updates = Some(result.clone());
+                    Ok(result)
+                });
+                let _ = search.result.try_send(result);
+            }
+        }
+    });
+    match tokio::time::timeout(updates::SEARCH_TIMEOUT, receive.recv()).await {
+        Ok(Some(result)) => result,
+        Ok(None) => Err("Поиск Windows Update завершился без результата.".into()),
+        Err(_) => {
+            token.store(true, Ordering::Release);
+            Err("Истекло время ожидания Windows Update.".into())
+        }
     }
-    let result = Arc::new(result?);
-    let mut view = state.view.lock().map_err(|error| error.to_string())?;
-    if !view
-        .snapshot
-        .as_ref()
-        .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &checked_snapshot))
-    {
-        return Err("Список устройств изменился. Запустите поиск повторно.".into());
-    }
-    view.updates = Some(result.clone());
-    Ok(result)
 }
 
 #[tauri::command]
 fn cancel_search(state: State<'_, AppState>) -> AppResult<bool> {
-    if let Some(token) = state
+    if let Some(search) = state
         .update_cancel
         .lock()
         .map_err(|error| error.to_string())?
         .as_ref()
     {
-        token.store(true, Ordering::Relaxed);
+        search.cancel();
         return Ok(true);
     }
     Ok(false)
@@ -653,6 +698,7 @@ async fn restore_driver_backup(
             return Err("Для восстановления нужна сохранённая контрольная сумма.".into());
         }
         let request = installation::restore_process::RestoreRequest {
+            history_id: None,
             work,
             instance_id,
             current_inf,
@@ -668,6 +714,7 @@ async fn restore_driver_backup(
             installation::history::DriverAction::Restore,
             Some(verified.driver_version),
             Some(verified.expected_driver),
+            None,
         )
     })
     .await
@@ -683,6 +730,7 @@ struct InstallationRequest {
     current_version: String,
     backup_directory: PathBuf,
     backup_sha256: String,
+    operation_id: Option<String>,
 }
 
 #[tauri::command]
@@ -739,6 +787,7 @@ async fn apply_driver_update(
             .clone()
             .ok_or("Версия драйвера неизвестна.")?;
         let request = installation::restore_process::RestoreRequest {
+            history_id: None,
             work,
             instance_id: selection.instance_id,
             current_inf: selection.current_inf,
@@ -754,6 +803,7 @@ async fn apply_driver_update(
             installation::history::DriverAction::Update,
             Some(selected_version),
             Some(expected),
+            selection.operation_id.as_deref(),
         );
         drop(package);
         outcome
@@ -780,6 +830,7 @@ async fn rollback_driver_with_windows(
     blocking(move || {
         let _guard = guard;
         let request = installation::restore_process::RestoreRequest {
+            history_id: None,
             work,
             instance_id,
             current_inf,
@@ -790,6 +841,7 @@ async fn rollback_driver_with_windows(
             request,
             installation::history::DriverAction::SystemRollback,
             None,
+            Some(installation::history::ExpectedDriver::SystemRollback),
             None,
         )
     })
@@ -819,6 +871,11 @@ fn app_update_info(state: State<'_, AppState>) -> AppUpdateInfo {
         version: env!("CARGO_PKG_VERSION"),
         can_update: state.portable_root.is_some(),
     }
+}
+
+#[tauri::command]
+fn notify_app_ready() {
+    self_update::signal_ready();
 }
 
 #[tauri::command]
@@ -867,10 +924,10 @@ fn main() {
         std::process::exit(exit);
     }
     let portable_root = self_update::root();
-    if portable_root
-        .as_deref()
-        .is_some_and(self_update::try_forward)
-    {
+    let update_root = portable_root
+        .clone()
+        .filter(|_| unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() == 0 });
+    if update_root.as_deref().is_some_and(self_update::try_forward) {
         self_update::signal_ready();
         return;
     }
@@ -891,6 +948,7 @@ fn main() {
         .setup(move |app| {
             let executable = std::env::current_exe()?;
             let work = std::env::var_os("DRIVERUPDATER_RUST_WORKDIR")
+                .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
                     portable_root
@@ -905,7 +963,7 @@ fn main() {
             app.manage(AppState {
                 view: Mutex::new(CheckedView::default()),
                 work,
-                portable_root: portable_root.clone(),
+                portable_root: update_root.clone(),
                 update_cancel: Mutex::new(None),
                 package_cancel: Mutex::new(None),
                 change_in_progress,
@@ -920,8 +978,7 @@ fn main() {
                 .center()
                 .build()?;
 
-            self_update::signal_ready();
-            if portable_root.is_some() {
+            if update_root.is_some() {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let _ = check_app_update(handle.clone(), handle.state::<AppState>()).await;
@@ -931,6 +988,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             app_update_info,
+            notify_app_ready,
             check_app_update,
             scan_inventory,
             save_report,

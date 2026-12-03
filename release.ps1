@@ -35,22 +35,32 @@ try {
     & (Join-Path $PSScriptRoot 'migration/New-LegacyCompatiblePayload.ps1') `
         -RustExecutable $RustBinary -OutputDirectory $staging -Version $Version
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $files = [Collections.Generic.SortedDictionary[string,string]]::new([StringComparer]::Ordinal)
+    foreach ($file in (Get-ChildItem -LiteralPath $staging -Recurse -File -Force)) {
+        $files.Add($file.FullName.Substring($staging.Length + 1).Replace('\', '/'), $file.FullName)
+    }
+    $payload = [Text.StringBuilder]::new()
     $zip = [IO.Compression.ZipFile]::Open($partialArchive, [IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($file in (Get-ChildItem -LiteralPath $staging -Recurse -File -Force | Sort-Object FullName)) {
-            $entry = $file.FullName.Substring($staging.Length + 1).Replace('\', '/')
+        foreach ($file in $files.GetEnumerator()) {
+            $hash = (Get-FileHash -LiteralPath $file.Value -Algorithm SHA256).Hash.ToLowerInvariant()
+            [void]$payload.Append("$($file.Key)`n$hash`n")
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $zip, $file.FullName, $entry, [IO.Compression.CompressionLevel]::Optimal)
+                $zip, $file.Value, $file.Key, [IO.Compression.CompressionLevel]::Optimal)
         }
     }
     finally {
         $zip.Dispose()
     }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $payloadHash = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($payload.ToString()))).Replace('-', '') }
+    finally { $sha.Dispose() }
     $details = [ordered]@{
         version = $version
         asset = $archiveName
         sha256 = (Get-FileHash -LiteralPath $partialArchive -Algorithm SHA256).Hash
         size = (Get-Item -LiteralPath $partialArchive).Length
+        payloadSha256 = $payloadHash
     }
     [IO.File]::WriteAllText($partialManifest, ($details | ConvertTo-Json -Compress))
     & $signer dgst -sha256 -sign $key -out $partialSignature $partialManifest

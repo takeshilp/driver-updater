@@ -1,5 +1,4 @@
 use crate::inventory::{Device, InventorySnapshot};
-use chrono::{NaiveDate, NaiveDateTime};
 use serde::Serialize;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,7 +38,7 @@ pub struct DriverCandidate {
     pub title: String,
     pub provider: Option<String>,
     pub version: Option<String>,
-    pub date: Option<NaiveDateTime>,
+    pub date: Option<String>,
     pub driver_class: Option<String>,
     pub is_optional: Option<bool>,
     pub auto_selection: Option<UpdateSelection>,
@@ -84,7 +83,7 @@ pub enum DriverCandidateMatchKind {
 }
 
 const FIRMWARE_GUID: &str = "f2e7dd72-6468-4e36-b6f1-6488f42c1b52";
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(180);
+pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(180);
 const SEARCH_POLL: Duration = Duration::from_millis(150);
 const CRITERIA: &str = "IsInstalled=0 and IsHidden=0 and Type='Driver'";
 const CANCELLED: &str = "Проверка Windows Update отменена.";
@@ -430,7 +429,7 @@ fn optional_text(value: windows::core::Result<BSTR>) -> windows::core::Result<Op
         .filter(|text| !text.trim().is_empty()))
 }
 
-fn update_date(value: f64) -> Option<NaiveDateTime> {
+fn update_date(value: f64) -> Option<String> {
     let mut date = SYSTEMTIME::default();
     if !value.is_finite()
         || unsafe { VariantTimeToSystemTime(value, &mut date) } == 0
@@ -438,13 +437,24 @@ fn update_date(value: f64) -> Option<NaiveDateTime> {
     {
         return None;
     }
-    NaiveDate::from_ymd_opt(date.wYear.into(), date.wMonth.into(), date.wDay.into())?
-        .and_hms_milli_opt(
-            date.wHour.into(),
-            date.wMinute.into(),
-            date.wSecond.into(),
-            date.wMilliseconds.into(),
-        )
+    let date_time = time::Date::from_calendar_date(
+        date.wYear.into(),
+        u8::try_from(date.wMonth).ok()?.try_into().ok()?,
+        u8::try_from(date.wDay).ok()?,
+    )
+    .ok()?
+    .with_hms_milli(
+        u8::try_from(date.wHour).ok()?,
+        u8::try_from(date.wMinute).ok()?,
+        u8::try_from(date.wSecond).ok()?,
+        date.wMilliseconds,
+    )
+    .ok()?;
+    date_time
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]"
+        ))
+        .ok()
 }
 
 fn windows_error(error: windows::core::Error) -> String {

@@ -6,6 +6,7 @@ use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::SetupGetInfDriverStoreLocationW;
 
 #[derive(Serialize)]
@@ -219,7 +220,8 @@ pub struct DriverBackup {
     sha256: Option<String>,
     file_count: usize,
     inbox: bool,
-    created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
 }
 
 pub fn backup_current(
@@ -299,10 +301,10 @@ pub fn backup_current(
         );
     }
 
-    let created_at = chrono::Utc::now();
+    let created_at = OffsetDateTime::now_utc();
     let manifest = serde_json::to_vec_pretty(&serde_json::json!({
         "schemaVersion": if inbox { 3 } else { 2 },
-        "createdAt": created_at,
+        "createdAt": created_at.format(&Rfc3339).map_err(backup_io)?,
         "instanceId": device.instance_id,
         "classGuid": device.class_guid,
         "hardwareIds": device.hardware_ids,
@@ -382,7 +384,8 @@ fn backup_io(error: impl std::fmt::Display) -> String {
 #[serde(rename_all = "camelCase")]
 struct BackupManifest {
     schema_version: u32,
-    created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
     instance_id: String,
     class_guid: String,
     hardware_ids: Vec<String>,

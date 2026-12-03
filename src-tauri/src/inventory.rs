@@ -1,10 +1,10 @@
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows_sys::Win32::Devices::Properties::*;
 use windows_sys::Win32::Foundation::*;
@@ -19,7 +19,8 @@ use windows_sys::core::{GUID, w};
 pub struct InventorySnapshot {
     pub computer: ComputerProfile,
     pub devices: Vec<Device>,
-    pub captured_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub captured_at: OffsetDateTime,
 }
 
 #[derive(Serialize)]
@@ -42,7 +43,8 @@ pub struct Device {
     pub manufacturer: Option<String>,
     pub driver_provider: Option<String>,
     pub driver_version: Option<String>,
-    pub driver_date: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub driver_date: Option<OffsetDateTime>,
     pub driver_inf_path: Option<String>,
     pub hardware_ids: Vec<String>,
     pub compatible_ids: Vec<String>,
@@ -131,7 +133,7 @@ fn scan_inventory() -> io::Result<InventorySnapshot> {
     Ok(InventorySnapshot {
         computer,
         devices,
-        captured_at: Utc::now(),
+        captured_at: OffsetDateTime::now_utc(),
     })
 }
 
@@ -223,7 +225,7 @@ impl DeviceProperties<'_> {
             .map(u32::from_le_bytes))
     }
 
-    fn file_time(&self, key: &DEVPROPKEY) -> io::Result<Option<DateTime<Utc>>> {
+    fn file_time(&self, key: &DEVPROPKEY) -> io::Result<Option<OffsetDateTime>> {
         const TICKS_PER_SECOND: i64 = 10_000_000;
         const UNIX_EPOCH: i64 = 11_644_473_600;
         Ok(self
@@ -232,10 +234,11 @@ impl DeviceProperties<'_> {
             .map(i64::from_le_bytes)
             .filter(|&ticks| (1..=2_650_467_743_999_999_999).contains(&ticks))
             .and_then(|ticks| {
-                DateTime::from_timestamp(
-                    ticks / TICKS_PER_SECOND - UNIX_EPOCH,
-                    (ticks % TICKS_PER_SECOND) as u32 * 100,
+                OffsetDateTime::from_unix_timestamp_nanos(
+                    (i128::from(ticks) - i128::from(UNIX_EPOCH) * i128::from(TICKS_PER_SECOND))
+                        * 100,
                 )
+                .ok()
             }))
     }
 
@@ -418,7 +421,7 @@ fn report_content(
 
     json!({
         "schemaVersion": 1,
-        "capturedAt": snapshot.captured_at,
+        "capturedAt": snapshot.captured_at.format(&Rfc3339).ok(),
         "computer": {
             "windowsVersion": snapshot.computer.windows_version,
             "architecture": snapshot.computer.architecture,
@@ -545,7 +548,7 @@ mod tests {
         let path = dir.path().join("inventory.json");
         std::fs::write(&path, "previous report").unwrap();
         let snapshot = InventorySnapshot {
-            captured_at: Utc::now(),
+            captured_at: OffsetDateTime::now_utc(),
             computer: ComputerProfile {
                 manufacturer: Some("PRIVATE-OEM".into()),
                 model: Some("PRIVATE-MODEL".into()),

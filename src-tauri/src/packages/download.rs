@@ -31,6 +31,9 @@ const VENDOR_HOSTS: &[&str] = &[
     "dlcdnet.asus.com",
     "dlcdnets.asus.com",
 ];
+const RETAINED_BYTES: u64 = MAX_PACKAGE;
+const RETAINED_KEYS: usize = 7;
+const RETAINED_AGE: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Serialize, Deserialize)]
 struct Resume {
@@ -53,13 +56,11 @@ pub(super) fn download_and_inspect(
     }
 
     let work = work_directory(work)?;
-    let cache = work.join("downloads");
-    fs::create_dir_all(&cache).map_err(error)?;
-    checked_metadata(&cache)?;
+    let cache = work_directory(&work.join("downloads-v2"))?;
     let key = resource_key(&url);
     let part_path = cache.join(format!("{key}.part"));
     let metadata_path = cache.join(format!("{key}.resume"));
-    let lock_path = cache.join(format!("{key}.lock"));
+    let lock_path = cache.join("cache.lock");
     checked_metadata(&lock_path)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -74,6 +75,32 @@ pub(super) fn download_and_inspect(
             Ok(()) => break,
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(150)),
             Err(TryLockError::Error(err)) => return Err(error(err)),
+        }
+    }
+
+    prune_cache(&cache, &key)?;
+    let retain = windows_update_package(url.as_str()).is_some();
+    let name = url
+        .path_segments()
+        .and_then(|mut segments| segments.next_back())
+        .filter(|name| !name.is_empty());
+    if retain {
+        for kind in ["zip", "cab"] {
+            let complete = cache.join(format!("{key}.{kind}"));
+            if let Some(metadata) = checked_metadata(&complete)? {
+                if fresh(&metadata) && metadata.len() <= MAX_PACKAGE {
+                    if let Ok(mut report) = inspect_cancellable(&complete, &work, snapshot, cancel)
+                        && verified(&report)
+                    {
+                        if let Some(name) = name {
+                            report.name = name.to_owned();
+                        }
+                        return Ok(report);
+                    }
+                    check_cancel(cancel)?;
+                }
+                remove_metadata(&complete)?;
+            }
         }
     }
 
@@ -110,24 +137,95 @@ pub(super) fn download_and_inspect(
         return Err("The download is not a ZIP or CAB archive".into());
     };
     drop(part);
-    let downloaded = tempfile::Builder::new()
-        .prefix("download-")
-        .tempdir_in(&cache)
-        .map_err(error)?;
-    let complete = downloaded.path().join(format!("package.{kind}"));
+    let complete = cache.join(format!("{key}.{kind}"));
+    checked_metadata(&complete)?;
+    remove_metadata(&complete)?;
     remove_metadata(&metadata_path)?;
     fs::rename(part_path, &complete).map_err(error)?;
-    drop(lock);
 
-    let mut report = inspect_cancellable(&complete, &work, snapshot, cancel)?;
-    if let Some(name) = url
-        .path_segments()
-        .and_then(|mut path| path.next_back())
-        .filter(|s| !s.is_empty())
-    {
+    let report = inspect_cancellable(&complete, &work, snapshot, cancel);
+    if !retain || !report.as_ref().is_ok_and(verified) {
+        remove_metadata(&complete)?;
+    }
+    let mut report = report?;
+    if let Some(name) = name {
         report.name = name.to_owned();
     }
     Ok(report)
+}
+
+fn verified(report: &PackageReport) -> bool {
+    report
+        .drivers
+        .iter()
+        .any(|driver| driver.files_verified && driver.issues.is_empty())
+}
+
+fn fresh(metadata: &fs::Metadata) -> bool {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.elapsed().ok())
+        .is_some_and(|age| age < RETAINED_AGE)
+}
+
+fn prune_cache(cache: &Path, current: &str) -> Result<(), String> {
+    let mut groups =
+        std::collections::BTreeMap::<String, Vec<(std::path::PathBuf, fs::Metadata)>>::new();
+    for entry in fs::read_dir(cache).map_err(error)? {
+        let path = entry.map_err(error)?.path();
+        let Some((key, extension)) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.split_once('.'))
+        else {
+            continue;
+        };
+        if key.len() != 64
+            || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !matches!(extension, "part" | "resume" | "zip" | "cab")
+        {
+            continue;
+        }
+        let Some(metadata) = checked_metadata(&path)? else {
+            continue;
+        };
+        if !metadata.is_file() {
+            return Err("Invalid driver download cache file".into());
+        }
+        if !fresh(&metadata) || metadata.len() > MAX_PACKAGE {
+            remove_metadata(&path)?;
+        } else if key != current {
+            groups
+                .entry(key.to_owned())
+                .or_default()
+                .push((path, metadata));
+        }
+    }
+    let mut groups: Vec<_> = groups.into_values().collect();
+    groups.sort_by_cached_key(|files| {
+        std::cmp::Reverse(
+            files
+                .iter()
+                .filter_map(|(_, metadata)| metadata.modified().ok())
+                .max(),
+        )
+    });
+    let mut retained = 0;
+    for (index, files) in groups.into_iter().enumerate() {
+        let bytes = files
+            .iter()
+            .map(|(_, metadata)| metadata.len())
+            .sum::<u64>();
+        if index < RETAINED_KEYS && bytes <= RETAINED_BYTES - retained {
+            retained += bytes;
+        } else {
+            for (file, _) in files {
+                remove_metadata(&file)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn fill(
@@ -440,5 +538,20 @@ mod tests {
         assert_eq!(content_range("bytes 5-9/*"), None);
         assert!(strong_etag("\"strong\""));
         assert!(!strong_etag("W/\"weak\""));
+    }
+
+    #[test]
+    fn download_cache_keeps_only_the_current_and_recent_packages() {
+        let cache = tempfile::tempdir().unwrap();
+        let current = format!("{:064x}", 0);
+        for id in 0..=RETAINED_KEYS + 3 {
+            fs::write(cache.path().join(format!("{id:064x}.cab")), [1]).unwrap();
+        }
+        prune_cache(cache.path(), &current).unwrap();
+        assert!(cache.path().join(format!("{current}.cab")).is_file());
+        assert_eq!(
+            fs::read_dir(cache.path()).unwrap().count(),
+            RETAINED_KEYS + 1
+        );
     }
 }

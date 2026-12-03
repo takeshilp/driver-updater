@@ -222,6 +222,7 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     use super::restore_process::{DriverRequest, RestoreOutcome, RestoreRequest};
     let executable = Path::new(r"C:\BindingTest\driver-updater.exe");
     let request = || RestoreRequest {
+        history_id: None,
         work: work.path().to_owned(),
         instance_id: fixture.id.clone(),
         current_inf: INBOX.to_owned(),
@@ -378,6 +379,7 @@ fn exercise_oem_update(
     );
     let target_version = driver.driver_version.as_deref().unwrap();
     let request = |current: &Binding, update| RestoreRequest {
+        history_id: None,
         work: work.to_owned(),
         instance_id: instance_id.to_owned(),
         current_inf: current.0.clone(),

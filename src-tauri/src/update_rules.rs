@@ -1,9 +1,9 @@
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use time::{Duration, OffsetDateTime};
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -17,11 +17,12 @@ pub(crate) enum RuleAction {
 pub(crate) struct UpdateRule {
     key: String,
     title: String,
-    until: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    until: Option<OffsetDateTime>,
 }
 
 impl UpdateRule {
-    fn active(&self, now: DateTime<Utc>) -> bool {
+    fn active(&self, now: OffsetDateTime) -> bool {
         self.until.is_none_or(|until| until > now)
     }
 }
@@ -70,7 +71,8 @@ pub(crate) fn is_hidden(work: &Path, key: &str) -> Result<bool, String> {
     let Some(root) = root(work)? else {
         return Ok(false);
     };
-    Ok(read(&path(&root, key))?.is_some_and(|rule| rule.key == key && rule.active(Utc::now())))
+    Ok(read(&path(&root, key))?
+        .is_some_and(|rule| rule.key == key && rule.active(OffsetDateTime::now_utc())))
 }
 
 pub(crate) fn list(work: &Path) -> Result<Vec<UpdateRule>, String> {
@@ -78,7 +80,7 @@ pub(crate) fn list(work: &Path) -> Result<Vec<UpdateRule>, String> {
         return Ok(Vec::new());
     };
     let mut rules = Vec::new();
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
     for entry in fs::read_dir(&root).map_err(error)? {
         let file = entry.map_err(error)?.path();
         if file.extension().and_then(|extension| extension.to_str()) != Some("json") {
@@ -108,7 +110,7 @@ pub(crate) fn set(
     crate::packages::checked_metadata(&target)?;
     let until = match action {
         RuleAction::Hide => None,
-        RuleAction::Snooze => Some(Utc::now() + Duration::days(7)),
+        RuleAction::Snooze => Some(OffsetDateTime::now_utc() + Duration::days(7)),
     };
     let title = title.chars().take(500).collect();
     let rule = UpdateRule { key, title, until };
@@ -167,7 +169,7 @@ mod tests {
         )
         .unwrap();
         assert!(snoozed.until.is_some());
-        assert!(!snoozed.active(Utc::now() + Duration::days(8)));
+        assert!(!snoozed.active(OffsetDateTime::now_utc() + Duration::days(8)));
         assert_eq!(list(work.path()).unwrap().len(), 1);
         clear(work.path(), selected).unwrap();
         assert!(!is_hidden(work.path(), selected).unwrap());

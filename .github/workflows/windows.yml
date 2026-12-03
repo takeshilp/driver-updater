@@ -1,0 +1,28 @@
+name: Windows checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - shell: pwsh
+        run: |
+          node --check ui/app.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./dev.ps1 Test
+      - shell: pwsh
+        run: |
+          $env:CARGO_HOME = Join-Path $PWD '.local/cargo'
+          $env:CARGO_TARGET_DIR = Join-Path $PWD '.local/rust-target'
+          cargo build --locked --features tauri/custom-protocol --manifest-path src-tauri/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/queue-webview.mjs

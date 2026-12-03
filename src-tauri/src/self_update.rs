@@ -21,6 +21,9 @@ const REPO: &str = "takeshilp/driver-updater";
 const APP: &str = "driver-updater.exe";
 const MARKER: &str = "portable-release.flag";
 const ACTIVE: &str = "rust-active-version.txt";
+const MANIFEST: &str = "updater-win-x64.manifest.json";
+const SIGNATURE: &str = "updater-win-x64.manifest.sig";
+const FIRST_ATTESTED_VERSION: [u32; 3] = [0, 8, 1];
 const READY: &str = "DRIVERUPDATER_READY_EVENT";
 const EVENT_PREFIX: &str = r"Local\DriverUpdater.UpdateReady.";
 const KEY: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEyb6DnxdBgmhy0kDtPWK/PvgsqskWrl2+mj/eXlFvstQCirdtz47EaAYziF82P2kAjxDMnguGi+7Fb+8qihmEgg==";
@@ -56,6 +59,8 @@ struct Manifest {
     asset: String,
     sha256: String,
     size: u64,
+    #[serde(rename = "payloadSha256")]
+    payload_sha256: Option<String>,
 }
 
 fn version(text: &str) -> Option<[u32; 3]> {
@@ -81,8 +86,7 @@ fn portable_directory(path: &Path) -> bool {
 pub fn root() -> Option<PathBuf> {
     let executable = std::env::current_exe().ok()?;
     let parent = executable.parent()?;
-    if !portable_directory(parent) || unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } != 0
-    {
+    if !portable_directory(parent) {
         return None;
     }
     let ancestor = parent
@@ -144,7 +148,7 @@ fn launch(target: &Path) -> Result<Child> {
         .current_dir(target)
         .env(READY, id)
         .spawn()?;
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + Duration::from_secs(45);
     while Instant::now() < until && child.try_wait()?.is_none() {
         if unsafe { WaitForSingleObject(event.0, 100) } == WAIT_OBJECT_0 {
             return Ok(child);
@@ -169,8 +173,30 @@ pub fn try_forward(root: &Path) -> bool {
     {
         return false;
     }
-    let target = versions.join(name);
-    portable_directory(&target) && launch(&target).is_ok()
+    let target = versions.join(&name);
+    portable_directory(&target)
+        && check_attestation(&target, &name).is_ok()
+        && launch(&target).is_ok()
+}
+
+fn check_attestation(target: &Path, name: &str) -> Result<()> {
+    let read = |file: &str, max: u64| -> Result<Vec<u8>> {
+        let path = target.join(file);
+        if !safe(&path, false) {
+            return Err("Отсутствуют сведения о подписи установленного обновления.".into());
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?.take(max + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max {
+            return Err("Размер метаданных выпуска превышен.".into());
+        }
+        Ok(bytes)
+    };
+    let manifest = verify_manifest(&read(MANIFEST, 8192)?, &read(SIGNATURE, 128)?)?;
+    if manifest.version != name || manifest.payload_sha256.is_none() {
+        return Err("Манифест установленной версии неполный.".into());
+    }
+    verify_payload(target, &manifest)
 }
 
 fn newer_version<'a>(release: &'a Release, current: &str) -> Result<Option<&'a str>> {
@@ -222,7 +248,13 @@ fn latest_release(client: &Client) -> Result<Option<Release>> {
     Ok((!release.draft && !release.prerelease).then_some(release))
 }
 
-fn signed_release(client: &Client, release: &Release, new: &str) -> Result<(Manifest, Url)> {
+struct SignedRelease {
+    manifest: Manifest,
+    bytes: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+fn signed_release(client: &Client, release: &Release, new: &str) -> Result<(SignedRelease, Url)> {
     let asset_url = |name: &str| -> Result<Url> {
         let url = format!(
             "https://github.com/{REPO}/releases/download/{}/{name}",
@@ -239,13 +271,20 @@ fn signed_release(client: &Client, release: &Release, new: &str) -> Result<(Mani
     };
     let archive = format!("DriverUpdater-{new}-win-x64.zip");
     let archive_url = asset_url(&archive)?;
-    let manifest = read_asset(client, asset_url("updater-win-x64.manifest.json")?, 8192)?;
-    let signature = read_asset(client, asset_url("updater-win-x64.manifest.sig")?, 128)?;
-    let manifest = verify_manifest(&manifest, &signature)?;
+    let bytes = read_asset(client, asset_url(MANIFEST)?, 8192)?;
+    let signature = read_asset(client, asset_url(SIGNATURE)?, 128)?;
+    let manifest = verify_manifest(&bytes, &signature)?;
     if manifest.version != new || manifest.asset != archive {
         return Err("Манифест выпуска неполный.".into());
     }
-    Ok((manifest, archive_url))
+    Ok((
+        SignedRelease {
+            manifest,
+            bytes,
+            signature,
+        },
+        archive_url,
+    ))
 }
 
 pub fn check_and_prompt<T>(
@@ -267,8 +306,8 @@ pub fn check_and_prompt<T>(
     let Some(new) = newer_version(&release, env!("CARGO_PKG_VERSION"))? else {
         return Ok(Outcome::Current);
     };
-    let (manifest, archive_url) = signed_release(&client, &release, new)?;
-    let expected_digest = archive_digest(&manifest)?;
+    let (signed, archive_url) = signed_release(&client, &release, new)?;
+    let expected_digest = archive_digest(&signed.manifest)?;
     let Some(guard) = acquire() else {
         return Ok(Outcome::Busy);
     };
@@ -283,7 +322,7 @@ pub fn check_and_prompt<T>(
         return Ok(Outcome::Declined);
     }
     on_approved();
-    install_release(root, &manifest, expected_digest, || {
+    install_release(root, &signed, expected_digest, || {
         Ok(client.get(archive_url).send()?.error_for_status()?)
     })?;
     Ok(Outcome::Restart(guard))
@@ -300,10 +339,11 @@ fn archive_digest(manifest: &Manifest) -> Result<[u8; 32]> {
 
 fn install_release<R: Read>(
     root: &Path,
-    manifest: &Manifest,
+    signed: &SignedRelease,
     expected_digest: [u8; 32],
     open_archive: impl FnOnce() -> Result<R>,
 ) -> Result<Child> {
+    let manifest = &signed.manifest;
     let new = &manifest.version;
     let versions = root.join("versions");
     fs::create_dir_all(&versions)?;
@@ -351,15 +391,43 @@ fn install_release<R: Read>(
     if !portable_directory(&payload) {
         return Err("В архиве нет файлов переносимой версии.".into());
     }
-    let target = versions.join(new);
-    if target.exists() {
-        if !matches_payload(&payload, &target)? {
-            return Err("Каталог новой версии уже существует с другими файлами.".into());
-        }
-    } else {
-        fs::rename(payload, &target)?;
+    for (name, bytes) in [(MANIFEST, &signed.bytes), (SIGNATURE, &signed.signature)] {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(payload.join(name))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
     }
-    let mut child = launch(&target)?;
+    verify_payload(&payload, manifest)?;
+    let target = versions.join(new);
+    let previous = scratch.path().join("previous");
+    let replace_target = if !safe(&target, true) {
+        if fs::symlink_metadata(&target).is_ok() {
+            return Err("Каталог версии недоступен.".into());
+        }
+        true
+    } else {
+        check_attestation(&target, new).is_err() || verify_payload(&target, manifest).is_err()
+    };
+    if replace_target {
+        if target.is_dir() {
+            fs::rename(&target, &previous)?;
+        }
+        if let Err(error) = fs::rename(payload, &target) {
+            restore_previous(scratch, &target, &previous)?;
+            return Err(error.into());
+        }
+    }
+    let mut child = match launch(&target) {
+        Ok(child) => child,
+        Err(error) => {
+            if replace_target {
+                restore_previous(scratch, &target, &previous)?;
+            }
+            return Err(error);
+        }
+    };
     let result = (|| -> Result<()> {
         let mut marker = tempfile::NamedTempFile::new_in(root)?;
         marker.write_all(new.as_bytes())?;
@@ -370,30 +438,96 @@ fn install_release<R: Read>(
     if let Err(error) = result {
         let _ = child.kill();
         let _ = child.wait();
+        if replace_target {
+            restore_previous(scratch, &target, &previous)?;
+        }
         return Err(error);
     }
     Ok(child)
 }
 
-fn matches_payload(expected: &Path, actual: &Path) -> Result<bool> {
-    if !safe(actual, true) {
-        return Ok(false);
+fn restore_previous(scratch: tempfile::TempDir, target: &Path, previous: &Path) -> Result<()> {
+    let restored = (|| -> io::Result<()> {
+        if target.is_dir() {
+            fs::rename(target, scratch.path().join("failed"))?;
+        }
+        if previous.is_dir() {
+            fs::rename(previous, target)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = restored {
+        let saved = scratch.keep();
+        return Err(format!(
+            "Не удалось вернуть предыдущий каталог ({error}). Резервная папка: {}",
+            saved.display()
+        )
+        .into());
     }
-    let files: Vec<_> = fs::read_dir(expected)?.collect::<io::Result<_>>()?;
-    if files.len() != fs::read_dir(actual)?.count() {
-        return Ok(false);
+    Ok(())
+}
+
+fn verify_payload(root: &Path, manifest: &Manifest) -> Result<()> {
+    let Some(expected) = &manifest.payload_sha256 else {
+        return if version(&manifest.version) < Some(FIRST_ATTESTED_VERSION) {
+            Ok(())
+        } else {
+            Err("В манифесте нет контрольной суммы файлов обновления.".into())
+        };
+    };
+    if hex::encode(payload_digest(root)?) != expected.to_ascii_lowercase() {
+        return Err("Файлы версии не прошли проверку SHA-256.".into());
     }
-    for file in files {
-        let current = actual.join(file.file_name());
-        if file.file_type()?.is_dir() {
-            if !matches_payload(&file.path(), &current)? {
-                return Ok(false);
+    Ok(())
+}
+
+fn payload_digest(root: &Path) -> Result<[u8; 32]> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut directories = vec![root.to_owned()];
+    let mut total = 0;
+    let mut count = 0;
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory)? {
+            let path = entry?.path();
+            let relative = path
+                .strip_prefix(root)?
+                .to_str()
+                .ok_or("Недопустимый путь версии.")?
+                .replace('\\', "/");
+            let metadata = fs::symlink_metadata(&path)?;
+            count += 1;
+            if count > 4096
+                || metadata.file_attributes() & 0x400 != 0
+                || !relative
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+            {
+                return Err("Недопустимые файлы версии.".into());
             }
-        } else if !safe(&current, false) || fs::read(file.path())? != fs::read(current)? {
-            return Ok(false);
+            if metadata.is_dir() {
+                directories.push(path);
+            } else if matches!(relative.as_str(), MANIFEST | SIGNATURE) {
+                continue;
+            } else {
+                total += metadata.len().min(512 * 1024 * 1024 + 1);
+                if total > 512 * 1024 * 1024 {
+                    return Err("Размер файлов версии превышен.".into());
+                }
+                let mut hash = Sha256::new();
+                if io::copy(&mut File::open(path)?.take(metadata.len() + 1), &mut hash)?
+                    != metadata.len()
+                {
+                    return Err("Размер файла версии изменился.".into());
+                }
+                files.insert(relative, hex::encode(hash.finalize()));
+            }
         }
     }
-    Ok(true)
+    let mut hash = Sha256::new();
+    for (name, digest) in files {
+        hash.update(format!("{name}\n{digest}\n"));
+    }
+    Ok(hash.finalize().into())
 }
 
 fn verify_manifest(manifest: &[u8], signature: &[u8]) -> Result<Manifest> {
@@ -473,8 +607,9 @@ fn unpack(input: &Path, target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTIVE, APP, Release, STANDARD, archive_digest, github_client, install_release,
-        latest_release, newer_version, signed_release, verify_manifest, version,
+        ACTIVE, APP, MARKER, Release, STANDARD, SignedRelease, archive_digest, check_attestation,
+        github_client, install_release, latest_release, newer_version, signed_release,
+        verify_manifest, version,
     };
     use base64::Engine as _;
     use std::{fs, io::Read, path::PathBuf};
@@ -518,19 +653,26 @@ mod tests {
     #[ignore = "requires a signed portable build in DRIVERUPDATER_RELEASE_FIXTURE"]
     fn activates_a_signed_portable_release_only_after_startup() {
         let fixture = PathBuf::from(std::env::var_os("DRIVERUPDATER_RELEASE_FIXTURE").unwrap());
-        let manifest = fs::read(fixture.join("updater-win-x64.manifest.json")).unwrap();
+        let bytes = fs::read(fixture.join("updater-win-x64.manifest.json")).unwrap();
         let signature = fs::read(fixture.join("updater-win-x64.manifest.sig")).unwrap();
-        let manifest = verify_manifest(&manifest, &signature).unwrap();
+        let signed = SignedRelease {
+            manifest: verify_manifest(&bytes, &signature).unwrap(),
+            bytes,
+            signature,
+        };
+        let manifest = &signed.manifest;
         assert_eq!(manifest.version, env!("CARGO_PKG_VERSION"));
         let archive = fixture.join(&manifest.asset);
-        let digest = archive_digest(&manifest).unwrap();
+        let digest = archive_digest(manifest).unwrap();
         let portable = tempfile::tempdir().unwrap();
         let root = portable.path();
         let active = root.join(ACTIVE);
         let target = root.join("versions").join(&manifest.version);
+        fs::write(root.join(MARKER), b"fixture").unwrap();
+        fs::write(root.join(APP), b"fixture launcher").unwrap();
         fs::write(&active, "0.0.0").unwrap();
 
-        let error = install_release(root, &manifest, digest, || {
+        let error = install_release(root, &signed, digest, || {
             let mut input = fs::File::open(&archive)?;
             let mut first = [0];
             input.read_exact(&mut first)?;
@@ -542,7 +684,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&active).unwrap(), "0.0.0");
         assert!(!target.exists());
 
-        let mut child = install_release(root, &manifest, digest, || Ok(fs::File::open(&archive)?))
+        let mut child = install_release(root, &signed, digest, || Ok(fs::File::open(&archive)?))
             .expect("the portable executable signals its readiness");
         let running = child.try_wait();
         let _ = child.kill();
@@ -550,6 +692,14 @@ mod tests {
         assert!(running.unwrap().is_none());
         assert_eq!(fs::read_to_string(active).unwrap(), manifest.version);
         assert!(target.join(APP).is_file());
+        check_attestation(&target, &manifest.version).unwrap();
+        fs::write(target.join(APP), b"corrupted executable").unwrap();
+        assert!(check_attestation(&target, &manifest.version).is_err());
+        let mut child =
+            install_release(root, &signed, digest, || Ok(fs::File::open(&archive)?)).unwrap();
+        let _ = child.kill();
+        child.wait().unwrap();
+        check_attestation(&target, &manifest.version).unwrap();
     }
 
     #[test]
@@ -558,11 +708,11 @@ mod tests {
         let client = github_client().unwrap();
         let release = latest_release(&client).unwrap().expect("stable release");
         let next = newer_version(&release, "0.0.0").unwrap().unwrap();
-        let (manifest, archive_url) = signed_release(&client, &release, next).unwrap();
-        let digest = archive_digest(&manifest).unwrap();
+        let (signed, archive_url) = signed_release(&client, &release, next).unwrap();
+        let digest = archive_digest(&signed.manifest).unwrap();
         let portable = tempfile::tempdir().unwrap();
         let root = portable.path();
-        let mut child = install_release(root, &manifest, digest, || {
+        let mut child = install_release(root, &signed, digest, || {
             Ok(client.get(archive_url).send()?.error_for_status()?)
         })
         .unwrap();

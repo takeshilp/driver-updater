@@ -46,6 +46,8 @@ pub(crate) struct RestoreRequest {
     pub instance_id: String,
     pub current_inf: String,
     pub current_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_id: Option<String>,
     pub action: DriverRequest,
 }
 
@@ -69,6 +71,7 @@ pub(crate) struct UpdateSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RestoreOutcome {
+    Started,
     Applied,
     Cancelled,
     RestartRequired,
@@ -97,6 +100,10 @@ impl RestoreRequest {
             || !self.current_inf.to_ascii_lowercase().ends_with(".inf")
             || self.current_inf.chars().any(char::is_control)
             || super::parse_version(&self.current_version).is_none()
+            || self
+                .history_id
+                .as_deref()
+                .is_some_and(|id| !super::history::valid_operation_id(id))
         {
             return Err("Некорректный запрос на восстановление драйвера.".into());
         }
@@ -208,16 +215,20 @@ impl RestoreChild {
         if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0 {
             return Err("Не удалось получить результат восстановления.".into());
         }
-        match code as i32 {
-            APPLIED => Ok(RestoreOutcome::Applied),
-            DECLINED => Ok(RestoreOutcome::Cancelled),
-            RESTART => Ok(RestoreOutcome::RestartRequired),
-            FAILED => Ok(RestoreOutcome::Failed),
-            PARTIAL => Ok(RestoreOutcome::Partial),
-            UNCHANGED => Ok(RestoreOutcome::Unchanged),
-            NO_BACKUP => Ok(RestoreOutcome::NoBackup),
-            code => Err(format!("Процесс восстановления завершился с кодом {code}.")),
-        }
+        outcome_from_code(code as i32)
+    }
+}
+
+fn outcome_from_code(code: i32) -> Result<RestoreOutcome, String> {
+    match code {
+        APPLIED => Ok(RestoreOutcome::Applied),
+        DECLINED => Ok(RestoreOutcome::Cancelled),
+        RESTART => Ok(RestoreOutcome::RestartRequired),
+        FAILED => Ok(RestoreOutcome::Failed),
+        PARTIAL => Ok(RestoreOutcome::Partial),
+        UNCHANGED => Ok(RestoreOutcome::Unchanged),
+        NO_BACKUP => Ok(RestoreOutcome::NoBackup),
+        code => Err(format!("Процесс восстановления завершился с кодом {code}.")),
     }
 }
 
@@ -244,6 +255,13 @@ fn run(payload: Option<OsString>) -> Result<i32, String> {
     require_elevated()?;
     let request = decode(payload.as_ref().and_then(|value| value.to_str()))?;
     let _lock = acquire_lock()?;
+    let result = run_request(&request);
+    let outcome = outcome_from_code(result.as_ref().copied().unwrap_or(FAILED))?;
+    let _ = super::history::record_result(&request, outcome);
+    result
+}
+
+fn run_request(request: &RestoreRequest) -> Result<i32, String> {
     let DriverRequest::Backup {
         directory,
         sha256,
@@ -258,7 +276,7 @@ fn run(payload: Option<OsString>) -> Result<i32, String> {
             &request.current_version,
         )?;
         if !confirm(
-            &request,
+            request,
             &current.name,
             "Откатить драйвер средствами Windows",
             "Windows сама выберет предыдущий пакет из своего хранилища.",
@@ -301,7 +319,7 @@ fn run(payload: Option<OsString>) -> Result<i32, String> {
         )
     };
     if !confirm(
-        &request,
+        request,
         &prepared.device_name,
         action,
         &format!("Выбранная версия: {}", prepared.target_version()),
@@ -415,6 +433,7 @@ mod tests {
         let work = PathBuf::from(r"D:\копии драйверов");
         let directory = PathBuf::from(r"\\?\D:\копии драйверов\backups\backup-example");
         let mut request = RestoreRequest {
+            history_id: None,
             work: work.clone(),
             instance_id: r"SWD\DRIVERENUM\0".into(),
             current_inf: "oem0.inf".into(),
