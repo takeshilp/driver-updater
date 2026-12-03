@@ -53,7 +53,7 @@ struct Asset {
     browser_download_url: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 struct Manifest {
     version: String,
     asset: String,
@@ -160,26 +160,54 @@ fn launch(target: &Path) -> Result<Child> {
 }
 
 pub fn try_forward(root: &Path) -> bool {
+    // The launcher already chose this process, which may be an older verified fallback.
+    std::env::var_os(READY).is_none_or(|value| value.is_empty())
+        && forward_from(root, env!("CARGO_PKG_VERSION")).is_some()
+}
+
+fn forward_from(root: &Path, current: &str) -> Option<Child> {
     let marker = root.join(ACTIVE);
     let versions = root.join("versions");
     if !safe(&marker, false) || !safe(&versions, true) {
-        return false;
+        return None;
     }
     let mut name = String::new();
-    if File::open(marker)
-        .and_then(|file| file.take(64).read_to_string(&mut name))
-        .is_err()
-        || version(&name) <= version(env!("CARGO_PKG_VERSION"))
-    {
-        return false;
+    File::open(marker)
+        .ok()?
+        .take(64)
+        .read_to_string(&mut name)
+        .ok()?;
+    let active = version(&name)?;
+    let current = version(current)?;
+    if active <= current {
+        return None;
     }
     let target = versions.join(&name);
-    portable_directory(&target)
-        && check_attestation(&target, &name).is_ok()
-        && launch(&target).is_ok()
+    if check_attestation(&target, &name).is_ok()
+        && let Ok(child) = launch(&target)
+    {
+        return Some(child);
+    }
+    let entries = fs::read_dir(versions).ok()?;
+    let mut previous: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let candidate = version(&name)?;
+            (current < candidate && candidate < active).then(|| (candidate, name, entry.path()))
+        })
+        .collect();
+    previous.sort_unstable_by_key(|(candidate, _, _)| std::cmp::Reverse(*candidate));
+    let (_, _, target) = previous
+        .into_iter()
+        .find(|(_, name, target)| check_attestation(target, name).is_ok())?;
+    launch(&target).ok()
 }
 
-fn check_attestation(target: &Path, name: &str) -> Result<()> {
+fn check_attestation(target: &Path, name: &str) -> Result<Manifest> {
+    if !portable_directory(target) {
+        return Err("Каталог установленной версии недоступен.".into());
+    }
     let read = |file: &str, max: u64| -> Result<Vec<u8>> {
         let path = target.join(file);
         if !safe(&path, false) {
@@ -196,7 +224,8 @@ fn check_attestation(target: &Path, name: &str) -> Result<()> {
     if manifest.version != name || manifest.payload_sha256.is_none() {
         return Err("Манифест установленной версии неполный.".into());
     }
-    verify_payload(target, &manifest)
+    verify_payload(target, &manifest)?;
+    Ok(manifest)
 }
 
 fn newer_version<'a>(release: &'a Release, current: &str) -> Result<Option<&'a str>> {
@@ -314,7 +343,7 @@ pub fn check_and_prompt<T>(
     let response = rfd::MessageDialog::new()
         .set_title("Обновление Driver Updater")
         .set_description(format!(
-            "Доступна версия {new}. Скачать её и перезапустить приложение?"
+            "Доступна версия {new}. Установить обновление и перезапустить приложение?"
         ))
         .set_buttons(rfd::MessageButtons::YesNo)
         .show();
@@ -351,7 +380,7 @@ fn install_release<R: Read>(
         return Err("Каталог версий недоступен.".into());
     }
     let lock_path = versions.join(".update.lock");
-    if lock_path.exists() && !safe(&lock_path, false) {
+    if fs::symlink_metadata(&lock_path).is_ok() && !safe(&lock_path, false) {
         return Err("Недопустимый файл блокировки.".into());
     }
     let lock = OpenOptions::new()
@@ -360,6 +389,13 @@ fn install_release<R: Read>(
         .truncate(false)
         .open(lock_path)?;
     lock.try_lock()?;
+    let target = versions.join(new);
+    if fs::symlink_metadata(&target).is_ok() && !safe(&target, true) {
+        return Err("Каталог версии недоступен.".into());
+    }
+    if check_attestation(&target, new).is_ok_and(|cached| cached == *manifest) {
+        return activate(root, &target, new);
+    }
     let scratch = tempfile::tempdir_in(&versions)?;
     let input = scratch.path().join("release.zip");
     let mut writer = File::create(&input)?;
@@ -400,37 +436,28 @@ fn install_release<R: Read>(
         file.sync_all()?;
     }
     verify_payload(&payload, manifest)?;
-    let target = versions.join(new);
     let previous = scratch.path().join("previous");
-    let replace_target = if !safe(&target, true) {
-        if fs::symlink_metadata(&target).is_ok() {
-            return Err("Каталог версии недоступен.".into());
-        }
-        true
-    } else {
-        check_attestation(&target, new).is_err() || verify_payload(&target, manifest).is_err()
-    };
-    if replace_target {
-        if target.is_dir() {
-            fs::rename(&target, &previous)?;
-        }
-        if let Err(error) = fs::rename(payload, &target) {
-            restore_previous(scratch, &target, &previous)?;
-            return Err(error.into());
-        }
+    if safe(&target, true) {
+        fs::rename(&target, &previous)?;
     }
-    let mut child = match launch(&target) {
-        Ok(child) => child,
-        Err(error) => {
-            if replace_target {
-                restore_previous(scratch, &target, &previous)?;
-            }
-            return Err(error);
+    if let Err(error) = fs::rename(payload, &target) {
+        if previous.is_dir() {
+            restore_previous(scratch, &target, &previous)?;
         }
-    };
+        return Err(error.into());
+    }
+    let result = activate(root, &target, new);
+    if result.is_err() && previous.is_dir() {
+        restore_previous(scratch, &target, &previous)?;
+    }
+    result
+}
+
+fn activate(root: &Path, target: &Path, name: &str) -> Result<Child> {
+    let mut child = launch(target)?;
     let result = (|| -> Result<()> {
         let mut marker = tempfile::NamedTempFile::new_in(root)?;
-        marker.write_all(new.as_bytes())?;
+        marker.write_all(name.as_bytes())?;
         marker.as_file().sync_all()?;
         marker.persist(root.join(ACTIVE))?;
         Ok(())
@@ -438,9 +465,6 @@ fn install_release<R: Read>(
     if let Err(error) = result {
         let _ = child.kill();
         let _ = child.wait();
-        if replace_target {
-            restore_previous(scratch, &target, &previous)?;
-        }
         return Err(error);
     }
     Ok(child)
@@ -608,8 +632,8 @@ fn unpack(input: &Path, target: &Path) -> Result<()> {
 mod tests {
     use super::{
         ACTIVE, APP, MARKER, Release, STANDARD, SignedRelease, archive_digest, check_attestation,
-        github_client, install_release, latest_release, newer_version, signed_release,
-        verify_manifest, version,
+        forward_from, github_client, install_release, latest_release, newer_version,
+        signed_release, verify_manifest, version,
     };
     use base64::Engine as _;
     use std::{fs, io::Read, path::PathBuf};
@@ -684,13 +708,23 @@ mod tests {
         assert_eq!(fs::read_to_string(&active).unwrap(), "0.0.0");
         assert!(!target.exists());
 
-        let mut child = install_release(root, &signed, digest, || Ok(fs::File::open(&archive)?))
-            .expect("the portable executable signals its readiness");
+        fs::remove_file(&active).unwrap();
+        fs::create_dir(&active).unwrap();
+        assert!(install_release(root, &signed, digest, || Ok(fs::File::open(&archive)?)).is_err());
+        check_attestation(&target, &manifest.version)
+            .expect("prepared files survive a failed activation");
+        fs::remove_dir(&active).unwrap();
+        fs::write(&active, "0.0.0").unwrap();
+        assert!(forward_from(root, "0.0.0").is_none());
+        let mut child = install_release::<fs::File>(root, &signed, digest, || {
+            panic!("a verified candidate should not be downloaded again")
+        })
+        .expect("the prepared portable executable signals its readiness");
         let running = child.try_wait();
         let _ = child.kill();
         let _ = child.wait();
         assert!(running.unwrap().is_none());
-        assert_eq!(fs::read_to_string(active).unwrap(), manifest.version);
+        assert_eq!(fs::read_to_string(&active).unwrap(), manifest.version);
         assert!(target.join(APP).is_file());
         check_attestation(&target, &manifest.version).unwrap();
         fs::write(target.join(APP), b"corrupted executable").unwrap();
@@ -700,6 +734,15 @@ mod tests {
         let _ = child.kill();
         child.wait().unwrap();
         check_attestation(&target, &manifest.version).unwrap();
+
+        fs::write(&active, "999.0.0").unwrap();
+        assert!(forward_from(root, &manifest.version).is_none());
+        let mut fallback = forward_from(root, "0.0.0").expect("launch an earlier signed version");
+        let running = fallback.try_wait().unwrap().is_none();
+        let _ = fallback.kill();
+        fallback.wait().unwrap();
+        assert!(running);
+        assert_eq!(fs::read_to_string(root.join(ACTIVE)).unwrap(), "999.0.0");
     }
 
     #[test]
