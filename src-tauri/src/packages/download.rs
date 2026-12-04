@@ -5,7 +5,7 @@ use super::{
 use crate::inventory::InventorySnapshot;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::{
-    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, LOCATION, RANGE,
+    ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, LOCATION, RANGE, RETRY_AFTER,
 };
 use reqwest::{StatusCode, Url, redirect};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DOMAINS: &[&str] = &[
     "windowsupdate.com",
@@ -41,6 +41,28 @@ struct Resume {
     etag: String,
     total: Option<u64>,
 }
+
+struct TransferError {
+    message: String,
+    retry_after: Option<Duration>,
+}
+
+impl From<String> for TransferError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retry_after: None,
+        }
+    }
+}
+
+impl From<&str> for TransferError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+type FetchResult = Result<(Response, Url, bool), TransferError>;
 
 pub(super) fn download_and_inspect(
     input: &str,
@@ -120,7 +142,9 @@ pub(super) fn download_and_inspect(
         .timeout(Duration::from_secs(45))
         .build()
         .map_err(error)?;
-    fill(&client, &url, &mut part, &metadata_path, cancel)?;
+    fill(&mut part, &metadata_path, cancel, |resume, offset| {
+        send(&client, &url, resume, offset, cancel, official_https)
+    })?;
     check_cancel(cancel)?;
 
     part.rewind().map_err(error)?;
@@ -229,12 +253,43 @@ fn prune_cache(cache: &Path, current: &str) -> Result<(), String> {
 }
 
 fn fill(
-    client: &Client,
-    original: &Url,
     part: &mut File,
     metadata_path: &Path,
     cancel: &AtomicBool,
+    mut fetch: impl FnMut(Option<&Resume>, u64) -> FetchResult,
 ) -> Result<(), String> {
+    let mut retries = 0;
+    loop {
+        check_cancel(cancel)?;
+        match transfer(part, metadata_path, cancel, &mut fetch) {
+            Ok(()) => return Ok(()),
+            Err(TransferError {
+                retry_after: Some(delay),
+                ..
+            }) if retries < 2 => {
+                let backoff = Duration::from_millis(250 << retries);
+                let deadline = Instant::now() + delay.max(backoff);
+                retries += 1;
+                loop {
+                    check_cancel(cancel)?;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                }
+            }
+            Err(failure) => return Err(failure.message),
+        }
+    }
+}
+
+fn transfer(
+    part: &mut File,
+    metadata_path: &Path,
+    cancel: &AtomicBool,
+    fetch: &mut impl FnMut(Option<&Resume>, u64) -> FetchResult,
+) -> Result<(), TransferError> {
     let mut offset = part.metadata().map_err(error)?.len();
     let mut resume = read_resume(metadata_path).filter(|saved| {
         offset > 0
@@ -248,21 +303,31 @@ fn fill(
     }
 
     loop {
-        let (mut response, effective, ranged) =
-            send(client, original, resume.as_ref(), offset, cancel)?;
-        let etag = response
-            .headers()
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
+        let (mut response, effective, ranged) = fetch(resume.as_ref(), offset)?;
+        let etag = one_header(response.headers(), ETAG)
             .filter(|v| strong_etag(v))
             .map(str::to_owned);
-        let range = response
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok());
+        let range = one_header(response.headers(), CONTENT_RANGE);
         let status = response.status();
         let length = response.content_length();
 
+        if matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT
+                | StatusCode::TOO_MANY_REQUESTS
+                | StatusCode::INTERNAL_SERVER_ERROR
+                | StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT
+        ) {
+            return Err(TransferError {
+                message: format!("Временная ошибка загрузки пакета (HTTP {status})."),
+                retry_after: retry_delay(response.headers()),
+            });
+        }
+        if status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+            return Err("Прокси-сервер требует аутентификации. Проверьте его параметры.".into());
+        }
         if ranged && status == StatusCode::RANGE_NOT_SATISFIABLE {
             let total = range
                 .and_then(|value| value.strip_prefix("bytes */"))
@@ -316,7 +381,7 @@ fn fill(
             offset = 0;
             length
         } else {
-            return Err(format!("Package server returned HTTP {status}"));
+            return Err(format!("Package server returned HTTP {status}").into());
         };
 
         if let Some(etag) = etag {
@@ -335,7 +400,7 @@ fn fill(
             check_cancel(cancel)?;
             let read = response.read(&mut buffer);
             check_cancel(cancel)?;
-            let read = read.map_err(error)?;
+            let read = read.map_err(|_| interrupted_transfer())?;
             if read == 0 {
                 break;
             }
@@ -347,7 +412,7 @@ fn fill(
             transferred += read as u64;
         }
         if transferred == 0 || total.is_some_and(|total| total != transferred) {
-            return Err("The package download is incomplete".into());
+            return Err(interrupted_transfer());
         }
         part.sync_all().map_err(error)?;
         return Ok(());
@@ -360,11 +425,12 @@ fn send(
     resume: Option<&Resume>,
     offset: u64,
     cancel: &AtomicBool,
-) -> Result<(Response, Url, bool), String> {
+    allowed: impl Fn(&Url) -> bool,
+) -> FetchResult {
     let mut url = original.clone();
     for _ in 0..=8 {
         check_cancel(cancel)?;
-        if !official_https(&url) {
+        if !allowed(&url) {
             return Err("The package redirected to an unapproved HTTPS host".into());
         }
         let mut request = client.get(url.clone()).header(ACCEPT_ENCODING, "identity");
@@ -376,7 +442,13 @@ fn send(
         }
         let response = request.send();
         check_cancel(cancel)?;
-        let response = response.map_err(error)?;
+        let response = response.map_err(|failure| {
+            let retry = failure.is_timeout() || failure.is_connect() || failure.is_request();
+            TransferError {
+                message: error(failure.without_url()),
+                retry_after: retry.then_some(Duration::ZERO),
+            }
+        })?;
         match response.status() {
             StatusCode::MOVED_PERMANENTLY
             | StatusCode::FOUND
@@ -395,6 +467,41 @@ fn send(
         }
     }
     Err("Too many package redirects".into())
+}
+
+fn interrupted_transfer() -> TransferError {
+    TransferError {
+        message: "Передача пакета прервалась до завершения.".into(),
+        retry_after: Some(Duration::ZERO),
+    }
+}
+
+fn one_header(
+    headers: &reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+) -> Option<&str> {
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
+}
+
+fn retry_delay(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    if !headers.contains_key(RETRY_AFTER) {
+        return Some(Duration::ZERO);
+    }
+    let value = one_header(headers, RETRY_AFTER)?;
+    let delay = if let Ok(seconds) = value.parse::<u64>() {
+        Duration::from_secs(seconds)
+    } else {
+        let date =
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc2822)
+                .ok()?;
+        (date - time::OffsetDateTime::now_utc())
+            .try_into()
+            .unwrap_or(Duration::ZERO)
+    };
+    (delay <= Duration::from_secs(8)).then_some(delay)
 }
 
 fn official_https(url: &Url) -> bool {
@@ -460,7 +567,10 @@ fn resource_key(url: &Url) -> String {
 fn read_resume(path: &Path) -> Option<Resume> {
     let file = File::open(path).ok()?;
     let resume: Resume = serde_json::from_reader(file.take(8193)).ok()?;
-    (resume.resource.len() == 64 && strong_etag(&resume.etag)).then_some(resume)
+    (resume.resource.len() == 64
+        && resume.resource.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && strong_etag(&resume.etag))
+    .then_some(resume)
 }
 
 fn write_resume(path: &Path, resume: &Resume) -> Result<(), String> {
@@ -490,6 +600,240 @@ fn remove_metadata(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn serve(replies: Vec<&'static str>) -> (Url, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/driver.cab",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for reply in replies {
+                let until = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= until {
+                                return requests;
+                            }
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("Fixture connection failed: {error}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut request = String::new();
+                let mut reader = BufReader::new(&stream);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    request.push_str(&line);
+                }
+                requests.push(request.to_ascii_lowercase());
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+            requests
+        });
+        (url, server)
+    }
+
+    fn fixture(
+        replies: Vec<&'static str>,
+        existing: &[u8],
+        resume_size: Option<u64>,
+    ) -> (Result<(), String>, Vec<u8>, Vec<String>) {
+        let (url, server) = serve(replies);
+        let client = Client::builder()
+            .no_proxy()
+            .redirect(redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("download.resume");
+        let path = dir.path().join("download.part");
+        fs::write(&path, existing).unwrap();
+        if let Some(total) = resume_size {
+            write_resume(
+                &meta,
+                &Resume {
+                    resource: resource_key(&url),
+                    etag: "\"v1\"".into(),
+                    total: Some(total),
+                },
+            )
+            .unwrap();
+        }
+        let mut part = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let result = fill(&mut part, &meta, &cancel, |saved, offset| {
+            send(&client, &url, saved, offset, &cancel, |allowed| {
+                allowed.origin() == url.origin()
+            })
+        });
+        (result, fs::read(path).unwrap(), server.join().unwrap())
+    }
+
+    #[test]
+    fn interrupted_response_resumes_with_the_matching_range_and_etag() {
+        let (result, bytes, requests) = fixture(
+            vec![
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nabcde",
+                "HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nfghij",
+            ],
+            b"",
+            None,
+        );
+        result.unwrap();
+        assert_eq!(bytes, b"abcdefghij");
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].contains("\r\nrange:"));
+        assert!(requests[1].contains("\r\nrange: bytes=5-\r\n"));
+        assert!(requests[1].contains("\r\nif-range: \"v1\"\r\n"));
+    }
+
+    #[test]
+    fn interrupted_response_with_a_weak_validator_restarts_from_zero() {
+        let (result, bytes, requests) = fixture(
+            vec![
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: W/\"v1\"\r\nConnection: close\r\n\r\nabcde",
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nABCDEFGHIJ",
+            ],
+            b"",
+            None,
+        );
+        result.unwrap();
+        assert_eq!(bytes, b"ABCDEFGHIJ");
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[1].contains("\r\nrange:"));
+    }
+
+    #[test]
+    fn retry_after_respects_a_server_delay_or_declines_automatic_retry() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(RETRY_AFTER, "2".parse().unwrap());
+        assert_eq!(retry_delay(&headers), Some(Duration::from_secs(2)));
+        headers.insert(
+            RETRY_AFTER,
+            "Sun, 06 Nov 1994 08:49:37 GMT".parse().unwrap(),
+        );
+        assert_eq!(retry_delay(&headers), Some(Duration::ZERO));
+        headers.insert(RETRY_AFTER, "120".parse().unwrap());
+        assert_eq!(retry_delay(&headers), None);
+        headers.insert(RETRY_AFTER, "2".parse().unwrap());
+        headers.append(RETRY_AFTER, "3".parse().unwrap());
+        assert_eq!(retry_delay(&headers), None);
+    }
+
+    #[test]
+    fn invalid_resume_or_changed_representation_restarts_cleanly() {
+        const FULL: &str = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nABCDEFGHIJ";
+        for replies in [
+            vec![FULL],
+            vec![
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\nETag: \"v2\"\r\nConnection: close\r\n\r\nFGHIJ",
+                FULL,
+            ],
+            vec![
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-9/10\r\nContent-Length: 6\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nEFGHIJ",
+                FULL,
+            ],
+            vec![
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                FULL,
+            ],
+            vec![
+                "HTTP/1.1 302 Found\r\nLocation: /new.cab\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                FULL,
+            ],
+        ] {
+            let count = replies.len();
+            let (result, bytes, requests) = fixture(replies, b"abcde", Some(10));
+            result.unwrap();
+            assert_eq!(bytes, b"ABCDEFGHIJ");
+            assert_eq!(requests.len(), count);
+            assert!(requests[0].contains("\r\nrange: bytes=5-\r\n"));
+            if count > 1 {
+                assert!(!requests[1].contains("\r\nrange:"));
+                assert!(!requests[1].contains("\r\nif-range:"));
+            }
+        }
+        let (result, bytes, requests) = fixture(
+            vec![
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+            ],
+            b"abcdefghij",
+            Some(10),
+        );
+        result.unwrap();
+        assert_eq!(bytes, b"abcdefghij");
+        assert!(requests[0].contains("\r\nrange: bytes=10-\r\n"));
+    }
+
+    #[test]
+    fn temporary_service_failure_retries_but_proxy_authentication_does_not() {
+        const BUSY: &str = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let (result, bytes, requests) = fixture(
+            vec![
+                BUSY,
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nMSCF",
+            ],
+            b"",
+            None,
+        );
+        result.unwrap();
+        assert_eq!(bytes, b"MSCF");
+        assert_eq!(requests.len(), 2);
+        let (result, _, requests) = fixture(vec![BUSY, BUSY, BUSY], b"", None);
+        assert!(result.unwrap_err().contains("503"));
+        assert_eq!(requests.len(), 3);
+
+        let (result, _, requests) = fixture(
+            vec![
+                "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ],
+            b"",
+            None,
+        );
+        assert!(result.unwrap_err().contains("Прокси"));
+        assert_eq!(requests.len(), 1);
+    }
+
+    #[test]
+    fn cancellation_stops_a_pending_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut part = File::create(dir.path().join("download.part")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut attempts = 0;
+        let result = fill(
+            &mut part,
+            &dir.path().join("download.resume"),
+            &cancel,
+            |_, _| {
+                attempts += 1;
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                Err(interrupted_transfer())
+            },
+        );
+        assert_eq!(attempts, 1);
+        assert!(result.unwrap_err().contains("отменена"));
+        assert_eq!(part.metadata().unwrap().len(), 0);
+    }
 
     #[test]
     fn only_full_microsoft_archives_are_offered_from_windows_update() {
