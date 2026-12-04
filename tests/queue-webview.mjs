@@ -619,14 +619,28 @@ async function testWebview() {
   await second.evaluate(`(() => {
     const core = window.__TAURI__.core;
     const original = core.invoke;
+    window.queueTestAttempts = [];
+    window.queueTestInspections = [];
+    window.queueTestHistoryReads = 0;
     window.__TAURI__.core = { ...core, invoke: async (name, args) => {
-      if (name === "list_driver_changes") return window.queueTestHistory ?? [
-        { action: "update", outcome: "applied", historyId: "b".repeat(32) }
-      ];
+      if (name === "list_driver_changes") {
+        window.queueTestHistoryReads++;
+        return window.queueTestHistory ?? [{ action: "update", outcome: "applied", historyId: "b".repeat(32) }];
+      }
+      if (name === "inspect_package" || name === "search_updates") {
+        window.queueTestInspections.push(name);
+        throw Error("Unexpected queue package preparation");
+      }
       if (name !== "apply_driver_update") return original(name, args);
-      const saved = loadDriverQueue()[0];
+      const saved = loadDriverQueue(false)[0];
       window.queueTestId = args.selection.operationId;
-      window.queueTestPersisted = saved.state === "interrupted" && saved.historyId === window.queueTestId;
+      window.queueTestAttempts.push({
+        id: window.queueTestId,
+        instanceId: args.selection.instanceId,
+        savedState: saved.state,
+        savedId: saved.historyId
+      });
+      if (window.queueTestUnknown) throw Error("Test apply response lost");
       return { outcome: window.queueTestOutcome ?? "restart_required", historySaved: true, historyId: window.queueTestId };
     } };
     byId("queue-next").click();
@@ -636,20 +650,21 @@ async function testWebview() {
   assert.equal(await second.evaluate('byId("queue-next").textContent'), "Подготовить повторно");
   assert.equal(await second.evaluate("typeof window.queueTestId"), "undefined");
   await second.evaluate(`
-    window.runQueueTestInstall = () => {
+    window.prepareQueueTestInstall = () => {
       preparedQueueItem = driverQueue[0];
       preparedQueueItem.state = "pending";
       packageReport = { sha256: "fixture" };
       const host = document.createElement("section");
       byId("package-details").append(host);
       appendDriverChangeAction(host, { selection: { packageSha256: "fixture", instanceId: "PCI_FIXTURE" } }, "apply_driver_update");
-      host.querySelector("button").click();
+      return host.querySelector("button");
     };
-    window.runQueueTestInstall();
+    window.prepareQueueTestInstall().click();
   `);
   await until("Installation result did not reach the queue", () => second.evaluate('loadDriverQueue()[0]?.state === "restart"'));
-  assert.equal(await second.evaluate("window.queueTestPersisted"), true);
-  assert.match(await second.evaluate("window.queueTestId"), /^[0-9a-f]{32}$/);
+  const firstAttempt = await second.evaluate("window.queueTestAttempts[0]");
+  assert.match(firstAttempt.id, /^[0-9a-f]{32}$/);
+  assert.deepEqual(firstAttempt, { id: firstAttempt.id, instanceId: "PCI_FIXTURE", savedState: "installing", savedId: firstAttempt.id });
   await second.evaluate(`
     window.queueTestHistory = [
       { action: "update", outcome: "applied", historyId: "b".repeat(32) },
@@ -661,11 +676,106 @@ async function testWebview() {
     () => second.evaluate('!busy && loadDriverQueue()[0]?.state === "pending"'));
   await second.evaluate(`
     window.queueTestOutcome = "failed";
-    window.runQueueTestInstall();
+    window.prepareQueueTestInstall().click();
   `);
   await until("A recorded failure was treated as an unknown outcome",
     () => second.evaluate('!busy && loadDriverQueue()[0]?.state === "review"'));
-  console.log("WebView queue ownership, interrupted handoff, durable ID, cancelled retry and package progress passed.");
+
+  const beforeWriteFailure = await second.evaluate(`(() => {
+    driverQueue[0].state = "pending";
+    driverQueue[0].historyId = "c".repeat(32);
+    driverQueue.push({ ...driverQueue[0], key: "next", instanceId: "PCI_NEXT", device: "Next driver", historyId: null });
+    if (!saveDriverQueue()) throw Error("Could not save queue fixture");
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function(key, value) {
+      if (this === localStorage && key === queueStorage && --window.queueTestWriteCountdown === 0) {
+        window.queueTestWriteFailures++;
+        throw new DOMException("Test queue write failed", "QuotaExceededError");
+      }
+      return setItem.call(this, key, value);
+    };
+    window.restoreQueueTestStorage = () => { Storage.prototype.setItem = setItem; };
+    window.queueTestAttempts.length = 0;
+    window.queueTestWriteFailures = 0;
+    window.queueTestWriteCountdown = 1;
+    window.queueTestUnknown = true;
+    selectTab(byId("packages-tab"), true);
+    window.queueTestInstall = window.prepareQueueTestInstall();
+    const before = localStorage.getItem(queueStorage);
+    window.queueTestInstall.click();
+    return before;
+  })()`);
+  try {
+    await until("The first queue write did not fail", () => second.evaluate("!busy && window.queueTestWriteFailures === 1"));
+    assert.deepEqual(await second.evaluate("window.queueTestAttempts"), []);
+    assert.deepEqual(await second.evaluate("driverQueue"), JSON.parse(beforeWriteFailure));
+    assert.equal(await second.evaluate("localStorage.getItem(queueStorage)"), beforeWriteFailure);
+    assert.equal(await second.evaluate(`!byId("packages").hidden && window.queueTestInstall.isConnected &&
+      !window.queueTestInstall.hidden && !window.queueTestInstall.disabled`), true, "The same install action could not be retried");
+    assert.match(await second.evaluate("window.queueTestInstall.nextElementSibling.textContent"), /сохранить очередь/);
+
+    await second.evaluate("window.queueTestInstall.click()");
+    await until("The uncertain result did not stop the queue",
+      () => second.evaluate('!busy && loadDriverQueue(false)[0]?.state === "interrupted"'));
+    assert.equal(await second.evaluate("window.queueTestInstall.isConnected"), false, "The uncertain attempt retained its install action");
+    const [attempt] = await second.evaluate("window.queueTestAttempts");
+    assert.match(attempt.id, /^[0-9a-f]{32}$/);
+    assert.notEqual(attempt.id, JSON.parse(beforeWriteFailure)[0].historyId);
+    assert.deepEqual(attempt, { id: attempt.id, instanceId: "PCI_FIXTURE", savedState: "installing", savedId: attempt.id });
+    const assertQueueStopped = async (state, buttonText, id, attempts, savedState = state) => {
+      assert.deepEqual(await second.evaluate(`({
+        states: driverQueue.map(item => item.state),
+        savedStates: loadDriverQueue(false).map(item => item.state),
+        id: driverQueue[0].historyId,
+        savedId: loadDriverQueue(false)[0].historyId,
+        visible: !byId("queue").hidden,
+        nextDevice: byId("queue-next-device").textContent,
+        action: byId("queue-next").textContent,
+        attempts: window.queueTestAttempts.length,
+        inspections: window.queueTestInspections
+      })`), {
+        states: [state, "pending"], savedStates: [savedState, "pending"], id, savedId: id,
+        visible: true, nextDevice: "Test", action: buttonText, attempts, inspections: []
+      });
+    };
+    const checkTestHistory = async (outcome, state) => {
+      const previousReads = await second.evaluate(`(() => {
+        const reads = window.queueTestHistoryReads;
+        window.queueTestHistory = [
+          { action: "update", outcome: "applied", historyId: "b".repeat(32) },
+          { action: "update", outcome: ${JSON.stringify(outcome)}, historyId: window.queueTestId }
+        ];
+        byId("queue-next").click();
+        return reads;
+      })()`);
+      await until("Queue did not reconcile the exact journal entry",
+        () => second.evaluate(`!busy && driverQueue[0]?.state === ${JSON.stringify(state)} &&
+          window.queueTestHistoryReads > ${previousReads}`));
+    };
+    await assertQueueStopped("interrupted", "Проверить результат", attempt.id, 1);
+    await checkTestHistory("started", "interrupted");
+    await assertQueueStopped("interrupted", "Проверить результат", attempt.id, 1);
+    await checkTestHistory("failed", "review");
+    await assertQueueStopped("review", "Подготовить повторно", attempt.id, 1);
+
+    await second.evaluate(`
+      window.queueTestUnknown = false;
+      window.queueTestWriteCountdown = 2;
+      selectTab(byId("packages-tab"), true);
+      window.prepareQueueTestInstall().click();
+    `);
+    await until("The result write did not fail",
+      () => second.evaluate('!busy && window.queueTestWriteFailures === 2 && driverQueue[0]?.state === "interrupted"'));
+    const resultWriteId = await second.evaluate("window.queueTestId");
+    assert.match(resultWriteId, /^[0-9a-f]{32}$/);
+    assert.notEqual(resultWriteId, attempt.id);
+    await assertQueueStopped("interrupted", "Проверить результат", resultWriteId, 2, "installing");
+    await checkTestHistory("failed", "review");
+    await assertQueueStopped("review", "Подготовить повторно", resultWriteId, 2);
+  } finally {
+    await second.evaluate("window.restoreQueueTestStorage()");
+  }
+  console.log("WebView queue ownership, interrupted handoff, write failures, exact journal reconciliation and package progress passed.");
 }
 
 try {

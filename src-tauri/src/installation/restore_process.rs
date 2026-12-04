@@ -9,7 +9,11 @@ use std::os::windows::{
 };
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
-use windows_sys::Win32::Foundation::{ERROR_CANCELLED, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_CANCELLED, ERROR_DLL_NOT_FOUND, ERROR_FILE_NOT_FOUND,
+    ERROR_NO_ASSOCIATION, ERROR_NOT_ENOUGH_MEMORY, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    ERROR_SUCCESS, HANDLE, INVALID_HANDLE_VALUE, SetLastError, WAIT_ABANDONED, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
 };
@@ -81,6 +85,12 @@ pub(crate) enum RestoreOutcome {
     Failed,
 }
 
+#[derive(Debug)]
+pub(super) enum RestoreLaunchError {
+    NotStarted(String),
+    OutcomeUnknown(String),
+}
+
 fn local_path(path: &Path) -> bool {
     path.is_absolute()
         && matches!(path.components().next(),
@@ -125,16 +135,17 @@ impl RestoreRequest {
         Ok(())
     }
 
-    pub(crate) fn launch(self) -> Result<RestoreOutcome, String> {
-        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    pub(super) fn launch(&self) -> Result<RestoreOutcome, RestoreLaunchError> {
+        let exe = std::env::current_exe()
+            .map_err(|error| RestoreLaunchError::NotStarted(error.to_string()))?;
         match self.spawn(&exe)? {
             Some(child) => child.wait(),
             None => Ok(RestoreOutcome::Cancelled),
         }
     }
 
-    pub(super) fn spawn(self, exe: &Path) -> Result<Option<RestoreChild>, String> {
-        let payload = self.encode()?;
+    pub(super) fn spawn(&self, exe: &Path) -> Result<Option<RestoreChild>, RestoreLaunchError> {
+        let payload = self.encode().map_err(RestoreLaunchError::NotStarted)?;
         let parameters: Vec<u16> = format!("{MODE} {payload}\0").encode_utf16().collect();
         let application: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
         let mut system_dir = [0u16; 260];
@@ -145,7 +156,9 @@ impl RestoreRequest {
             )
         };
         if size == 0 || size as usize >= system_dir.len() {
-            return Err("Не удалось определить рабочую папку процесса восстановления.".into());
+            return Err(RestoreLaunchError::NotStarted(
+                "Не удалось определить рабочую папку процесса восстановления.".into(),
+            ));
         }
         let mut execution = SHELLEXECUTEINFOW {
             cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -165,26 +178,18 @@ impl RestoreRequest {
             )
         };
         if apartment < 0 {
-            return Err(format!(
+            return Err(RestoreLaunchError::NotStarted(format!(
                 "Не удалось запустить запрос UAC (0x{apartment:08X})."
-            ));
+            )));
         }
-        let launched = unsafe { ShellExecuteExW(&mut execution) };
+        let launched = unsafe {
+            SetLastError(ERROR_SUCCESS);
+            ShellExecuteExW(&mut execution)
+        };
         let error = (launched == 0).then(io::Error::last_os_error);
         unsafe { CoUninitialize() };
-        if let Some(error) = error {
-            if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
-                return Ok(None);
-            }
-            return Err(format!(
-                "Не удалось запросить права администратора ({error})."
-            ));
-        }
-        if execution.hProcess.is_null() {
-            return Err("Windows не вернула процесс восстановления.".into());
-        }
-        let process = unsafe { OwnedHandle::from_raw_handle(execution.hProcess) };
-        Ok(Some(RestoreChild(process)))
+        let process = shell_process(execution.hProcess, error)?;
+        Ok(process.map(|process| RestoreChild(unsafe { OwnedHandle::from_raw_handle(process) })))
     }
 
     fn encode(&self) -> Result<String, String> {
@@ -198,6 +203,38 @@ impl RestoreRequest {
     }
 }
 
+fn shell_process(
+    process: HANDLE,
+    error: Option<io::Error>,
+) -> Result<Option<HANDLE>, RestoreLaunchError> {
+    if let Some(error) = error {
+        let code = error.raw_os_error().map(|code| code as u32);
+        if process.is_null() && code == Some(ERROR_CANCELLED) {
+            return Ok(None);
+        }
+        let diagnostic = format!("Не удалось запросить права администратора ({error}).");
+        // Only shell errors that identify a refused or impossible launch are conclusive.
+        return Err(match code {
+            Some(
+                ERROR_ACCESS_DENIED
+                | ERROR_DLL_NOT_FOUND
+                | ERROR_FILE_NOT_FOUND
+                | ERROR_NOT_ENOUGH_MEMORY
+                | ERROR_NO_ASSOCIATION
+                | ERROR_PATH_NOT_FOUND
+                | ERROR_SHARING_VIOLATION,
+            ) if process.is_null() => RestoreLaunchError::NotStarted(diagnostic),
+            _ => RestoreLaunchError::OutcomeUnknown(diagnostic),
+        });
+    }
+    if process.is_null() || process == INVALID_HANDLE_VALUE {
+        return Err(RestoreLaunchError::OutcomeUnknown(
+            "Windows не вернула процесс восстановления.".into(),
+        ));
+    }
+    Ok(Some(process))
+}
+
 pub(super) struct RestoreChild(OwnedHandle);
 
 impl RestoreChild {
@@ -206,16 +243,20 @@ impl RestoreChild {
         unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.0.as_raw_handle()) }
     }
 
-    pub(super) fn wait(self) -> Result<RestoreOutcome, String> {
+    pub(super) fn wait(self) -> Result<RestoreOutcome, RestoreLaunchError> {
         let process = self.0;
         if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
-            return Err("Не удалось дождаться процесса восстановления.".into());
+            return Err(RestoreLaunchError::OutcomeUnknown(
+                "Не удалось дождаться процесса восстановления.".into(),
+            ));
         }
         let mut code = 0;
         if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0 {
-            return Err("Не удалось получить результат восстановления.".into());
+            return Err(RestoreLaunchError::OutcomeUnknown(
+                "Не удалось получить результат восстановления.".into(),
+            ));
         }
-        outcome_from_code(code as i32)
+        outcome_from_code(code as i32).map_err(RestoreLaunchError::OutcomeUnknown)
     }
 }
 
@@ -427,6 +468,48 @@ fn show_message(message: &str, flags: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_result_distinguishes_launch_rejection_from_an_untracked_process() {
+        use windows_sys::Win32::Foundation::ERROR_DDE_FAIL;
+
+        let error = |code: u32| Some(io::Error::from_raw_os_error(code as i32));
+        assert!(
+            shell_process(null_mut(), error(ERROR_CANCELLED))
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            shell_process(null_mut(), error(ERROR_FILE_NOT_FOUND)),
+            Err(RestoreLaunchError::NotStarted(_))
+        ));
+        for result in [
+            shell_process(null_mut(), error(ERROR_DDE_FAIL)),
+            shell_process(null_mut(), error(0)),
+            shell_process(null_mut(), None),
+            shell_process(INVALID_HANDLE_VALUE, None),
+        ] {
+            assert!(matches!(result, Err(RestoreLaunchError::OutcomeUnknown(_))));
+        }
+    }
+
+    #[test]
+    fn failed_wait_does_not_confirm_a_launch_failure() {
+        use windows_sys::Win32::Foundation::WAIT_FAILED;
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let handle =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, GetCurrentProcessId()) };
+        assert!(!handle.is_null());
+        let child = RestoreChild(unsafe { OwnedHandle::from_raw_handle(handle) });
+        assert_eq!(unsafe { WaitForSingleObject(handle, 0) }, WAIT_FAILED);
+        assert!(matches!(
+            child.wait(),
+            Err(RestoreLaunchError::OutcomeUnknown(_))
+        ));
+    }
 
     #[test]
     fn restoration_arguments_preserve_unicode_and_require_local_paths() {

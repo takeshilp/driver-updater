@@ -947,16 +947,18 @@ function claimQueue() {
   }).catch(() => setStatus("queue-storage-warning", "Не удалось получить доступ к редактированию очереди.", "warning"));
 }
 
-function saveDriverQueue() {
+function saveDriverQueue(undo) {
   if (!queueWritable) return false;
-  renderQueue();
   try {
     localStorage.setItem(queueStorage, JSON.stringify(driverQueue));
     setStatus("queue-storage-warning", "");
     return true;
   } catch {
+    undo?.();
     setStatus("queue-storage-warning", "Не удалось сохранить очередь на диск. Изменения доступны в текущем сеансе.", "warning");
     return false;
+  } finally {
+    renderQueue();
   }
 }
 
@@ -1293,10 +1295,16 @@ async function prepareNextInQueue() {
       await refreshInventory();
       const changes = await invoke("list_driver_changes", { instanceId: item.instanceId });
       const change = queueHistoryRecord(item, changes);
+      const previousState = item.state;
+      const saveResult = state => {
+        item.state = state;
+        if (!saveDriverQueue(() => { item.state = previousState; })) {
+          throw Error("Не удалось сохранить результат в очереди. Повторите проверку результата.");
+        }
+      };
       if (!change) {
         if (item.state === "interrupted" && /^[\da-f]{32}$/i.test(item.historyId)) {
-          item.state = "review";
-          saveDriverQueue();
+          saveResult("review");
           setStatus("queue-status", "В журнале нет результата этой попытки. Проверьте текущий драйвер и подготовьте пакет повторно.", "warning");
           return;
         }
@@ -1311,13 +1319,11 @@ async function prepareNextInQueue() {
         setStatus("queue-status", "Windows ещё не подтвердила результат. Если компьютер уже перезагружен, проверьте драйвер в карточке устройства.", "warning");
         return;
       }
-      item.state = change.outcome === "applied" ? "installed"
-        : change.outcome === "cancelled" ? "pending" : "review";
+      saveResult(change.outcome === "applied" ? "installed" : change.outcome === "cancelled" ? "pending" : "review");
       setStatus("queue-status", item.state === "installed" ? "Windows подтвердила обновление."
         : item.state === "pending" ? "Установка была отменена. Пакет можно подготовить повторно."
         : "Проверьте состояние устройства в истории.",
         item.state === "installed" ? "ok" : "warning");
-      saveDriverQueue();
     }, error => setStatus("queue-status", parts(" ", "Не удалось проверить результат.", errorDetails(error)), "error"));
     return;
   }
@@ -1626,18 +1632,27 @@ function appendDriverChangeAction(parent, args, command, onNoBackup) {
       setBackupStatus(status, "Ожидание разрешения Windows и подтверждения…", "busy");
       let request = args;
       if (queued) {
+        const previousState = queued.state;
+        const previousHistoryId = queued.historyId;
+        const hadHistoryId = Object.hasOwn(queued, "historyId");
+        const operationId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
         queued.state = "installing";
-        queued.historyId = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
-        if (!saveDriverQueue()) {
-          queued.historyId = null;
-          throw Error("Сначала восстановите запись очереди на диск.");
+        queued.historyId = operationId;
+        if (!saveDriverQueue(() => {
+          queued.state = previousState;
+          if (hadHistoryId) queued.historyId = previousHistoryId;
+          else delete queued.historyId;
+        })) {
+          setBackupStatus(status, "Не удалось сохранить очередь. Восстановите доступ к хранилищу и повторите установку.", "error");
+          return;
         }
-        request = { ...args, selection: { ...args.selection, operationId: queued.historyId } };
+        request = { ...args, selection: { ...args.selection, operationId } };
+        queueOutcome = "unknown";
       }
       const { outcome, historySaved: recorded, historyId } = await invoke(command, request);
       if (queued) {
-        queueOutcome = outcome;
-        queued.historyId = historyId ?? queued.historyId;
+        if (historyId !== queued.historyId) throw Error("Идентификатор результата установки не совпал с идентификатором попытки.");
+        queueOutcome = outcome ?? "unknown";
       }
       historySaved = recorded;
       if (outcome === "applied") {
@@ -1664,16 +1679,16 @@ function appendDriverChangeAction(parent, args, command, onNoBackup) {
         setBackupStatus(status, parts(" ", "Windows не подтвердила операцию. Подробности показаны в системном окне.", recorded ? null : "Историю записать не удалось."), "error");
       }
     }, error => {
-      if (queued) queueOutcome = "unknown";
       setBackupStatus(status,
         parts(" ", update ? "Не удалось запустить установку." : "Не удалось запустить восстановление.", errorDetails(error)), "error");
     });
     if (queued && queueOutcome) {
-      queued.state = queued.historyId && (!historySaved || queueOutcome === "unknown") ? "interrupted"
+      queued.state = !historySaved || queueOutcome === "unknown" ? "interrupted"
         : queueOutcome === "cancelled" ? "pending" : queueOutcome === "applied" ? "installed"
         : queueOutcome === "restart_required" ? "restart" : "review";
-      saveDriverQueue();
-      if (queueOutcome !== "cancelled") {
+      saveDriverQueue(() => { queued.state = "interrupted"; });
+      if (queued.state === "interrupted") clearPackagePreview();
+      if (queueOutcome !== "cancelled" || queued.state === "interrupted") {
         preparedQueueItem = null;
         setStatus("queue-status", queued.state === "installed" ? "Драйвер установлен. Можно подготовить следующий."
           : queued.state === "restart" ? "Перезагрузите Windows перед продолжением очереди." : "Очередь остановлена. Проверьте результат установки.",
@@ -1682,7 +1697,7 @@ function appendDriverChangeAction(parent, args, command, onNoBackup) {
       }
     }
     if (noSystemBackup) onNoBackup?.();
-    if (refreshMessage) scan(parts(" ", refreshMessage, historySaved ? null : "Историю записать не удалось."),
+    if (refreshMessage && queued?.state !== "interrupted") scan(parts(" ", refreshMessage, historySaved ? null : "Историю записать не удалось."),
       historySaved ? refreshTone : "warning");
   });
 }

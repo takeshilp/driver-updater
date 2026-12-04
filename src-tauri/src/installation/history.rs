@@ -1,4 +1,4 @@
-use super::restore_process::{RestoreOutcome, RestoreRequest};
+use super::restore_process::{RestoreLaunchError, RestoreOutcome, RestoreRequest};
 use crate::inventory::{Device, InventorySnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -74,37 +74,49 @@ pub(crate) fn launch(
     expected: Option<ExpectedDriver>,
     operation_id: Option<&str>,
 ) -> Result<ChangeResult, String> {
-    let work = request.work.clone();
-    let device = request.instance_id.clone();
-    let previous_version = request.current_version.clone();
-    let previous_inf = request.current_inf.clone();
     let change = DriverChange {
         history_id: None,
         action,
         outcome: RestoreOutcome::Started,
-        previous_version,
+        previous_version: request.current_version.clone(),
         selected_version: selected_version.unwrap_or_default(),
         time: OffsetDateTime::now_utc(),
         pending: expected.map(|expected| PendingDriver {
-            previous_inf,
+            previous_inf: request.current_inf.clone(),
             expected,
             boot: boot_id(),
         }),
         confirmed_at: None,
     };
-    let (history_id, path) = save(&work, &device, &change, operation_id)?;
+    let (history_id, path) = save(&request.work, &request.instance_id, &change, operation_id)?;
     request.history_id = Some(history_id.clone());
-    let outcome = request.launch()?;
+    let outcome = resolve_launch(&request, request.launch())?;
     let history_saved = fs::File::open(&path)
         .ok()
         .and_then(|file| serde_json::from_reader::<_, DriverChange>(file.take(8192)).ok())
         .is_some_and(|entry| entry.outcome == outcome)
-        || finish(&path, &device, change, outcome).is_ok();
+        || finish(&path, &request.instance_id, change, outcome).is_ok();
     Ok(ChangeResult {
         outcome,
         history_saved,
         history_id: Some(history_id),
     })
+}
+
+fn resolve_launch(
+    request: &RestoreRequest,
+    result: Result<RestoreOutcome, RestoreLaunchError>,
+) -> Result<RestoreOutcome, String> {
+    match result {
+        Ok(outcome) => Ok(outcome),
+        Err(RestoreLaunchError::OutcomeUnknown(diagnostic)) => Err(diagnostic),
+        Err(RestoreLaunchError::NotStarted(diagnostic)) => {
+            match record_result(request, RestoreOutcome::Failed) {
+                Ok(()) => Err(diagnostic),
+                Err(history_error) => Err(format!("{diagnostic}\n{history_error}")),
+            }
+        }
+    }
 }
 
 pub(super) fn record_result(
@@ -538,6 +550,37 @@ mod tests {
     }
 
     #[test]
+    fn rejected_request_closes_the_same_operation_with_a_diagnostic() {
+        let work = tempfile::tempdir().unwrap();
+        let instance_id = r"ROOT\FIXTURE";
+        let id = "0123456789abcdef0123456789abcdef";
+        let request = RestoreRequest {
+            work: work.path().to_owned(),
+            instance_id: instance_id.into(),
+            current_inf: "invalid".into(),
+            current_version: "1.0.0.0".into(),
+            history_id: None,
+            action: super::super::restore_process::DriverRequest::SystemRollback,
+        };
+        let result = launch(
+            request,
+            DriverAction::SystemRollback,
+            None,
+            Some(ExpectedDriver::SystemRollback),
+            Some(id),
+        );
+        assert_eq!(
+            result.err().as_deref(),
+            Some("Некорректный запрос на восстановление драйвера.")
+        );
+        let entries = list(work.path(), instance_id, None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].history_id.as_deref(), Some(id));
+        assert_eq!(entries[0].outcome, RestoreOutcome::Failed);
+        assert!(entries[0].pending.is_none());
+    }
+
+    #[test]
     fn rollback_helper_preserves_the_original_record_and_boot() {
         let work = tempfile::tempdir().unwrap();
         let request = RestoreRequest {
@@ -562,13 +605,20 @@ mod tests {
             }),
             confirmed_at: None,
         };
-        save(
+        let (_, path) = save(
             work.path(),
             &request.instance_id,
             &change,
             request.history_id.as_deref(),
         )
         .unwrap();
+        let started = fs::read(&path).unwrap();
+        let result = resolve_launch(
+            &request,
+            Err(RestoreLaunchError::OutcomeUnknown("fixture error".into())),
+        );
+        assert_eq!(result, Err("fixture error".into()));
+        assert_eq!(fs::read(path).unwrap(), started);
         assert!(
             save(
                 work.path(),
