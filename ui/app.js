@@ -35,6 +35,9 @@ let searchPending = false;
 let searchCancelRequested = false;
 let searchFromQueue = false;
 let pendingPackage = null;
+let packageRetry = null;
+const packageCancelled = "Проверка пакета отменена.";
+const packageFinishing = "Завершается предыдущая проверка пакета. Повторите попытку.";
 let appDownloadActive = false;
 let backupLibrary = null;
 let preparedQueueItem = null;
@@ -1033,14 +1036,16 @@ async function buildQueuePlan() {
   const entries = driverQueue.filter(queueNeedsPackage);
   if (!entries.length) return;
 
+  const cancel = byId("queue-cancel-plan");
+  let restoreFocus = false;
   await operation(async () => {
     const draft = { cancelled: false, downloading: false };
     queueDraft = draft;
     queuePlans.clear();
     clearPackagePreview();
     renderQueue();
-    byId("queue-cancel-plan").disabled = false;
-    byId("queue-cancel-plan").hidden = false;
+    cancel.removeAttribute("aria-disabled");
+    cancel.hidden = false;
     try {
       await packageStartListener;
       for (const [position, item] of entries.entries()) {
@@ -1050,6 +1055,7 @@ async function buildQueuePlan() {
           const result = await previewQueueItem(item, draft);
           if (!draft.cancelled) queuePlans.set(item, result);
         } catch (error) {
+          if (!draft.cancelled && errorDetails(error) === packageFinishing) throw error;
           if (!draft.cancelled) queuePlans.set(item, {
             message: parts(" ", "Не удалось проверить пакет.", errorDetails(error))
           });
@@ -1060,14 +1066,20 @@ async function buildQueuePlan() {
         const row = queuePlans.get(item);
         return row?.preview && row.preview.blockers.every(code => code === "backup_not_created");
       }).length;
-      setStatus("queue-status", draft.cancelled ? "Проверка остановлена. Готовые строки плана сохранены."
+      setStatus("queue-status", draft.cancelled ? "Проверка очереди отменена. Готовые строки плана сохранены."
         : `Можно подготовить к установке ${ready} из ${entries.length}.`,
-        draft.cancelled || ready !== entries.length ? "warning" : "ok");
+        draft.cancelled ? "" : ready !== entries.length ? "warning" : "ok");
     } finally {
       queueDraft = null;
-      byId("queue-cancel-plan").hidden = true;
+      restoreFocus = document.activeElement === cancel;
+      cancel.hidden = true;
     }
-  }, error => setStatus("queue-status", parts(" ", "Не удалось составить план.", errorDetails(error)), "error"));
+  }, error => {
+    const detail = errorDetails(error);
+    if (detail === packageFinishing) setStatus("queue-status", detail, "warning");
+    else setStatus("queue-status", parts(" ", "Не удалось составить план.", detail), "error");
+  });
+  if (restoreFocus && !byId("queue").hidden) byId("queue-plan").focus();
 }
 
 async function previewQueueItem(item, draft) {
@@ -1106,7 +1118,7 @@ function cancelQueuePlan() {
   const draft = queueDraft;
   if (!draft || draft.cancelled) return;
   draft.cancelled = true;
-  byId("queue-cancel-plan").disabled = true;
+  byId("queue-cancel-plan").setAttribute("aria-disabled", "true");
   setStatus("queue-status", "Остановка проверки…", "busy");
   if (draft.downloading) invoke("cancel_package").catch(() => {});
 }
@@ -1200,7 +1212,7 @@ function renderQueue() {
       const position = driverQueue.indexOf(item);
       driverQueue = driverQueue.filter(entry => entry !== item);
       queuePlans.delete(item);
-      if (preparedQueueItem === item) clearPackagePreview();
+      if (preparedQueueItem === item || packageRetry?.queueItem === item) clearPackagePreview();
       setStatus("queue-status", "");
       saveDriverQueue();
       const adjacent = list.children[Math.min(position, driverQueue.length - 1)];
@@ -1225,7 +1237,8 @@ function renderQueue() {
           const index = driverQueue.indexOf(item);
           const destination = index + offset;
           [driverQueue[index], driverQueue[destination]] = [driverQueue[destination], item];
-          if (preparedQueueItem && preparedQueueItem !== nextQueueItem()) clearPackagePreview();
+          const queuedPackage = preparedQueueItem ?? packageRetry?.queueItem;
+          if (queuedPackage && queuedPackage !== nextQueueItem()) clearPackagePreview();
           setStatus("queue-status", "Порядок очереди изменён.", "ok");
           saveDriverQueue();
           list.children[destination].querySelector("button").focus();
@@ -1752,7 +1765,7 @@ function updateActions() {
   updateDeviceAction();
   updateQueueActions();
   updateFilter.disabled = busy || (!windowsCandidates && !showHiddenUpdates);
-  for (const id of ["export-report", "open-catalog", "show-hidden-updates", "open-package", "download-package"]) {
+  for (const id of ["export-report", "open-catalog", "show-hidden-updates", "open-package", "download-package", "retry-package"]) {
     byId(id).disabled = busy || !inventory;
   }
   packageAddress.readOnly = busy;
@@ -1791,6 +1804,7 @@ function clearPackagePreview(message = "Здесь появятся INF из п�
   byId("package-count").textContent = "";
   packageReport = null;
   preparedQueueItem = null;
+  setPackageRetry(null);
   byId("return-to-queue").hidden = true;
   packageResults.set([], message);
   setStatus("package-status", "");
@@ -1996,10 +2010,20 @@ function openCatalog() {
     parts(" ", "Не удалось открыть каталог Microsoft.", errorDetails(error)), "error"));
 }
 
-function inspectPackage(url, update, queueItem = null) {
-  if (!inventory) return;
+function setPackageRetry(request) {
+  packageRetry = request;
+  byId("retry-package").hidden = !request;
+}
+
+async function inspectPackage(url, update, queueItem = null) {
+  if (!inventory || busy) return;
   const request = { url, update, started: false, cancelRequested: false };
-  operation(async () => {
+  const cancel = byId("cancel-package");
+  const retry = byId("retry-package");
+  const fromRetry = document.activeElement === retry;
+  if (fromRetry) byId("packages-tab").focus();
+  let restoreFocus = false;
+  await operation(async () => {
     if (queueItem) {
       clearPackagePreview("Ожидание проверки пакета");
       byId("return-to-queue").hidden = false;
@@ -2008,15 +2032,17 @@ function inspectPackage(url, update, queueItem = null) {
     const status = byId("package-status");
     const previousText = status.textContent;
     const previousTone = status.dataset.tone;
-    const cancel = byId("cancel-package");
+    const previousRetry = packageRetry;
+    setPackageRetry(null);
     try {
       setStatus("package-status", url || update
         ? "Подготовка загрузки…" : "Выберите файл в открывшемся окне…", "busy");
       if (!(await packageStartListener)) startPackageInspection(request);
       const result = await invoke("inspect_package", { url, update });
       if (!result) {
-        if (request.cancelRequested) setStatus("package-status", "Подготовка пакета отменена.");
-        else setStatus("package-status", previousText, previousTone);
+        if (request.cancelRequested) throw packageCancelled;
+        setStatus("package-status", previousText, previousTone);
+        setPackageRetry(previousRetry);
         return;
       }
       packageReport = result;
@@ -2033,18 +2059,30 @@ function inspectPackage(url, update, queueItem = null) {
         warning ? "warning" : "ok");
     } finally {
       pendingPackage = null;
+      restoreFocus = document.activeElement === cancel || (fromRetry && document.activeElement === byId("packages-tab"));
       cancel.hidden = true;
     }
   }, error => {
-    if (request.cancelRequested) setStatus("package-status", "Подготовка пакета отменена.");
-    else setStatus("package-status", parts(" ", "Не удалось проверить пакет.", errorDetails(error)), "error");
+    const detail = errorDetails(error);
+    if (detail === packageCancelled || detail === packageFinishing) {
+      setStatus("package-status", detail === packageFinishing ? detail
+        : queueItem ? `Подготовка пакета для «${queueItem.device}» отменена.` : detail,
+        detail === packageFinishing ? "warning" : "");
+      if (update) setPackageRetry({ url, update, queueItem });
+    } else {
+      setStatus("package-status", parts(" ", "Не удалось проверить пакет.", detail), "error");
+    }
   });
+  if (restoreFocus && !byId("packages").hidden) {
+    const target = !retry.hidden ? retry : byId(url ? "download-package" : update ? "packages-tab" : "open-package");
+    target.focus();
+  }
 }
 
 function startPackageInspection(request) {
   request.started = true;
   const cancel = byId("cancel-package");
-  cancel.disabled = false;
+  cancel.removeAttribute("aria-disabled");
   cancel.hidden = false;
   setStatus("package-status", (request.url || request.update) ? "Загрузка и проверка пакета…" : "Проверка пакета…", "busy");
 }
@@ -2053,7 +2091,7 @@ async function cancelPackage() {
   const request = pendingPackage;
   if (!request?.started || request.cancelRequested) return;
   request.cancelRequested = true;
-  byId("cancel-package").disabled = true;
+  byId("cancel-package").setAttribute("aria-disabled", "true");
   setStatus("package-status", "Остановка подготовки пакета…", "busy");
   try {
     const accepted = await invoke("cancel_package");
@@ -2064,7 +2102,7 @@ async function cancelPackage() {
   } catch (error) {
     if (pendingPackage !== request) return;
     request.cancelRequested = false;
-    byId("cancel-package").disabled = false;
+    byId("cancel-package").removeAttribute("aria-disabled");
     setStatus("package-status", parts(" ", "Не удалось остановить подготовку пакета.", errorDetails(error)), "error");
   }
 }
@@ -2151,6 +2189,9 @@ byId("open-device-profile").addEventListener("click", () => operation(
 byId("cancel-search").addEventListener("click", cancelSearch);
 byId("open-package").addEventListener("click", () => inspectPackage(null));
 byId("cancel-package").addEventListener("click", cancelPackage);
+byId("retry-package").addEventListener("click", () => {
+  if (packageRetry) inspectPackage(packageRetry.url, packageRetry.update, packageRetry.queueItem);
+});
 byId("package-form").addEventListener("submit", event => {
   event.preventDefault();
   let url;

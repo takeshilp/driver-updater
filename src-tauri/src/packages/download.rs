@@ -3,14 +3,14 @@ use super::{
     inspect_cancellable, work_directory,
 };
 use crate::inventory::InventorySnapshot;
-use reqwest::blocking::{Client, Response};
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_RANGE, ETAG, IF_RANGE, LOCATION, RANGE, RETRY_AFTER,
 };
-use reqwest::{StatusCode, Url, redirect};
+use reqwest::{Client, Response, StatusCode, Url, redirect};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::future::Future;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -34,6 +34,8 @@ const VENDOR_HOSTS: &[&str] = &[
 const RETAINED_BYTES: u64 = MAX_PACKAGE;
 const RETAINED_KEYS: usize = 7;
 const RETAINED_AGE: Duration = Duration::from_secs(60 * 60);
+const IO_TIMEOUT: Duration = Duration::from_secs(45);
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Serialize, Deserialize)]
 struct Resume {
@@ -139,12 +141,15 @@ pub(super) fn download_and_inspect(
         .redirect(redirect::Policy::none())
         .https_only(true)
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(45))
+        .read_timeout(IO_TIMEOUT)
         .build()
         .map_err(error)?;
-    fill(&mut part, &metadata_path, cancel, |resume, offset| {
-        send(&client, &url, resume, offset, cancel, official_https)
-    })?;
+    tauri::async_runtime::block_on(fill(
+        &mut part,
+        &metadata_path,
+        cancel,
+        async |resume, offset| send(&client, &url, resume, offset, cancel, official_https).await,
+    ))?;
     check_cancel(cancel)?;
 
     part.rewind().map_err(error)?;
@@ -252,16 +257,16 @@ fn prune_cache(cache: &Path, current: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn fill(
+async fn fill(
     part: &mut File,
     metadata_path: &Path,
     cancel: &AtomicBool,
-    mut fetch: impl FnMut(Option<&Resume>, u64) -> FetchResult,
+    mut fetch: impl AsyncFnMut(Option<&Resume>, u64) -> FetchResult,
 ) -> Result<(), String> {
     let mut retries = 0;
     loop {
         check_cancel(cancel)?;
-        match transfer(part, metadata_path, cancel, &mut fetch) {
+        match transfer(part, metadata_path, cancel, &mut fetch).await {
             Ok(()) => return Ok(()),
             Err(TransferError {
                 retry_after: Some(delay),
@@ -276,7 +281,7 @@ fn fill(
                     if remaining.is_zero() {
                         break;
                     }
-                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                    tokio::time::sleep(remaining.min(CANCEL_POLL)).await;
                 }
             }
             Err(failure) => return Err(failure.message),
@@ -284,11 +289,11 @@ fn fill(
     }
 }
 
-fn transfer(
+async fn transfer(
     part: &mut File,
     metadata_path: &Path,
     cancel: &AtomicBool,
-    fetch: &mut impl FnMut(Option<&Resume>, u64) -> FetchResult,
+    fetch: &mut impl AsyncFnMut(Option<&Resume>, u64) -> FetchResult,
 ) -> Result<(), TransferError> {
     let mut offset = part.metadata().map_err(error)?.len();
     let mut resume = read_resume(metadata_path).filter(|saved| {
@@ -303,7 +308,7 @@ fn transfer(
     }
 
     loop {
-        let (mut response, effective, ranged) = fetch(resume.as_ref(), offset)?;
+        let (mut response, effective, ranged) = fetch(resume.as_ref(), offset).await?;
         let etag = one_header(response.headers(), ETAG)
             .filter(|v| strong_etag(v))
             .map(str::to_owned);
@@ -395,21 +400,19 @@ fn transfer(
         part.seek(SeekFrom::Start(offset)).map_err(error)?;
         let limit = total.unwrap_or(MAX_PACKAGE);
         let mut transferred = offset;
-        let mut buffer = vec![0u8; 128 * 1024];
         loop {
-            check_cancel(cancel)?;
-            let read = response.read(&mut buffer);
-            check_cancel(cancel)?;
-            let read = read.map_err(|_| interrupted_transfer())?;
-            if read == 0 {
+            let Some(chunk) = wait_for_network(cancel, response.chunk())
+                .await?
+                .map_err(|_| interrupted_transfer())?
+            else {
                 break;
-            }
-            if read as u64 > limit - transferred {
+            };
+            if chunk.len() as u64 > limit - transferred {
                 reset(part, metadata_path)?;
                 return Err("The download exceeds its declared or allowed size".into());
             }
-            part.write_all(&buffer[..read]).map_err(error)?;
-            transferred += read as u64;
+            part.write_all(&chunk).map_err(error)?;
+            transferred += chunk.len() as u64;
         }
         if transferred == 0 || total.is_some_and(|total| total != transferred) {
             return Err(interrupted_transfer());
@@ -419,7 +422,23 @@ fn transfer(
     }
 }
 
-fn send(
+async fn wait_for_network<T>(
+    cancel: &AtomicBool,
+    operation: impl Future<Output = T>,
+) -> Result<T, String> {
+    let mut operation = std::pin::pin!(operation);
+    check_cancel(cancel)?;
+    loop {
+        // Keep polling the same request or body read until completion or cancellation.
+        let result = tokio::time::timeout(CANCEL_POLL, operation.as_mut()).await;
+        check_cancel(cancel)?;
+        if let Ok(result) = result {
+            return Ok(result);
+        }
+    }
+}
+
+async fn send(
     client: &Client,
     original: &Url,
     resume: Option<&Resume>,
@@ -440,8 +459,12 @@ fn send(
                 .header(RANGE, format!("bytes={offset}-"))
                 .header(IF_RANGE, &saved.etag);
         }
-        let response = request.send();
-        check_cancel(cancel)?;
+        let response = wait_for_network(cancel, tokio::time::timeout(IO_TIMEOUT, request.send()))
+            .await?
+            .map_err(|_| TransferError {
+                message: "Истекло время ожидания ответа сервера пакета.".into(),
+                retry_after: Some(Duration::ZERO),
+            })?;
         let response = response.map_err(|failure| {
             let retry = failure.is_timeout() || failure.is_connect() || failure.is_request();
             TransferError {
@@ -602,9 +625,13 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
+    use std::sync::{Arc, atomic::Ordering, mpsc};
     use std::thread;
 
-    fn serve(replies: Vec<&'static str>) -> (Url, thread::JoinHandle<Vec<String>>) {
+    fn serve(
+        replies: Vec<&'static str>,
+        after_reply: impl Fn() + Send + 'static,
+    ) -> (Url, thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = Url::parse(&format!(
             "http://{}/driver.cab",
@@ -628,6 +655,7 @@ mod tests {
                         Err(error) => panic!("Fixture connection failed: {error}"),
                     }
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(3)))
                     .unwrap();
@@ -642,10 +670,20 @@ mod tests {
                 }
                 requests.push(request.to_ascii_lowercase());
                 stream.write_all(reply.as_bytes()).unwrap();
+                after_reply();
             }
             requests
         });
         (url, server)
+    }
+
+    fn fixture_client() -> Client {
+        Client::builder()
+            .no_proxy()
+            .redirect(redirect::Policy::none())
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap()
     }
 
     fn fixture(
@@ -653,13 +691,8 @@ mod tests {
         existing: &[u8],
         resume_size: Option<u64>,
     ) -> (Result<(), String>, Vec<u8>, Vec<String>) {
-        let (url, server) = serve(replies);
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(redirect::Policy::none())
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap();
+        let (url, server) = serve(replies, || {});
+        let client = fixture_client();
         let dir = tempfile::tempdir().unwrap();
         let meta = dir.path().join("download.resume");
         let path = dir.path().join("download.part");
@@ -681,11 +714,17 @@ mod tests {
             .open(&path)
             .unwrap();
         let cancel = AtomicBool::new(false);
-        let result = fill(&mut part, &meta, &cancel, |saved, offset| {
-            send(&client, &url, saved, offset, &cancel, |allowed| {
-                allowed.origin() == url.origin()
-            })
-        });
+        let result = tauri::async_runtime::block_on(fill(
+            &mut part,
+            &meta,
+            &cancel,
+            async |saved, offset| {
+                send(&client, &url, saved, offset, &cancel, |allowed| {
+                    allowed.origin() == url.origin()
+                })
+                .await
+            },
+        ));
         (result, fs::read(path).unwrap(), server.join().unwrap())
     }
 
@@ -820,19 +859,89 @@ mod tests {
         let mut part = File::create(dir.path().join("download.part")).unwrap();
         let cancel = AtomicBool::new(false);
         let mut attempts = 0;
-        let result = fill(
+        let result = tauri::async_runtime::block_on(fill(
             &mut part,
             &dir.path().join("download.resume"),
             &cancel,
-            |_, _| {
+            async |_, _| {
                 attempts += 1;
-                cancel.store(true, std::sync::atomic::Ordering::Release);
+                cancel.store(true, Ordering::Release);
                 Err(interrupted_transfer())
             },
-        );
+        ));
         assert_eq!(attempts, 1);
         assert!(result.unwrap_err().contains("отменена"));
         assert_eq!(part.metadata().unwrap().len(), 0);
+    }
+
+    fn cancel_stalled_transfer(reply: &'static str, expected: &[u8]) -> Option<Resume> {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("download.resume");
+        let path = dir.path().join("download.part");
+        let mut part = File::create(&path).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let server_cancel = cancel.clone();
+        let server_path = path.clone();
+        let expected_len = expected.len() as u64;
+        let (cancelled, cancelled_at) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (url, server) = serve(vec![reply], move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while fs::metadata(&server_path).unwrap().len() < expected_len {
+                assert!(Instant::now() < deadline, "Body prefix was not written");
+                thread::sleep(Duration::from_millis(5));
+            }
+            // Let the client start waiting while the server keeps the response open.
+            thread::sleep(2 * CANCEL_POLL);
+            let now = Instant::now();
+            server_cancel.store(true, Ordering::Release);
+            cancelled.send(now).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(4));
+        });
+
+        let client = fixture_client();
+        let result = tauri::async_runtime::block_on(fill(
+            &mut part,
+            &meta,
+            &cancel,
+            async |saved, offset| {
+                send(&client, &url, saved, offset, &cancel, |allowed| {
+                    allowed.origin() == url.origin()
+                })
+                .await
+            },
+        ));
+        let finished = Instant::now();
+        let _ = release.send(());
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert!(result.unwrap_err().contains("отменена"));
+        let elapsed = finished.duration_since(cancelled_at.recv().unwrap());
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "Cancellation took {elapsed:?}"
+        );
+        assert_eq!(fs::read(path).unwrap(), expected);
+        let resume = read_resume(&meta);
+        if let Some(resume) = &resume {
+            assert_eq!(resume.resource, resource_key(&url));
+        }
+        resume
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_stalled_response_header() {
+        assert!(cancel_stalled_transfer("HTTP/1.1 200 OK\r\nContent-Length:", b"").is_none());
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_stalled_body_and_preserves_partial_download() {
+        let resume = cancel_stalled_transfer(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nabcde",
+            b"abcde",
+        )
+        .unwrap();
+        assert_eq!(resume.etag, "\"v1\"");
+        assert_eq!(resume.total, Some(10));
     }
 
     #[test]

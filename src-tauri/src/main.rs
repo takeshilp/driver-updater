@@ -22,7 +22,7 @@ struct AppState {
     work: PathBuf,
     portable_root: Option<PathBuf>,
     update_cancel: Mutex<Option<ActiveSearch>>,
-    package_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    package_cancel: Mutex<Option<ActivePackage>>,
     change_in_progress: Arc<AtomicBool>,
 }
 
@@ -107,10 +107,19 @@ async fn scan_inventory(
     cancel_search(state.clone())?;
     cancel_package(state.clone())?;
     let snapshot = Arc::new(blocking(inventory::scan).await?);
-    *state.view.lock().map_err(|error| error.to_string())? = CheckedView {
-        snapshot: Some(snapshot.clone()),
-        ..Default::default()
-    };
+    {
+        let active = state
+            .package_cancel
+            .lock()
+            .map_err(|error| error.to_string())?;
+        *state.view.lock().map_err(|error| error.to_string())? = CheckedView {
+            snapshot: Some(snapshot.clone()),
+            ..Default::default()
+        };
+        if let Some(package) = active.as_ref() {
+            package.cancel();
+        }
+    }
     let history_snapshot = snapshot.clone();
     let work = state.work.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -355,15 +364,60 @@ struct UpdateDownload {
     instance_id: Option<String>,
 }
 
+type PackageResult = AppResult<Option<Arc<packages::PackageReport>>>;
+
+struct ActivePackage {
+    token: Arc<AtomicBool>,
+    result: tauri::async_runtime::Sender<PackageResult>,
+}
+
+impl ActivePackage {
+    fn cancel(&self) {
+        self.token.store(true, Ordering::Release);
+        let _ = self
+            .result
+            .try_send(Err("Проверка пакета отменена.".into()));
+    }
+
+    fn busy_message(&self) -> &'static str {
+        if self.token.load(Ordering::Acquire) {
+            "Завершается предыдущая проверка пакета. Повторите попытку."
+        } else {
+            "Проверка пакета уже выполняется."
+        }
+    }
+}
+
+#[test]
+fn package_cancel_answers_before_native_cleanup() {
+    let token = Arc::new(AtomicBool::new(false));
+    let (result, mut receive) = tauri::async_runtime::channel(1);
+    let package = ActivePackage {
+        token: token.clone(),
+        result,
+    };
+    assert_eq!(package.busy_message(), "Проверка пакета уже выполняется.");
+    package.cancel();
+    assert_eq!(
+        receive.try_recv().unwrap().unwrap_err(),
+        "Проверка пакета отменена."
+    );
+    assert!(token.load(Ordering::Acquire));
+    assert_eq!(
+        package.busy_message(),
+        "Завершается предыдущая проверка пакета. Повторите попытку."
+    );
+}
+
 #[tauri::command]
 fn cancel_package(state: State<'_, AppState>) -> AppResult<bool> {
-    if let Some(token) = state
+    if let Some(package) = state
         .package_cancel
         .lock()
         .map_err(|error| error.to_string())?
         .as_ref()
     {
-        token.store(true, Ordering::Relaxed);
+        package.cancel();
         return Ok(true);
     }
     Ok(false)
@@ -375,8 +429,17 @@ async fn inspect_package(
     state: State<'_, AppState>,
     url: Option<String>,
     update: Option<UpdateDownload>,
-) -> AppResult<Option<Arc<packages::PackageReport>>> {
+) -> PackageResult {
+    let token = Arc::new(AtomicBool::new(false));
+    let (result, mut receive) = tauri::async_runtime::channel(1);
     let (snapshot, linked) = {
+        let mut active = state
+            .package_cancel
+            .lock()
+            .map_err(|error| error.to_string())?;
+        if let Some(package) = active.as_ref() {
+            return Err(package.busy_message().into());
+        }
         let view = state.view.lock().map_err(|error| error.to_string())?;
         let snapshot = view
             .snapshot
@@ -401,27 +464,22 @@ async fn inspect_package(
                 Ok((package.url.clone(), targets, selection.key))
             })
             .transpose()?;
+        *active = Some(ActivePackage {
+            token: token.clone(),
+            result,
+        });
         (snapshot, linked)
     };
     let work = state.work.join("packages");
-    let token = Arc::new(AtomicBool::new(false));
-    {
-        let mut active = state
-            .package_cancel
-            .lock()
-            .map_err(|error| error.to_string())?;
-        if active.is_some() {
-            return Err("Проверка пакета уже выполняется.".into());
-        }
-        *active = Some(token.clone());
-    }
     if linked.is_some() || url.is_some() {
         let _ = app.emit("package-inspection-started", ());
     }
     let checked_snapshot = snapshot.clone();
-    let worker_cancel = token.clone();
-    let result = blocking(move || {
-        let token = worker_cancel;
+    let worker_app = app.clone();
+    let worker = blocking(move || {
+        if token.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         if let Some((url, targets, key)) = linked {
             if update_rules::is_hidden(work.parent().ok_or("Папка приложения недоступна.")?, &key)?
             {
@@ -459,32 +517,56 @@ async fn inspect_package(
         else {
             return Ok(None);
         };
-        let _ = app.emit("package-inspection-started", ());
+        if token.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let _ = worker_app.emit("package-inspection-started", ());
         packages::inspect_cancellable(&path, &work, &snapshot, &token).map(Some)
-    })
-    .await;
-    let mut active = state
-        .package_cancel
-        .lock()
-        .map_err(|error| error.to_string())?;
-    *active = None;
-    if token.load(Ordering::Relaxed) {
-        return Err("Проверка пакета отменена.".into());
-    }
-    let Some(package) = result? else {
-        return Ok(None);
-    };
-    let mut view = state.view.lock().map_err(|error| error.to_string())?;
-    if !view
-        .snapshot
-        .as_ref()
-        .is_some_and(|current| Arc::ptr_eq(current, &checked_snapshot))
-    {
-        return Err("Список устройств изменился. Проверьте пакет повторно.".into());
-    }
-    let package = Arc::new(package);
-    view.package = Some(package.clone());
-    Ok(Some(package))
+    });
+    tauri::async_runtime::spawn(async move {
+        let result = worker.await;
+        let state = app.state::<AppState>();
+        let mut active = state
+            .package_cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(package) = active.as_ref() {
+            if package.token.load(Ordering::Acquire) {
+                drop(active);
+                tauri::async_runtime::spawn_blocking(move || {
+                    // Keep the slot occupied while temporary files are removed.
+                    drop(result);
+                    app.state::<AppState>()
+                        .package_cancel
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                });
+                return;
+            }
+            let result = result.and_then(|result| {
+                let Some(package) = result else {
+                    return Ok(None);
+                };
+                let mut view = state.view.lock().map_err(|error| error.to_string())?;
+                if !view
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &checked_snapshot))
+                {
+                    return Err("Список устройств изменился. Проверьте пакет повторно.".into());
+                }
+                let package = Arc::new(package);
+                view.package = Some(package.clone());
+                Ok(Some(package))
+            });
+            let _ = active.take().unwrap().result.try_send(result);
+        }
+    });
+    receive
+        .recv()
+        .await
+        .ok_or("Проверка пакета завершилась без результата.")?
 }
 
 fn restrict_update_targets(

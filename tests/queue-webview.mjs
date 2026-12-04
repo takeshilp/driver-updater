@@ -308,10 +308,23 @@ async function testWebview() {
     displayUpdateResults();
     const keptChoices = byId("queue-target").selectedIndex === 1 && byId("update-package").selectedIndex === 1;
     const core = window.__TAURI__.core;
+    window.packageTestRequests = [];
+    window.packageTestCancels = 0;
     window.__TAURI__.core = { ...core, invoke: async (name, args) => {
       if (name === "inspect_package") {
-        window.updateInspectSelection = args.update;
+        window.packageTestRequests.push(args.update);
+        if (window.packageTestRequests.length === 1) {
+          startPackageInspection(pendingPackage);
+          return new Promise((_, reject) => {
+            window.finishPackageCancellation = () => reject("Проверка пакета отменена.");
+          });
+        }
+        if (window.packageTestRequests.length === 2) throw "Завершается предыдущая проверка пакета. Повторите попытку.";
         return null;
+      }
+      if (name === "cancel_package") {
+        window.packageTestCancels++;
+        return true;
       }
       return core.invoke(name, args);
     } };
@@ -320,9 +333,28 @@ async function testWebview() {
     return { exact, tentativeOnly, keptChoices, counterpart, duplicateNames: target.options[1].textContent.includes(counterpart) };
   })()`);
   assert.equal(decisions.exact && decisions.tentativeOnly && decisions.keptChoices && decisions.duplicateNames, true);
-  await until("Preparation did not use the selected device",
-    () => first.evaluate(`!busy && window.updateInspectSelection?.instanceId === ${JSON.stringify(decisions.counterpart)} &&
-      window.updateInspectSelection.index === 1`));
+  await until("Cancel preparation did not become available", () => first.evaluate("!!window.finishPackageCancellation"));
+  assert.equal(await first.evaluate(`(() => {
+    const cancel = byId("cancel-package");
+    cancel.focus();
+    cancel.click();
+    return busy && document.activeElement === cancel && cancel.getAttribute("aria-disabled") === "true" &&
+      byId("package-status").textContent === "Остановка подготовки пакета…";
+  })()`), true);
+  await first.evaluate("window.finishPackageCancellation()");
+  await until("Cancellation did not unlock the original preparation", () => first.evaluate(`!busy &&
+    byId("package-status").textContent === "Проверка пакета отменена." && byId("package-status").dataset.tone === "" &&
+    byId("cancel-package").hidden && !byId("retry-package").disabled && document.activeElement === byId("retry-package")`));
+  assert.equal(await first.evaluate("window.packageTestRequests.length"), 1);
+  assert.equal(await first.evaluate("window.packageTestCancels"), 1);
+  await first.evaluate('byId("retry-package").click()');
+  await until("A draining preparation did not leave retry available", () => first.evaluate(`!busy &&
+    byId("package-status").dataset.tone === "warning" && !byId("retry-package").hidden &&
+    document.activeElement === byId("retry-package")`));
+  await first.evaluate('byId("retry-package").click()');
+  await until("Repeated preparation did not send the original selection", () => first.evaluate(`!busy &&
+    window.packageTestRequests.length === 3 && window.packageTestRequests.every(selection =>
+      selection.instanceId === ${JSON.stringify(decisions.counterpart)} && selection.index === 1)`));
   const catalog = await first.evaluate(`(() => {
     window.restoreUpdateTest();
     selectTab(byId("updates-tab"), true);
@@ -394,7 +426,12 @@ async function testWebview() {
           if (args.update.key === "A") firstRow = list.firstElementChild;
           else {
             staysConnected &&= firstRow === list.firstElementChild && completed() === 1;
-            if (cancelSecond) cancelQueuePlan();
+            if (cancelSecond) {
+              const cancel = byId("queue-cancel-plan");
+              cancel.focus();
+              cancel.click();
+              throw "Проверка пакета отменена.";
+            }
           }
           return { sha256: "fixture", drivers: [{ filesVerified: true, infPath: "test.inf", candidates: [
             { instanceId: args.update.instanceId, matchKind: "hardware" }
@@ -410,7 +447,9 @@ async function testWebview() {
       } };
       selectTab(byId("queue-tab"), true);
       await buildQueuePlan();
-      const cancelled = queuePlans.size === 1 && completed() === 1 && !list.lastElementChild.querySelector("dl");
+      const cancelled = queuePlans.size === 1 && completed() === 1 && !list.lastElementChild.querySelector("dl") &&
+        !busy && byId("queue-cancel-plan").hidden && document.activeElement === byId("queue-plan") &&
+        byId("queue-status").textContent === "Проверка очереди отменена. Готовые строки плана сохранены.";
       cancelSecond = false;
       await buildQueuePlan();
       window.queuePlanTest = {
