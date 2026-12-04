@@ -700,24 +700,38 @@ async function testWebview() {
       const core = window.__TAURI__.core;
       const previousQueue = driverQueue;
       const previousCandidates = windowsCandidates;
+      const previousPartial = windowsSearchPartial;
       const device = devices.find(item => item.isPresent);
       driverQueue = [0, 1].map(index => ({
         key: "blocker-" + index, instanceId: device.instanceId, device: device.name + " " + index, title: "Test driver",
         packageName: "original.cab", packageIndex: 0, state: "pending"
       }));
-      windowsCandidates = driverQueue.map((item, index) => ({ key: item.key,
-        packages: [{ name: index ? item.packageName : "replacement.cab" }],
+      const candidates = driverQueue.map(item => ({ key: item.key, title: item.title,
+        packages: [{ name: item.packageName }],
         matches: [{ instanceId: item.instanceId, kind: "HardwareId" }]
       }));
+      windowsCandidates = [{ ...candidates[0], packages: [{ name: "replacement.cab" }] }, candidates[1]];
       window.blockerCalls = [];
+      let rejectSearch;
       window.__TAURI__.core = { ...core, invoke: async name => {
         window.blockerCalls.push(name);
-        throw Error("A blocked queue item issued a command: " + name);
+        if (name === "scan_inventory") return inventory;
+        if (name === "search_updates") return window.cancelBlockerSearch
+          ? new Promise((_, reject) => { rejectSearch = reject; })
+          : { candidates, isPartial: false };
+        if (name === "cancel_search") {
+          rejectSearch(Error("Fixture search cancelled"));
+          return true;
+        }
+        if (name === "list_update_rules") return [...updateRules.values()];
+        throw Error("Unexpected queue command: " + name);
       } };
       window.finishBlockerTest = () => {
         window.__TAURI__.core = core;
         driverQueue = previousQueue;
         windowsCandidates = previousCandidates;
+        windowsSearchPartial = previousPartial;
+        displayUpdateResults();
         renderQueue();
       };
       selectTab(byId("queue-tab"), true);
@@ -738,6 +752,41 @@ async function testWebview() {
       focused: byId("queue-list").firstElementChild.contains(document.activeElement) && document.activeElement.textContent === "Убрать",
       states: driverQueue.map(item => item.state), calls: window.blockerCalls
     })`), { focused: true, states: ["pending", "pending"], calls: [] });
+
+    const omitFirstCandidate = `windowsCandidates = windowsCandidates.slice(1);
+      windowsSearchPartial = true; renderQueue(); byId("queue-next").focus();`;
+    const queueContext = `({
+      queue: driverQueue, stored: localStorage.getItem(queueStorage), queueVisible: !byId("queue").hidden,
+      rows: [...byId("queue-list").children].map(row => row.querySelector("strong").textContent),
+      current: byId("queue-list").firstElementChild.getAttribute("aria-current"),
+      next: byId("queue-next-device").textContent
+    })`;
+    const beforeRetry = await first.evaluate(`${omitFirstCandidate} ${queueContext}`);
+    assert.deepEqual(await first.evaluate(`({
+      action: byId("queue-next").textContent, reason: byId("queue-next-reason").textContent
+    })`), { action: "Повторить поиск", reason: "Пакет не найден в частичных результатах." });
+    await first.command("Input.dispatchKeyEvent", { type: "keyDown", ...enter, text: "\r", unmodifiedText: "\r" });
+    await first.command("Input.dispatchKeyEvent", { type: "keyUp", ...enter });
+    await until("Queue retry did not complete", () => first.evaluate('!busy && window.blockerCalls.includes("search_updates")'));
+    assert.deepEqual(await first.evaluate("window.blockerCalls"), ["scan_inventory", "search_updates", "list_update_rules"]);
+    assert.deepEqual(await first.evaluate(queueContext), beforeRetry);
+    assert.deepEqual(await first.evaluate(`({
+      action: byId("queue-next").textContent, focus: document.activeElement.id
+    })`), { action: "Подготовить следующий", focus: "queue-next" });
+
+    await first.evaluate(`${omitFirstCandidate}
+      window.blockerCalls.length = 0; window.cancelBlockerSearch = true; byId("queue-next").click();`);
+    await until("Queue retry did not start", () => first.evaluate("searchPending"));
+    await first.evaluate('window.__TAURI__.event.emit("update-search-started")', true);
+    await until("Queue retry could not be cancelled", () => first.evaluate('!byId("queue-cancel-search").hidden'));
+    await first.evaluate('byId("queue-cancel-search").focus(); byId("queue-cancel-search").click()');
+    await until("Queue retry cancellation did not complete", () => first.evaluate("!busy"));
+    assert.deepEqual(await first.evaluate("window.blockerCalls"), ["scan_inventory", "search_updates", "cancel_search"]);
+    assert.deepEqual(await first.evaluate(queueContext), beforeRetry);
+    assert.deepEqual(await first.evaluate(`({
+      action: byId("queue-next").textContent, focus: document.activeElement.id,
+      status: byId("queue-status").textContent, cancelHidden: byId("queue-cancel-search").hidden
+    })`), { action: "Проверить Windows Update", focus: "queue-next", status: "Поиск отменён.", cancelHidden: true });
   } finally {
     await first.evaluate("window.finishBlockerTest?.()");
     await first.command("Emulation.clearDeviceMetricsOverride", {});
@@ -1214,7 +1263,7 @@ async function testWebview() {
   } finally {
     await second.evaluate("window.restoreQueueTestStorage()");
   }
-  console.log("WebView queue ownership, interrupted handoff, write failures, exact journal reconciliation, recovery navigation, narrow queue blockers, local packages, inspection IDs and package progress passed.");
+  console.log("WebView queue ownership, interrupted handoff, write failures, exact journal reconciliation, recovery navigation, narrow queue blockers, partial search retries, local packages, inspection IDs and package progress passed.");
 }
 
 try {

@@ -1100,8 +1100,9 @@ function queuePackage(item) {
     }
   }
   const candidate = queueCandidatesByKey.get(item.key);
-  if (!candidate) return { index, reason: windowsSearchPartial ? "Пакет не найден в частичных результатах."
-    : "Windows Update больше не предлагает этот пакет." };
+  if (!candidate) return windowsSearchPartial
+    ? { index, reason: "Пакет не найден в частичных результатах.", action: "search" }
+    : { index, reason: "Windows Update больше не предлагает этот пакет." };
   const target = item.instanceId.toUpperCase();
   if (!candidate.matches?.some(match => keyOf(match.kind) === "hardwareid" && match.instanceId?.toUpperCase() === target)) {
     return { index, reason: "Нет точного совпадения с устройством." };
@@ -1126,7 +1127,8 @@ function queueNextAction(item) {
   const pkg = queuePackage(item);
   if (pkg.action === "hidden") return { label: "К скрытому обновлению", reason: pkg.reason, action: "hidden" };
   if (pkg.action === "search") return {
-    label: retry ? label : "Проверить Windows Update", reason: pkg.reason, action: "search"
+    label: windowsSearchPartial ? "Повторить поиск" : retry ? label : "Проверить Windows Update",
+    reason: pkg.reason, action: "search"
   };
   if (pkg.index < 0) return { label: "К строке очереди", reason: pkg.reason, action: "row" };
   const plan = queuePlans.get(item);
