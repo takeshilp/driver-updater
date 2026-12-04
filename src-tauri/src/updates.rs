@@ -56,10 +56,22 @@ pub enum UpdateSelection {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdatePackage {
     pub name: String,
+    pub package_key: String,
     #[serde(skip)]
     pub url: reqwest::Url,
+}
+
+impl UpdatePackage {
+    fn new(name: String, url: reqwest::Url) -> Self {
+        Self {
+            name,
+            package_key: crate::packages::package_resource_key(&url),
+            url,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -397,7 +409,7 @@ fn update_packages(update: &IUpdate) -> Vec<UpdatePackage> {
             };
             if let Some((name, url)) = crate::packages::windows_update_package(&value.to_string()) {
                 if visited.insert(url.clone()) {
-                    packages.push(UpdatePackage { name, url });
+                    packages.push(UpdatePackage::new(name, url));
                 }
             }
         }
@@ -527,6 +539,23 @@ pub fn find_match(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_filename_packages_have_distinct_keys_without_exposing_urls() {
+        let package = |url| {
+            let (name, url) = crate::packages::windows_update_package(url).unwrap();
+            UpdatePackage::new(name, url)
+        };
+        let first = package("https://download.windowsupdate.com/a/driver.cab");
+        let equivalent = package("http://download.windowsupdate.com/a/driver.cab#fragment");
+        let second = package("https://download.windowsupdate.com/b/driver.cab");
+        assert_eq!(first.name, second.name);
+        assert_eq!(first.package_key, equivalent.package_key);
+        assert_ne!(first.package_key, second.package_key);
+        let serialized = serde_json::to_value(&first).unwrap();
+        assert_eq!(serialized["packageKey"], first.package_key);
+        assert!(serialized.get("url").is_none());
+    }
 
     #[test]
     fn warnings_keep_distinct_hresult_codes_with_bounded_output() {

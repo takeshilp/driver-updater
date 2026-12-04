@@ -78,13 +78,51 @@ struct CheckedView {
     snapshot: Option<Arc<inventory::InventorySnapshot>>,
     package: Option<Arc<packages::PackageReport>>,
     updates: Option<Arc<updates::WindowsUpdateResult>>,
+    queue_plan: Option<QueuePlan>,
+}
+
+struct QueuePlan {
+    id: String,
+    snapshot: Option<Arc<inventory::InventorySnapshot>>,
 }
 
 type AppResult<T> = Result<T, String>;
 
 const STALE_INSPECTION: &str = "Результат проверки пакета изменился. Проверьте пакет повторно.";
+const STALE_QUEUE_PLAN: &str = "План очереди устарел. Рассчитайте его повторно.";
 
 impl CheckedView {
+    fn queue_plan_snapshot(&self, plan_id: &str) -> AppResult<&Arc<inventory::InventorySnapshot>> {
+        self.queue_plan
+            .as_ref()
+            .filter(|plan| plan.id == plan_id)
+            .and_then(|plan| plan.snapshot.as_ref())
+            .ok_or_else(|| STALE_QUEUE_PLAN.into())
+    }
+
+    fn take_queue_plan(&mut self, plan_id: &str) -> Option<QueuePlan> {
+        if self
+            .queue_plan
+            .as_ref()
+            .is_some_and(|plan| plan.id == plan_id)
+        {
+            self.queue_plan.take()
+        } else {
+            None
+        }
+    }
+
+    fn finish_queue_plan(
+        &mut self,
+        plan_id: &str,
+        snapshot: AppResult<inventory::InventorySnapshot>,
+    ) -> AppResult<()> {
+        let mut plan = self.take_queue_plan(plan_id).ok_or(STALE_QUEUE_PLAN)?;
+        plan.snapshot = Some(Arc::new(snapshot?));
+        self.queue_plan = Some(plan);
+        Ok(())
+    }
+
     fn inspected_package(&self, inspection_id: &str) -> AppResult<Arc<packages::PackageReport>> {
         self.package
             .as_ref()
@@ -106,9 +144,9 @@ impl CheckedView {
     }
 }
 
-#[test]
-fn reinspection_rejects_stale_identity_even_with_the_same_inf_sha256() {
-    let snapshot = inventory::InventorySnapshot {
+#[cfg(test)]
+fn empty_inventory() -> inventory::InventorySnapshot {
+    inventory::InventorySnapshot {
         computer: inventory::ComputerProfile {
             manufacturer: None,
             model: None,
@@ -118,7 +156,46 @@ fn reinspection_rejects_stale_identity_even_with_the_same_inf_sha256() {
         },
         devices: Vec::new(),
         captured_at: time::OffsetDateTime::UNIX_EPOCH,
+    }
+}
+
+#[test]
+fn queue_plan_rejects_stale_results_and_close_requests() {
+    let active = |id: &str| QueuePlan {
+        id: id.into(),
+        snapshot: None,
     };
+    let mut view = CheckedView {
+        snapshot: Some(Arc::new(empty_inventory())),
+        queue_plan: Some(active("first")),
+        ..Default::default()
+    };
+    assert!(matches!(view.queue_plan_snapshot("first"), Err(error) if error == STALE_QUEUE_PLAN));
+    view.queue_plan = Some(active("second"));
+    assert_eq!(
+        view.finish_queue_plan("first", Ok(empty_inventory())),
+        Err(STALE_QUEUE_PLAN.into())
+    );
+    assert!(view.take_queue_plan("first").is_none());
+    view.finish_queue_plan("second", Ok(empty_inventory()))
+        .unwrap();
+    assert!(view.queue_plan_snapshot("second").is_ok());
+    assert!(view.queue_plan_snapshot("first").is_err());
+
+    view = CheckedView {
+        snapshot: Some(Arc::new(empty_inventory())),
+        ..Default::default()
+    };
+    assert!(view.queue_plan_snapshot("second").is_err());
+    assert!(
+        view.finish_queue_plan("second", Ok(empty_inventory()))
+            .is_err()
+    );
+}
+
+#[test]
+fn reinspection_rejects_stale_identity_even_with_the_same_inf_sha256() {
+    let snapshot = empty_inventory();
     let work = tempfile::tempdir().unwrap();
     let path = work.path().join("fixture.inf");
     std::fs::write(&path, "[Version]\nSignature=\"$Windows NT$\"\n").unwrap();
@@ -173,6 +250,11 @@ async fn blocking<T: Send + 'static>(
 async fn scan_inventory(
     state: State<'_, AppState>,
 ) -> AppResult<Arc<inventory::InventorySnapshot>> {
+    state
+        .view
+        .lock()
+        .map_err(|error| error.to_string())?
+        .queue_plan = None;
     cancel_search(state.clone())?;
     cancel_package(state.clone())?;
     let snapshot = Arc::new(blocking(inventory::scan).await?);
@@ -429,6 +511,7 @@ fn open_update_catalog(
 #[serde(rename_all = "camelCase")]
 struct UpdateDownload {
     key: String,
+    package_key: String,
     index: usize,
     instance_id: Option<String>,
 }
@@ -525,7 +608,8 @@ async fn inspect_package(
                 let package = candidate
                     .packages
                     .get(selection.index)
-                    .ok_or("Ссылка на пакет больше недоступна.")?;
+                    .filter(|package| package.package_key == selection.package_key)
+                    .ok_or("Файл пакета изменился. Выберите его повторно.")?;
                 let targets: std::collections::HashSet<_> = candidate
                     .matches
                     .iter()
@@ -738,8 +822,60 @@ async fn preview_installation(
     inf_path: String,
     instance_id: String,
 ) -> AppResult<installation::InstallationPreview> {
-    let (_, preview) = checked_installation(&state, &inspection_id, inf_path, instance_id).await?;
+    let (_, preview) =
+        checked_installation(&state, &inspection_id, inf_path, instance_id, None).await?;
     Ok(preview)
+}
+
+#[tauri::command]
+async fn begin_queue_plan(state: State<'_, AppState>) -> AppResult<String> {
+    let mut token = [0; 16];
+    getrandom::fill(&mut token).map_err(|error| error.to_string())?;
+    let plan_id = hex::encode(token);
+    state
+        .view
+        .lock()
+        .map_err(|error| error.to_string())?
+        .queue_plan = Some(QueuePlan {
+        id: plan_id.clone(),
+        snapshot: None,
+    });
+    let snapshot = blocking(inventory::scan).await;
+    state
+        .view
+        .lock()
+        .map_err(|error| error.to_string())?
+        .finish_queue_plan(&plan_id, snapshot)?;
+    Ok(plan_id)
+}
+
+#[tauri::command]
+async fn preview_queue_installation(
+    state: State<'_, AppState>,
+    plan_id: String,
+    inspection_id: String,
+    inf_path: String,
+    instance_id: String,
+) -> AppResult<installation::InstallationPreview> {
+    let (_, preview) = checked_installation(
+        &state,
+        &inspection_id,
+        inf_path,
+        instance_id,
+        Some(&plan_id),
+    )
+    .await?;
+    Ok(preview)
+}
+
+#[tauri::command]
+fn end_queue_plan(state: State<'_, AppState>, plan_id: String) -> AppResult<()> {
+    state
+        .view
+        .lock()
+        .map_err(|error| error.to_string())?
+        .take_queue_plan(&plan_id);
+    Ok(())
 }
 
 async fn checked_installation(
@@ -747,18 +883,22 @@ async fn checked_installation(
     inspection_id: &str,
     inf_path: String,
     instance_id: String,
+    plan_id: Option<&str>,
 ) -> AppResult<(
     Arc<packages::PackageReport>,
     installation::InstallationPreview,
 )> {
-    let (snapshot, package) = {
+    let (snapshot, package, queue_snapshot) = {
         let view = state.view.lock().map_err(|error| error.to_string())?;
         let package = view.inspected_package(inspection_id)?;
         let snapshot = view
             .snapshot
             .clone()
             .ok_or("Сначала просканируйте устройства.")?;
-        (snapshot, package)
+        let queue_snapshot = plan_id
+            .map(|id| view.queue_plan_snapshot(id).cloned())
+            .transpose()?;
+        (snapshot, package, queue_snapshot)
     };
     if let Some(key) = &package.update_key {
         if update_rules::is_hidden(&state.work, key)? {
@@ -778,8 +918,15 @@ async fn checked_installation(
                 .iter()
                 .find(|item| item.instance_id.eq_ignore_ascii_case(&instance_id))
                 .ok_or("Пакет не сопоставлен с выбранным устройством.")?;
-            let fresh = inventory::scan()?;
-            let device = fresh
+            let fresh;
+            let inventory = match queue_snapshot.as_deref() {
+                Some(snapshot) => snapshot,
+                None => {
+                    fresh = inventory::scan()?;
+                    &fresh
+                }
+            };
+            let device = inventory
                 .devices
                 .iter()
                 .find(|item| item.instance_id.eq_ignore_ascii_case(&instance_id))
@@ -797,6 +944,9 @@ async fn checked_installation(
     {
         return Err("Результаты изменились. Запросите план повторно.".into());
     }
+    if let Some(plan_id) = plan_id {
+        view.queue_plan_snapshot(plan_id)?;
+    }
     Ok((package, preview?))
 }
 
@@ -810,7 +960,7 @@ async fn create_driver_backup(
     current_version: String,
 ) -> AppResult<installation::DriverBackup> {
     let (package, plan) =
-        checked_installation(&state, &inspection_id, inf_path, instance_id.clone()).await?;
+        checked_installation(&state, &inspection_id, inf_path, instance_id.clone(), None).await?;
     if !plan
         .current_inf
         .as_deref()
@@ -929,6 +1079,7 @@ async fn apply_driver_update(
         &selection.inspection_id,
         selection.inf_path.clone(),
         selection.instance_id.clone(),
+        None,
     )
     .await?;
     if !plan.allows_update(&selection.current_inf, &selection.current_version) {
@@ -1029,6 +1180,30 @@ async fn list_driver_changes(
     let work = state.work.clone();
     let snapshot = state.snapshot().ok();
     blocking(move || installation::history::list(&work, &instance_id, snapshot.as_deref())).await
+}
+
+#[tauri::command]
+async fn list_recent_driver_changes(
+    state: State<'_, AppState>,
+    mut known_instance_ids: Vec<String>,
+) -> AppResult<Vec<installation::history::DriverChange>> {
+    let work = state.work.clone();
+    let snapshot = state.snapshot().ok();
+    blocking(move || {
+        if let Some(snapshot) = snapshot {
+            known_instance_ids.extend(
+                snapshot
+                    .devices
+                    .iter()
+                    .map(|device| device.instance_id.clone()),
+            );
+        }
+        if let Ok(backups) = installation::list_backups(&work, None) {
+            known_instance_ids.extend(backups.into_iter().map(|backup| backup.instance_id));
+        }
+        installation::history::list_recent(&work, &known_instance_ids)
+    })
+    .await
 }
 
 #[derive(serde::Serialize)]
@@ -1180,12 +1355,16 @@ fn main() {
             export_driver_bundle,
             cancel_package,
             preview_installation,
+            begin_queue_plan,
+            preview_queue_installation,
+            end_queue_plan,
             create_driver_backup,
             list_driver_backups,
             verify_driver_backup,
             restore_driver_backup,
             rollback_driver_with_windows,
             apply_driver_update,
+            list_recent_driver_changes,
             list_driver_changes
         ])
         .run(tauri::generate_context!())

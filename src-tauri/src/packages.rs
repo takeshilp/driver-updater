@@ -1,6 +1,7 @@
 mod archive;
 mod bundle;
 mod download;
+pub(crate) use download::resource_key as package_resource_key;
 mod inf;
 
 use crate::inventory::InventorySnapshot;

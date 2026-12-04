@@ -35,6 +35,7 @@ let windowsCandidates = null;
 let windowsSearchPartial = false;
 let updateRules = new Map();
 const updateChoices = new WeakMap();
+let queueBatch = null;
 let showHiddenUpdates = false;
 let updateDevice = null;
 let searchPending = false;
@@ -49,6 +50,7 @@ const packageFinishing = "Завершается предыдущая прове
 const packageStale = "Результат проверки пакета изменился. Проверьте пакет повторно.";
 let appDownloadActive = false;
 let backupLibrary = null;
+let recentDriverChanges = null;
 const driverResultStorage = "driver-last-result-v1";
 let lastDriverResult = null;
 let recoveryReturn = null;
@@ -616,6 +618,68 @@ function loadBackupLibrary() {
   }, error => setStatus("library-status", parts(" ", "Не удалось прочитать список копий.", errorDetails(error)), "error"));
 }
 
+function filterRecentDriverChanges() {
+  const list = byId("recent-change-list");
+  const query = byId("recent-change-filter").value.trim().toLocaleLowerCase("ru");
+  const attentionOnly = byId("recent-change-attention").checked;
+  const attention = ["started", "restart_required", "partial", "failed", "unchanged", "no_backup"];
+  const queueNames = new Map(driverQueue.map(item => [item.instanceId.toUpperCase(), item.device]));
+  list.replaceChildren();
+  for (const change of recentDriverChanges ?? []) {
+    if (attentionOnly && !attention.includes(change.outcome)) continue;
+    const id = change.instanceId?.toUpperCase();
+    const name = deviceName(devicesById.get(id)?.name) || queueNames.get(id) ||
+      (id && lastDriverResult?.instanceId.toUpperCase() === id ? lastDriverResult.device : "") ||
+      "Устройство вне списка";
+    const [outcome, tone] = driverOutcomeLabels[change.outcome] ?? ["Результат неизвестен", "warning"];
+    if (query && ![name, change.instanceId, change.previousVersion, change.selectedVersion]
+      .some(value => value?.toLocaleLowerCase("ru").includes(query))) continue;
+    const row = element("li", "detail-item");
+    const header = element("div", "tools");
+    const status = element("span", "status", outcome);
+    status.dataset.tone = tone;
+    header.append(element("strong", "", name), status);
+    row.append(header, element("p", "label", parts(" · ", driverActionLabels[change.action],
+      parts(" → ", change.previousVersion, change.selectedVersion), backupDate(change.time))));
+    if (change.instanceId && change.historyId) {
+      const open = element("button", "button", "Открыть запись");
+      open.type = "button";
+      open.dataset.recentChangeOpen = "";
+      open.disabled = busy;
+      open.setAttribute("aria-label", parts(" · ", "Открыть запись", name, backupDate(change.time)));
+      open.addEventListener("click", () => openDeviceRecovery(change.instanceId, open, {
+        history: true, historyId: change.historyId, name
+      }));
+      row.append(open);
+    }
+    list.append(row);
+  }
+  const empty = byId("recent-change-empty");
+  empty.hidden = !!list.childElementCount || !recentDriverChanges;
+  empty.textContent = recentDriverChanges?.length ? "По заданным условиям записей нет." : "Операций пока нет.";
+}
+
+function loadRecentDriverChanges() {
+  return operation(async () => {
+    setStatus("library-status", "Чтение журнала операций…", "busy");
+    recentDriverChanges = await invoke("list_recent_driver_changes", {
+      knownInstanceIds: driverQueue.map(item => item.instanceId)
+    });
+    filterRecentDriverChanges();
+    setStatus("library-status", "");
+  }, error => setStatus("library-status", parts(" ", "Не удалось прочитать журнал операций.", errorDetails(error)), "error"));
+}
+
+function showRecoveryLibrary(showHistory) {
+  byId("backup-library").hidden = showHistory;
+  byId("recent-driver-changes").hidden = !showHistory;
+  byId("show-backup-library").setAttribute("aria-pressed", String(!showHistory));
+  byId("show-recent-changes").setAttribute("aria-pressed", String(showHistory));
+  setStatus("library-status", "");
+  if (showHistory && !recentDriverChanges) loadRecentDriverChanges();
+  if (!showHistory && !backupLibrary) loadBackupLibrary();
+}
+
 function appendDriverHistory(parent, instanceId, sectionId = "device-history") {
   const section = detailGroup(parent, "История драйверов");
   section.id = sectionId;
@@ -743,7 +807,7 @@ const updateResults = resultList("update", candidate => ({
     appendUpdateRuleActions(details, candidate);
   } else {
     appendUpdatePackage(details, actionBar, candidate, label);
-    appendUpdateRuleActions(details, candidate);
+    if (!queueBatch) appendUpdateRuleActions(details, candidate);
   }
   const technical = element("details", "detail-group update-technical");
   technical.append(element("summary", "", "Технические сведения"));
@@ -768,6 +832,13 @@ const updateResults = resultList("update", candidate => ({
 });
 
 function displayUpdateResults(preferredKey) {
+  let batchNeedsFocus = false;
+  if (queueBatch && !queueBatchIsCurrent()) {
+    batchNeedsFocus = byId("queue-batch-tools").contains(document.activeElement) ||
+      byId("update-actions").contains(document.activeElement) || byId("update-details").contains(document.activeElement);
+    clearQueueBatch("Результаты изменились. Выберите пакеты заново.", "warning");
+  }
+  updateQueueBatchControls();
   const items = windowsCandidates ?? [];
   let eligible;
   if (showHiddenUpdates) {
@@ -799,6 +870,7 @@ function displayUpdateResults(preferredKey) {
   byId("update-device-name").textContent = deviceName(updateDevice?.name);
   updateDeviceAction();
   updateResults.set(visible, message, preferredKey ? visible.findIndex(candidate => candidate.key === preferredKey) : undefined);
+  if (batchNeedsFocus) focusQueueBatchReturn();
 }
 
 function matchesDevice(candidate, instanceId) {
@@ -877,11 +949,20 @@ function appendUpdateRuleActions(parent, candidate) {
 function appendUpdatePackage(parent, actionBar, candidate, label) {
   const section = element("section", "detail-group update-package");
   parent.append(section);
-  const targets = updateTargets(candidate);
-  let choice = updateChoices.get(candidate);
+  const batch = queueBatch;
+  const choices = batch?.choices ?? updateChoices;
+  let targets = updateTargets(candidate);
+  if (batch) {
+    targets = targets.filter(isQueueBatchMatch);
+    if (!targets.length || !candidate.key || !candidate.packages?.length) {
+      section.append(element("p", "label", "Для набора нужен файл пакета и точное совпадение с подключённым устройством."));
+      return;
+    }
+  }
+  let choice = choices.get(candidate);
   if (!choice) {
-    choice = { targetId: "", packageIndex: 0 };
-    updateChoices.set(candidate, choice);
+    choice = { targetId: "", packageIndex: batch ? -1 : 0 };
+    choices.set(candidate, choice);
   }
   const canDownload = Boolean(candidate.key && candidate.packages?.length);
   const form = element("form", "plan-form update-package-form");
@@ -909,7 +990,13 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
     }
     const savedIndex = targets.findIndex(match => match.instanceId.toUpperCase() === choice.targetId);
     const exactIndex = targets.findIndex(isExactUpdateMatch);
-    target.selectedIndex = savedIndex >= 0 ? savedIndex : Math.max(0, exactIndex);
+    if (batch) {
+      const option = element("option", "", "Выберите устройство");
+      option.value = "";
+      option.disabled = true;
+      target.prepend(option);
+    }
+    target.selectedIndex = batch ? savedIndex + 1 : savedIndex >= 0 ? savedIndex : Math.max(0, exactIndex);
     form.append(targetLabel, target);
   }
   const evidence = element("div", "update-evidence");
@@ -919,14 +1006,17 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
   const note = element("span", "label");
   evidence.append(matchLabel, version, note);
   form.append(evidence);
-  const actionableMatch = () => targets[target?.selectedIndex ?? 0];
+  const actionableMatch = () => targets[target ? Number.parseInt(target.value, 10) : 0];
   let add;
+  let select;
+  let batchPair;
   function showEvidence() {
     const match = actionableMatch();
     const exact = isExactUpdateMatch(match);
     const device = match && devicesById.get(match.instanceId.toUpperCase());
     const name = targets.length === 1 ? deviceName(match?.deviceName) : "";
-    matchLabel.textContent = parts(" · ", name && name !== label.title ? name : "", exact ? "Точное совпадение по ИД"
+    matchLabel.textContent = parts(" · ", name && (batch || name !== label.title) ? name : "", exact ? "Точное совпадение по ИД"
+      : batch ? "Выберите устройство для этого пакета."
       : match ? "Совпадение по совместимому ИД" : "Windows Update не указал устройство");
     const proposed = candidate.version || label.listedVersion;
     version.textContent = proposed
@@ -935,28 +1025,81 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
       : device?.driverVersion ? `Установлен ${device.driverVersion}` : "";
     note.textContent = exact ? "Подпись и файлы проверяются при подготовке пакета."
       : match ? "Совпадение по совместимому ИД требует ручной проверки пакета." : "";
-    if (add) add.hidden = !exact;
+    if (add) {
+      add.hidden = !exact;
+      const existing = activeQueueItem(match?.instanceId.toUpperCase());
+      add.textContent = canReplaceQueuedPackage(existing, candidate) ? "Заменить файл в очереди" : "В очередь";
+    }
+    if (batchPair) {
+      const id = match?.instanceId.toUpperCase();
+      const index = select ? Number.parseInt(select.value, 10) : 0;
+      const previous = batch.pairs.get(id);
+      const selected = previous?.candidate === candidate && previous.item.packageIndex === index;
+      const existing = activeQueueItem(id);
+      batchPair.textContent = selected ? "Снять выбор" : previous ? "Заменить в наборе" : "Выбрать пару";
+      batchPair.hidden = !exact || !candidate.packages[index]?.name || Boolean(existing && !selected);
+      if (existing) note.textContent = "Для этого устройства уже есть драйвер в очереди.";
+      else if (previous && !selected) note.textContent = "Сейчас в наборе: " + queueBatchPackageLabel(previous);
+      if (exact && candidate.packages[index]?.name) {
+        version.textContent = parts(" · ", version.textContent, updatePackageName(candidate, index));
+      }
+    }
   }
   target?.addEventListener("change", () => {
     choice.targetId = actionableMatch()?.instanceId.toUpperCase() ?? "";
     showEvidence();
   });
   if (canDownload) {
-    let select;
     if (candidate.packages.length > 1) {
       const label = element("label", "label", "Файл пакета");
       label.htmlFor = "update-package";
       select = element("select", "plan-device");
       select.id = "update-package";
       select.dataset.updateAction = "";
-      for (const [index, item] of candidate.packages.entries()) {
-        const option = element("option", "", item.name);
+      select.disabled = busy;
+      if (batch) {
+        const option = element("option", "", "Выберите файл пакета");
+        option.value = "";
+        option.disabled = true;
+        select.append(option);
+      }
+      for (const index of candidate.packages.keys()) {
+        const option = element("option", "", updatePackageName(candidate, index));
         option.value = String(index);
         select.append(option);
       }
-      select.selectedIndex = choice.packageIndex;
-      select.addEventListener("change", () => { choice.packageIndex = select.selectedIndex; });
+      select.selectedIndex = batch ? choice.packageIndex + 1 : choice.packageIndex;
+      select.addEventListener("change", () => {
+        choice.packageIndex = select.selectedIndex - Number(Boolean(batch));
+        showEvidence();
+      });
       form.append(label, select);
+    }
+    if (batch) {
+      batchPair = element("button", "button", "Выбрать пару");
+      batchPair.id = "queue-batch-pair";
+      batchPair.type = "button";
+      batchPair.dataset.updateAction = "";
+      batchPair.dataset.queueWrite = "";
+      batchPair.disabled = busy || !queueWritable;
+      batchPair.addEventListener("click", () => {
+        if (busy || !queueWritable || batch !== queueBatch || !queueBatchIsCurrent() || !section.isConnected) return;
+        const match = actionableMatch();
+        const index = select ? Number.parseInt(select.value, 10) : 0;
+        const item = queueUpdateItem(candidate, index, match);
+        if (!item || !isQueueBatchMatch(match) || updateRules.has(candidate.key)) return;
+        const id = item.instanceId.toUpperCase();
+        const previous = batch.pairs.get(id);
+        if (previous?.candidate === candidate && previous.item.packageIndex === index) batch.pairs.delete(id);
+        else if (!activeQueueItem(id)) batch.pairs.set(id, { candidate, item });
+        updateQueueBatchControls();
+        showEvidence();
+      });
+      form.addEventListener("submit", event => event.preventDefault());
+      actionBar.append(batchPair);
+      actionBar.hidden = false;
+      showEvidence();
+      return;
     }
     const prepare = element("button", "button primary", "Проверить пакет");
     prepare.type = "submit";
@@ -975,14 +1118,16 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
         const match = actionableMatch();
         if (busy || !queueWritable || !isExactUpdateMatch(match)) return;
         addToQueue(candidate, Number(select?.value ?? 0), match);
+        showEvidence();
       });
     }
     form.addEventListener("submit", event => {
       event.preventDefault();
       if (busy || !section.isConnected) return;
+      const index = Number(select?.value ?? 0);
       selectTab(byId("packages-tab"), true);
       inspectPackage(undefined, {
-        key: candidate.key, index: Number(select?.value ?? 0),
+        key: candidate.key, index, packageKey: candidate.packages[index]?.packageKey,
         instanceId: actionableMatch()?.instanceId ?? updateDevice?.instanceId
       });
     });
@@ -1044,7 +1189,8 @@ function saveDriverQueue(undo) {
     return true;
   } catch {
     undo?.();
-    setStatus("queue-storage-warning", "Не удалось сохранить очередь на диск. Изменения доступны в текущем сеансе.", "warning");
+    setStatus("queue-storage-warning", undo ? "Не удалось сохранить очередь на диск."
+      : "Не удалось сохранить очередь на диск. Изменения доступны в текущем сеансе.", "warning");
     return false;
   } finally {
     renderQueue();
@@ -1065,19 +1211,159 @@ function updateTargets(candidate) {
   return [...targets.values()];
 }
 
+function updatePackageName(candidate, index) {
+  const { name } = candidate.packages[index];
+  return candidate.packages.some((pkg, position) => pkg.name === name && position !== index)
+    ? `${name} (файл ${numberFormat.format(index + 1)})` : name;
+}
+
+function queueUpdateItem(candidate, packageIndex, target) {
+  const pkg = candidate.packages?.[packageIndex];
+  if (!candidate.key || !isExactUpdateMatch(target) || !target.instanceId || !pkg?.name) return null;
+  return { key: candidate.key, packageIndex, packageName: pkg.name, packageKey: pkg.packageKey,
+    instanceId: target.instanceId, device: deviceName(target.deviceName) || target.instanceId,
+    title: updateLabel(candidate).title, state: "pending" };
+}
+
+function activeQueueItem(id) {
+  return id && driverQueue.find(item => item.state !== "installed" && item.instanceId.toUpperCase() === id);
+}
+
+function appendQueueItems(items) {
+  if (!queueWritable) return false;
+  const previous = driverQueue;
+  driverQueue = driverQueue.concat(items);
+  return saveDriverQueue(() => { driverQueue = previous; });
+}
+
+function canReplaceQueuedPackage(existing, candidate) {
+  return existing?.key === candidate.key && ["pending", "review"].includes(existing.state) &&
+    queuePackage(existing).action === "choose-package";
+}
+
+function replaceQueuedPackage(existing, item) {
+  const { packageIndex, packageName, packageKey } = item;
+  const previous = { packageIndex: existing.packageIndex, packageName: existing.packageName, packageKey: existing.packageKey };
+  const plan = queuePlans.get(existing);
+  queuePlans.delete(existing);
+  Object.assign(existing, { packageIndex, packageName, packageKey });
+  if (!saveDriverQueue(() => {
+    Object.assign(existing, previous);
+    if (plan) queuePlans.set(existing, plan);
+  })) return false;
+  if (preparedQueueItem === existing || packageRetry?.queueItem === existing) {
+    clearPackagePreview();
+    renderQueue();
+  }
+  return true;
+}
+
 function addToQueue(candidate, packageIndex, target) {
   if (!queueWritable) return;
-  const packageName = candidate.packages?.[packageIndex]?.name;
-  if (!target || !packageName) return;
-  const existing = driverQueue.find(item => item.instanceId.toUpperCase() === target.instanceId.toUpperCase() && item.state !== "installed");
-  if (existing) {
+  const item = queueUpdateItem(candidate, packageIndex, target);
+  if (!item) return;
+  const existing = activeQueueItem(item.instanceId.toUpperCase());
+  if (existing && !canReplaceQueuedPackage(existing, candidate)) {
     setStatus("update-status", "Для этого устройства уже есть драйвер в очереди.", "warning");
     return;
   }
-  driverQueue.push({ key: candidate.key, packageIndex, packageName, instanceId: target.instanceId,
-    device: deviceName(target.deviceName) || target.instanceId, title: updateLabel(candidate).title, state: "pending" });
-  saveDriverQueue();
-  setStatus("update-status", "Драйвер добавлен в очередь.", "ok");
+  const saved = existing ? replaceQueuedPackage(existing, item) : appendQueueItems([item]);
+  if (saved) setStatus("update-status", existing ? "Файл пакета в очереди заменён." : "Драйвер добавлен в очередь.", "ok");
+  else setStatus("update-status", "Не удалось сохранить очередь. Повторите попытку.", "error");
+}
+
+function isQueueBatchMatch(match) {
+  return isExactUpdateMatch(match) && devicesById.get(match.instanceId?.toUpperCase())?.isPresent;
+}
+
+function queueBatchIsCurrent() {
+  return queueBatch && !showHiddenUpdates && queueBatch.results === windowsCandidates && queueBatch.devices === devicesById;
+}
+
+function updateQueueBatchControls() {
+  const start = byId("start-queue-batch");
+  start.hidden = Boolean(queueBatch) || showHiddenUpdates || !windowsCandidates?.some(candidate =>
+    candidate.key && candidate.packages?.length && !updateRules.has(candidate.key) && candidate.matches?.some(isQueueBatchMatch));
+  start.disabled = busy || !queueWritable;
+  byId("queue-batch-tools").hidden = !queueBatch;
+  const count = queueBatch?.pairs.size ?? 0;
+  byId("queue-batch-count").textContent = queueBatch ? `Выбрано устройств · ${numberFormat.format(count)}` : "";
+  byId("review-queue-batch").disabled = busy || !queueWritable || !count;
+  byId("confirm-queue-batch").disabled = busy || !queueWritable || !count;
+}
+
+function clearQueueBatch(message = "", tone = "") {
+  queueBatch = null;
+  byId("queue-batch-dialog").close();
+  byId("queue-batch-list").replaceChildren();
+  setStatus("queue-batch-status", message, tone);
+}
+
+function focusQueueBatchReturn() {
+  if (byId("updates").hidden || byId("queue-batch-dialog").open) return;
+  const button = byId(queueBatch ? "review-queue-batch" : "start-queue-batch");
+  (button.hidden || button.disabled ? byId("updates-tab") : button).focus();
+}
+
+function queueBatchPackageLabel({ candidate, item }) {
+  return parts(" · ", candidate.title, candidate.version || updateLabel(candidate).listedVersion,
+    updatePackageName(candidate, item.packageIndex));
+}
+
+function renderQueueBatchReview() {
+  const list = byId("queue-batch-list");
+  list.replaceChildren();
+  setStatus("queue-batch-confirm-status", "");
+  for (const [id, pair] of queueBatch.pairs) {
+    const row = element("li", "");
+    const info = element("div", "");
+    info.append(element("strong", "", pair.item.device),
+      element("p", "label", queueBatchPackageLabel(pair)), element("p", "label", pair.item.instanceId));
+    const remove = element("button", "button", "Снять выбор");
+    remove.type = "button";
+    remove.dataset.removeQueueBatchPair = "";
+    remove.setAttribute("aria-label", `Снять выбор для ${pair.item.device} (${pair.item.instanceId})`);
+    remove.addEventListener("click", () => {
+      if (!queueBatch || !row.isConnected) return;
+      const index = [...list.children].indexOf(row);
+      queueBatch.pairs.delete(id);
+      renderQueueBatchReview();
+      displayUpdateResults();
+      const next = list.children[Math.min(index, list.children.length - 1)]?.querySelector("button");
+      (next ?? byId("back-queue-batch")).focus();
+    });
+    row.append(info, remove);
+    list.append(row);
+  }
+  if (!list.childElementCount) setStatus("queue-batch-confirm-status", "Пакеты не выбраны.");
+}
+
+function confirmQueueBatch() {
+  if (busy || !queueWritable || !queueBatch?.pairs.size || !byId("queue-batch-dialog").open) return;
+  const current = new Set(windowsCandidates);
+  const pairs = [...queueBatch.pairs.values()];
+  if (!queueBatchIsCurrent() || pairs.some(({ candidate, item }) => {
+    const pkg = candidate.packages?.[item.packageIndex];
+    return !current.has(candidate) || updateRules.has(item.key) || pkg?.name !== item.packageName ||
+      pkg?.packageKey !== item.packageKey || !candidate.matches?.some(match => isQueueBatchMatch(match) &&
+        match.instanceId.toUpperCase() === item.instanceId.toUpperCase());
+  })) {
+    clearQueueBatch("Результаты изменились. Выберите пакеты заново.", "warning");
+    displayUpdateResults();
+    return;
+  }
+  const occupied = new Set(driverQueue.filter(item => item.state !== "installed").map(item => item.instanceId.toUpperCase()));
+  const conflict = pairs.find(({ item }) => occupied.has(item.instanceId.toUpperCase()));
+  if (conflict) {
+    setStatus("queue-batch-confirm-status", `Для устройства «${conflict.item.device}» уже есть драйвер в очереди. Снимите его выбор в наборе.`, "warning");
+    return;
+  }
+  if (!appendQueueItems(pairs.map(({ item }) => item))) {
+    setStatus("queue-batch-confirm-status", "Не удалось сохранить очередь. Повторите добавление.", "error");
+    return;
+  }
+  clearQueueBatch(`Добавлено в очередь · ${numberFormat.format(pairs.length)}`, "ok");
+  displayUpdateResults();
 }
 
 function nextQueueItem() {
@@ -1107,10 +1393,17 @@ function queuePackage(item) {
   if (!candidate.matches?.some(match => keyOf(match.kind) === "hardwareid" && match.instanceId?.toUpperCase() === target)) {
     return { index, reason: "Нет точного совпадения с устройством." };
   }
-  const matches = candidate.packages?.map((pkg, index) => pkg.name === item.packageName ? index : -1)
-    .filter(index => index >= 0) ?? [];
-  const packageIndex = matches.includes(item.packageIndex) ? item.packageIndex : matches.length === 1 ? matches[0] : -1;
-  return { index: packageIndex, reason: packageIndex < 0 ? "Выбранный файл пакета недоступен." : "Пакет доступен для проверки." };
+  const matches = candidate.packages?.map((pkg, index) =>
+    (item.packageKey ? pkg.packageKey === item.packageKey : pkg.name === item.packageName) ? index : -1
+  ).filter(index => index >= 0) ?? [];
+  if (matches.length !== 1) {
+    if (item.packageKey || matches.length > 1) return {
+      index, reason: "Файл пакета изменился или совпадает по имени с другим. Выберите файл повторно.", action: "choose-package"
+    };
+    return { index, reason: "Выбранный файл пакета недоступен." };
+  }
+  const packageIndex = matches[0];
+  return { index: packageIndex, packageKey: candidate.packages[packageIndex].packageKey, reason: "Пакет доступен для проверки." };
 }
 
 function queueNextAction(item) {
@@ -1130,6 +1423,7 @@ function queueNextAction(item) {
     label: windowsSearchPartial ? "Повторить поиск" : retry ? label : "Проверить Windows Update",
     reason: pkg.reason, action: "search"
   };
+  if (pkg.action === "choose-package") return { label: "Выбрать файл", reason: pkg.reason, action: pkg.action };
   if (pkg.index < 0) return { label: "К строке очереди", reason: pkg.reason, action: "row" };
   const plan = queuePlans.get(item);
   if (plan?.noExactMatch) return { label: "К строке очереди", reason: plan.message, action: "row" };
@@ -1141,7 +1435,7 @@ function queueNextAction(item) {
   if (item.state === "pending" && preparedQueueItem === item && packageReport) return {
     label: "Открыть проверенный пакет", reason: "Откройте план установки для этого устройства.", action: "prepared"
   };
-  return { label, index: pkg.index, reason: plan?.message ??
+  return { label, index: pkg.index, packageKey: pkg.packageKey, reason: plan?.message ??
     (blockers.length ? plan.preview.rollbackState === "inbox_available"
       ? "Сохраните запись для отката к встроенному драйверу." : "Создайте резервную копию текущего драйвера."
       : retry ? "Снова проверьте пакет и текущий драйвер устройства." : "Проверьте пакет перед установкой.") };
@@ -1183,11 +1477,16 @@ async function buildQueuePlan() {
       for (const [position, item] of entries.entries()) {
         if (draft.cancelled) break;
         setStatus("queue-status", `Проверка ${position + 1} из ${entries.length} · ${item.device}`, "busy");
+        const selected = queuePackage(item);
+        if (selected.index >= 0 && !draft.planId) {
+          draft.planId = await invoke("begin_queue_plan");
+          if (draft.cancelled) break;
+        }
         try {
-          const result = await previewQueueItem(item, draft);
+          const result = await previewQueueItem(item, draft, selected);
           if (!draft.cancelled) queuePlans.set(item, result);
         } catch (error) {
-          if (!draft.cancelled && errorDetails(error) === packageFinishing) throw error;
+          if (!draft.cancelled && [packageFinishing, "План очереди устарел. Рассчитайте его повторно."].includes(errorDetails(error))) throw error;
           if (!draft.cancelled) queuePlans.set(item, {
             message: parts(" ", "Не удалось проверить пакет.", errorDetails(error))
           });
@@ -1202,6 +1501,7 @@ async function buildQueuePlan() {
         : `Можно подготовить к установке ${ready} из ${entries.length}.`,
         draft.cancelled ? "" : ready !== entries.length ? "warning" : "ok");
     } finally {
+      if (draft.planId) await invoke("end_queue_plan", { planId: draft.planId }).catch(() => {});
       queueDraft = null;
       restoreFocus = document.activeElement === cancel;
       cancel.hidden = true;
@@ -1214,10 +1514,9 @@ async function buildQueuePlan() {
   if (restoreFocus && !byId("queue").hidden) byId("queue-plan").focus();
 }
 
-async function previewQueueItem(item, draft) {
-  const { index, reason } = queuePackage(item);
+async function previewQueueItem(item, draft, { index, packageKey, reason }) {
   if (index < 0) return { message: reason };
-  const update = { key: item.key, index, instanceId: item.instanceId };
+  const update = { key: item.key, index, packageKey, instanceId: item.instanceId };
   draft.downloading = true;
   let report;
   try {
@@ -1235,16 +1534,27 @@ async function previewQueueItem(item, draft) {
     message: relevant.length ? "Найдено несколько подходящих INF. Выберите нужный при подготовке пакета."
       : "В пакете не найден INF с точным совпадением для устройства."
   };
-  const preview = await invoke("preview_installation", {
-    inspectionId: report.inspectionId, infPath: relevant[0].infPath, instanceId: item.instanceId
+  const preview = await invoke("preview_queue_installation", {
+    planId: draft.planId, inspectionId: report.inspectionId, infPath: relevant[0].infPath, instanceId: item.instanceId
   });
   let hasBackup = false;
+  let backupReadFailed = false;
   if (!draft.cancelled && ["source_available", "inbox_available"].includes(preview.rollbackState)) {
-    const backups = await invoke("list_driver_backups", { instanceId: item.instanceId }).catch(() => []);
+    if (draft.backupsByDevice === undefined) {
+      const backups = await invoke("list_driver_backups", { instanceId: null }).catch(() => null);
+      draft.backupsByDevice = backups && new Map();
+      for (const backup of backups ?? []) {
+        const key = backup.instanceId.toUpperCase();
+        if (!draft.backupsByDevice.has(key)) draft.backupsByDevice.set(key, []);
+        draft.backupsByDevice.get(key).push(backup);
+      }
+    }
+    backupReadFailed = draft.backupsByDevice === null;
+    const backups = draft.backupsByDevice?.get(item.instanceId.toUpperCase()) ?? [];
     hasBackup = backups.some(backup => backupMatchesBinding(backup,
       preview.currentInf, preview.currentVersion, preview.rollbackState === "inbox_available"));
   }
-  return { preview, hasBackup };
+  return { preview, hasBackup, backupReadFailed };
 }
 
 function cancelQueuePlan() {
@@ -1264,13 +1574,14 @@ function appendQueuePlan(parent, item, result) {
     parent.append(element("p", "status", result.message));
     return;
   }
-  const { preview, hasBackup } = result;
+  const { preview, hasBackup, backupReadFailed } = result;
   appendFields(parent, [
     ["Версия драйвера", parts(" → ", readable(preview.currentVersion), readable(preview.proposedVersion))],
-    ["Источник отката", hasBackup ? "Есть сохранённая копия для проверки"
+    ["Источник отката", backupReadFailed ? "Не удалось прочитать список сохранённых копий"
+      : hasBackup ? "Есть сохранённая копия для проверки"
       : rollbackLabels[preview.rollbackState] ?? "Не определён"]
   ]);
-  const messages = preview.blockers.filter(code => code !== "backup_not_created" || !hasBackup)
+  const messages = preview.blockers.filter(code => code !== "backup_not_created" || (!hasBackup && !backupReadFailed))
     .map(code => code === "backup_not_created" && preview.rollbackState === "inbox_available"
       ? "Сохраните запись для отката к встроенному драйверу." : blockerLabels[code] ?? code);
   if (messages.length) {
@@ -1505,14 +1816,14 @@ function renderQueue() {
 async function prepareNextInQueue() {
   const item = nextQueueItem();
   if (busy || !queueWritable || !item || !inventory) return;
-  const { action, index } = queueNextAction(item);
+  const { action, index, packageKey } = queueNextAction(item);
   if (action === "wait") return;
   if (action === "row") {
     queueRows.get(item)?.querySelector("[data-queue-remove]")?.focus();
     return;
   }
-  if (action === "hidden") {
-    showHiddenUpdates = true;
+  if (action === "hidden" || action === "choose-package") {
+    showHiddenUpdates = action === "hidden";
     updateDevice = null;
     updateFilter.value = "";
     displayUpdateResults(item.key);
@@ -1570,7 +1881,7 @@ async function prepareNextInQueue() {
   setStatus("queue-status", "");
   saveDriverQueue();
   selectTab(byId("packages-tab"), true);
-  inspectPackage(undefined, { key: item.key, index, instanceId: item.instanceId }, item);
+  inspectPackage(undefined, { key: item.key, index, packageKey, instanceId: item.instanceId }, item);
 }
 
 function queueHistoryRecord(item, changes) {
@@ -2053,10 +2364,14 @@ function updateActions() {
   byId("check-app-update").disabled = busy || appDownloadActive;
   byId("open-device-profile").disabled = busy;
   byId("refresh-backups").disabled = busy;
+  byId("show-backup-library").disabled = busy;
+  byId("show-recent-changes").disabled = busy;
+  for (const button of byId("recent-change-list").querySelectorAll("[data-recent-change-open]")) button.disabled = busy;
   backupFilter.disabled = busy || !backupLibrary;
   byId("clear-update-device").disabled = busy;
   byId("driver-result-recovery").disabled = busy;
   updateDeviceAction();
+  updateQueueBatchControls();
   updateQueueActions();
   updateFilter.disabled = busy || (!windowsCandidates && !showHiddenUpdates);
   for (const id of ["export-report", "open-catalog", "show-hidden-updates", "open-package", "download-package", "retry-package"]) {
@@ -2488,7 +2803,7 @@ function selectTab(tab, focus = false) {
     if (deviceListDirty) filterDevices();
     if (devicesWereHidden) devicePanes.forEach((pane, index) => { pane.scrollTop = deviceScroll[index]; });
   }
-  if (tab.id === "backups-tab" && !backupLibrary && !busy) loadBackupLibrary();
+  if (tab.id === "backups-tab" && byId("recent-driver-changes").hidden && !backupLibrary && !busy) loadBackupLibrary();
 }
 
 function bindWindowControls() {
@@ -2547,7 +2862,12 @@ byId("queue-next").addEventListener("click", prepareNextInQueue);
 byId("queue-check").addEventListener("click", checkQueue);
 byId("queue-plan").addEventListener("click", buildQueuePlan);
 byId("queue-cancel-plan").addEventListener("click", cancelQueuePlan);
-byId("refresh-backups").addEventListener("click", loadBackupLibrary);
+byId("show-backup-library").addEventListener("click", () => showRecoveryLibrary(false));
+byId("show-recent-changes").addEventListener("click", () => showRecoveryLibrary(true));
+byId("recent-change-filter").addEventListener("input", filterRecentDriverChanges);
+byId("recent-change-attention").addEventListener("change", filterRecentDriverChanges);
+byId("refresh-backups").addEventListener("click", () =>
+  byId("recent-driver-changes").hidden ? loadBackupLibrary() : loadRecentDriverChanges());
 backupFilter.addEventListener("input", filterBackupLibrary);
 byId("queue-cancel-search").addEventListener("click", cancelSearch);
 byId("return-to-queue").addEventListener("click", () => selectTab(byId("queue-tab"), true));
@@ -2558,6 +2878,26 @@ byId("driver-result-recovery").addEventListener("click", event => {
 });
 byId("return-from-recovery").addEventListener("click", () => restoreRecoveryLocation(true));
 updateFilter.addEventListener("input", () => displayUpdateResults());
+byId("start-queue-batch").addEventListener("click", () => {
+  if (busy || !queueWritable || queueBatch || showHiddenUpdates || !windowsCandidates) return;
+  queueBatch = { results: windowsCandidates, devices: devicesById, pairs: new Map(), choices: new WeakMap() };
+  setStatus("queue-batch-status", "");
+  displayUpdateResults();
+  (byId("update-list").querySelector('[aria-selected="true"]') ?? updateFilter).focus();
+});
+byId("cancel-queue-batch").addEventListener("click", () => {
+  clearQueueBatch();
+  displayUpdateResults();
+  focusQueueBatchReturn();
+});
+byId("review-queue-batch").addEventListener("click", () => {
+  if (busy || !queueWritable || !queueBatch?.pairs.size || !queueBatchIsCurrent()) return;
+  renderQueueBatchReview();
+  byId("queue-batch-dialog").showModal();
+});
+byId("back-queue-batch").addEventListener("click", () => byId("queue-batch-dialog").close());
+byId("confirm-queue-batch").addEventListener("click", confirmQueueBatch);
+byId("queue-batch-dialog").addEventListener("close", focusQueueBatchReturn);
 byId("show-hidden-updates").addEventListener("click", toggleHiddenUpdates);
 byId("open-device-profile").addEventListener("click", () => operation(
   () => invoke("open_device_profile_catalog"),
@@ -2597,7 +2937,7 @@ document.addEventListener("keydown", event => {
     if (!deviceHistoryView.hidden) restoreRecoveryLocation(false);
     const tab = tabs.find(tab => tab.getAttribute("aria-selected") === "true");
     const panel = byId(tab.getAttribute("aria-controls"));
-    let field = panel.querySelector('input[type="search"]');
+    let field = Array.from(panel.querySelectorAll('input[type="search"]')).find(input => !input.closest("[hidden]"));
     if (!field) {
       selectTab(tabs[0]);
       field = deviceFilter;

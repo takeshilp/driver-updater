@@ -597,7 +597,7 @@ fn strong_etag(value: &str) -> bool {
             .all(|byte| *byte == 0x21 || (0x23..=0x7e).contains(byte))
 }
 
-fn resource_key(url: &Url) -> String {
+pub(crate) fn resource_key(url: &Url) -> String {
     hex::encode(Sha256::digest(url.as_str().as_bytes()))
 }
 

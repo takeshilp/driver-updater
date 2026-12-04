@@ -137,6 +137,9 @@ h3 { font-size: 15px; }
 .driver-result-summary { flex: 1 1 12rem; overflow-wrap: anywhere; }
 .driver-result .button, #return-from-recovery { min-height: 32px; padding: 4px 10px; }
 #return-from-recovery { align-self: flex-start; }
+#recent-driver-changes { flex: 1; }
+.recent-change-list { list-style: none; margin: 0; padding: 0; }
+.recent-change-list .detail-item { overflow-wrap: anywhere; }
 .offline-package-flow summary { width: fit-content; color: var(--muted); font-weight: 600; cursor: pointer; }
 .offline-package-flow ol { margin: 4px 0 0; padding-inline-start: 22px; }
 #device-history-view { flex: 1; }
@@ -211,6 +214,28 @@ input[type="search"] { padding-left: 38px; }
 .update-package-form > .plan-device { flex-basis: 100%; }
 .update-evidence { display: grid; flex: 1 0 100%; gap: 3px; margin-block: 3px 5px; overflow-wrap: anywhere; }
 .update-evidence .label:empty { display: none; }
+#queue-batch-tools { border-block: 1px solid var(--line); padding-block: 5px; }
+#queue-batch-tools .button { min-height: 34px; padding: 5px 10px; }
+.queue-batch-dialog {
+  color: var(--text);
+  width: min(36rem, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  padding: 16px;
+}
+.queue-batch-dialog[open] { display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+.queue-batch-dialog::backdrop { background: rgb(0 0 0 / 65%); }
+.queue-batch-list { list-style: none; margin: 0; padding: 0; overflow: auto; }
+.queue-batch-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding: 8px 0;
+  overflow-wrap: anywhere;
+}
+.queue-batch-list li > div { flex: 1 1 16rem; min-width: 0; }
+.queue-batch-list li .button { min-height: 32px; }
 .field { margin-bottom: 8px; }
 .field dt { color: var(--muted); font-size: 13px; margin-bottom: 2px; }
 .field dd { white-space: pre-line; overflow-wrap: anywhere; }

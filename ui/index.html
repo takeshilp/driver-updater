@@ -43,7 +43,7 @@
       <button type="button" id="updates-tab" role="tab" aria-controls="updates" aria-selected="false" tabindex="-1">Обновления</button>
       <button type="button" id="packages-tab" role="tab" aria-controls="packages" aria-selected="false" tabindex="-1">Пакеты</button>
       <button type="button" id="queue-tab" role="tab" aria-controls="queue" aria-selected="false" tabindex="-1">Очередь</button>
-      <button type="button" id="backups-tab" role="tab" aria-controls="backups" aria-selected="false" tabindex="-1">Резервные копии</button>
+      <button type="button" id="backups-tab" role="tab" aria-controls="backups" aria-selected="false" tabindex="-1">Восстановление</button>
     </div>
 
     <section id="driver-result" class="driver-result card tools" aria-labelledby="driver-result-message" hidden>
@@ -95,8 +95,15 @@
         <button id="cancel-search" class="button" type="button" hidden>Отменить поиск</button>
         <button id="show-hidden-updates" class="button" type="button" aria-pressed="false" disabled>Показать скрытые</button>
         <button id="retry-update-search" class="button secondary" type="button" hidden>Повторить поиск</button>
+        <button id="start-queue-batch" class="button" type="button" hidden>Выбрать несколько</button>
         <p id="update-status" class="status" role="status">Ожидание списка устройств…</p>
       </div>
+      <div id="queue-batch-tools" class="tools" hidden>
+        <button id="review-queue-batch" class="button primary" type="button" disabled>Просмотреть набор</button>
+        <button id="cancel-queue-batch" class="button" type="button">Отменить выбор</button>
+        <p id="queue-batch-count" class="status" role="status"></p>
+      </div>
+      <p id="queue-batch-status" class="status" role="status"></p>
       <div id="update-device-context" class="tools" hidden>
         <span id="update-device-name" class="label"></span>
         <button id="clear-update-device" class="button" type="button">Все устройства</button>
@@ -117,6 +124,16 @@
           <div id="update-actions" class="tools update-actions" hidden></div>
         </section>
       </div>
+      <dialog id="queue-batch-dialog" class="card queue-batch-dialog" aria-labelledby="queue-batch-title" aria-describedby="queue-batch-description">
+        <h2 id="queue-batch-title">Добавить драйверы в очередь</h2>
+        <p id="queue-batch-description" class="label">Выбранные пакеты будут ждать проверки в очереди.</p>
+        <ul id="queue-batch-list" class="queue-batch-list"></ul>
+        <p id="queue-batch-confirm-status" class="status" role="status"></p>
+        <div class="tools">
+          <button id="back-queue-batch" class="button" type="button" autofocus>Вернуться к выбору</button>
+          <button id="confirm-queue-batch" class="button primary" type="button">Добавить в очередь</button>
+        </div>
+      </dialog>
     </section>
 
     <section id="packages" role="tabpanel" aria-labelledby="packages-tab" class="page" hidden>
@@ -183,10 +200,24 @@
 
     <section id="backups" class="page" role="tabpanel" aria-labelledby="backups-tab" hidden>
       <div class="tools">
+        <button id="show-backup-library" class="button" type="button" aria-pressed="true" aria-controls="backup-library">Резервные копии</button>
+        <button id="show-recent-changes" class="button" type="button" aria-pressed="false" aria-controls="recent-driver-changes">Журнал операций</button>
         <button id="refresh-backups" class="button" type="button">Обновить список</button>
         <p id="library-status" class="status" role="status"></p>
       </div>
-      <div class="split">
+      <section id="recent-driver-changes" class="card list-card" aria-labelledby="recent-changes-title" hidden>
+        <div class="card-header"><h2 id="recent-changes-title">Последние операции</h2></div>
+        <div class="tools">
+          <label class="search">
+            <span class="icon" aria-hidden="true">&#xE721;</span>
+            <input id="recent-change-filter" type="search" aria-label="Поиск по журналу" placeholder="Устройство или версия" autocomplete="off">
+          </label>
+          <label class="label"><input id="recent-change-attention" type="checkbox"> Требует внимания</label>
+        </div>
+        <ul id="recent-change-list" class="result-list recent-change-list"></ul>
+        <p id="recent-change-empty" class="empty" role="status"></p>
+      </section>
+      <div id="backup-library" class="split">
         <section class="card list-card" aria-labelledby="backup-title">
           <div class="card-header"><h2 id="backup-title">Сохранённые копии</h2><span id="backup-count" class="label"></span></div>
           <label class="search">

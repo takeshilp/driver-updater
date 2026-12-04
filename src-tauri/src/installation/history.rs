@@ -3,10 +3,14 @@ use crate::inventory::{Device, InventorySnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+
+const MAX_EVENT_BYTES: u64 = 8192;
+const MAX_RECENT_EVENTS: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +47,8 @@ struct PendingDriver {
 pub(crate) struct DriverChange {
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     history_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instance_id: Option<String>,
     action: DriverAction,
     outcome: RestoreOutcome,
     previous_version: String,
@@ -76,6 +82,7 @@ pub(crate) fn launch(
 ) -> Result<ChangeResult, String> {
     let change = DriverChange {
         history_id: None,
+        instance_id: Some(request.instance_id.clone()),
         action,
         outcome: RestoreOutcome::Started,
         previous_version: request.current_version.clone(),
@@ -93,7 +100,9 @@ pub(crate) fn launch(
     let outcome = resolve_launch(&request, request.launch())?;
     let history_saved = fs::File::open(&path)
         .ok()
-        .and_then(|file| serde_json::from_reader::<_, DriverChange>(file.take(8192)).ok())
+        .and_then(|file| {
+            serde_json::from_reader::<_, DriverChange>(file.take(MAX_EVENT_BYTES)).ok()
+        })
         .is_some_and(|entry| entry.outcome == outcome)
         || finish(&path, &request.instance_id, change, outcome).is_ok();
     Ok(ChangeResult {
@@ -135,7 +144,8 @@ pub(super) fn record_result(
         }
     }
     let file = fs::File::open(&path).map_err(error)?;
-    let change: DriverChange = serde_json::from_reader(file.take(8192)).map_err(error)?;
+    let change: DriverChange =
+        serde_json::from_reader(file.take(MAX_EVENT_BYTES)).map_err(error)?;
     if change.outcome != RestoreOutcome::Started
         || change.previous_version != request.current_version
     {
@@ -177,8 +187,12 @@ pub(super) fn valid_operation_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn device_hash(device: &str) -> String {
+    hex::encode(Sha256::digest(device.to_ascii_uppercase()))
+}
+
 fn history_key(root: &Path, device: &str) -> PathBuf {
-    root.join(hex::encode(Sha256::digest(device.to_ascii_uppercase())))
+    root.join(device_hash(device))
 }
 
 fn save(
@@ -237,33 +251,38 @@ fn events(work: &Path, device: &str) -> Result<Vec<(PathBuf, DriverChange)>, Str
     let mut entries = Vec::new();
     for file in fs::read_dir(device_dir).map_err(error)? {
         let path = file.map_err(error)?.path();
-        let Some(history_id) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("event-"))
-            .and_then(|name| name.strip_suffix(".json"))
-        else {
-            continue;
-        };
-        if !crate::packages::checked_metadata(&path)
-            .ok()
-            .flatten()
-            .is_some_and(|entry| entry.is_file() && entry.len() <= 8192)
-        {
-            continue;
-        }
-        let Ok(file) = fs::File::open(&path) else {
-            continue;
-        };
-        if let Ok(mut entry) = serde_json::from_reader::<_, DriverChange>(file.take(8192)) {
-            entry.history_id = Some(history_id.to_owned());
+        if let Some(entry) = read_event(&path) {
             entries.push((path, entry));
         }
     }
+    sort_events(&mut entries);
+    Ok(entries)
+}
+
+fn read_event(path: &Path) -> Option<DriverChange> {
+    let history_id = path
+        .file_name()?
+        .to_str()?
+        .strip_prefix("event-")?
+        .strip_suffix(".json")?;
+    if !valid_operation_id(history_id)
+        || !crate::packages::checked_metadata(path)
+            .ok()
+            .flatten()
+            .is_some_and(|entry| entry.is_file() && entry.len() <= MAX_EVENT_BYTES)
+    {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut entry: DriverChange = serde_json::from_reader(file.take(MAX_EVENT_BYTES)).ok()?;
+    entry.history_id = Some(history_id.to_owned());
+    Some(entry)
+}
+
+fn sort_events(entries: &mut [(PathBuf, DriverChange)]) {
     entries.sort_by(|(left_path, left), (right_path, right)| {
         right.time.cmp(&left.time).then(left_path.cmp(right_path))
     });
-    Ok(entries)
 }
 
 fn history_directory(path: &Path) -> Result<bool, String> {
@@ -294,6 +313,61 @@ pub(crate) fn list(
     list_with_boot(work, instance_id, snapshot, &OnceCell::new())
 }
 
+pub(crate) fn list_recent(
+    work: &Path,
+    known_instance_ids: &[String],
+) -> Result<Vec<DriverChange>, String> {
+    let root = work.join("history");
+    if !history_directory(work)? || !history_directory(&root)? {
+        return Ok(Vec::new());
+    }
+    let known: HashMap<_, _> = known_instance_ids
+        .iter()
+        .map(|id| (device_hash(id), id))
+        .collect();
+    let mut entries = Vec::new();
+    for candidate in fs::read_dir(root).map_err(error)?.flatten() {
+        let name = candidate.file_name();
+        let Some(hash) = name.to_str().filter(|name| {
+            name.len() == 64
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) else {
+            continue;
+        };
+        let directory = candidate.path();
+        if !matches!(history_directory(&directory), Ok(true)) {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(directory) else {
+            continue;
+        };
+        let known_id = known.get(hash).copied();
+        for file in files.flatten() {
+            let path = file.path();
+            let Some(mut entry) = read_event(&path) else {
+                continue;
+            };
+            entry.instance_id = match entry.instance_id {
+                Some(id) if device_hash(&id) == hash => Some(id),
+                Some(_) => None,
+                None => known_id.cloned(),
+            };
+            // Pending reconciliation can include local INF paths.
+            entry.pending = None;
+            entries.push((path, entry));
+            if entries.len() == MAX_RECENT_EVENTS * 2 {
+                sort_events(&mut entries);
+                entries.truncate(MAX_RECENT_EVENTS);
+            }
+        }
+    }
+    sort_events(&mut entries);
+    entries.truncate(MAX_RECENT_EVENTS);
+    Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+}
+
 fn list_with_boot(
     work: &Path,
     instance_id: &str,
@@ -310,7 +384,19 @@ fn list_with_boot(
             reconcile(work, snapshot, device, &mut history, boot);
         }
     }
-    Ok(history.into_iter().map(|(_, entry)| entry).collect())
+    Ok(history
+        .into_iter()
+        .map(|(_, mut entry)| {
+            if entry
+                .instance_id
+                .as_deref()
+                .is_some_and(|id| !id.eq_ignore_ascii_case(instance_id))
+            {
+                entry.instance_id = None;
+            }
+            entry
+        })
+        .collect())
 }
 
 fn reconcile(
@@ -367,6 +453,7 @@ fn reconcile(
 
     let mut confirmed = DriverChange {
         history_id: None,
+        instance_id: change.instance_id.clone(),
         action: change.action,
         outcome: RestoreOutcome::Applied,
         previous_version: change.previous_version.clone(),
@@ -508,6 +595,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let first = DriverChange {
             history_id: None,
+            instance_id: None,
             action: DriverAction::Update,
             outcome: RestoreOutcome::RestartRequired,
             previous_version: "1.0.0.0".into(),
@@ -525,6 +613,7 @@ mod tests {
         let other_id = save(tmp.path(), "ROOT\\DEVICE\\2", &first, None).unwrap().0;
         let second = DriverChange {
             history_id: None,
+            instance_id: None,
             action: DriverAction::Restore,
             outcome: RestoreOutcome::Applied,
             previous_version: first.selected_version.clone(),
@@ -551,6 +640,117 @@ mod tests {
     }
 
     #[test]
+    fn recent_history_checks_device_identity_and_leaves_existing_records_untouched() {
+        let work = tempfile::tempdir().unwrap();
+        let known_id = r"ROOT\KNOWN";
+        let new_id = r"ROOT\NEW";
+        let root = work.path().join("history");
+        let known = [known_id.into()];
+        assert!(list_recent(work.path(), &known).unwrap().is_empty());
+        assert!(!root.exists());
+
+        let legacy = serde_json::json!({
+            "action": "update", "outcome": "restart_required",
+            "previousVersion": "1.0", "selectedVersion": "2.0",
+            "time": "2026-01-01T00:00:00Z",
+            "historyId": "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "pending": {
+                "previousInf": "C:\\Private\\old.inf",
+                "expected": { "kind": "system_rollback" }
+            }
+        });
+        let mut change: DriverChange = serde_json::from_value(legacy.clone()).unwrap();
+        let known_event_id = "000000000000000000000000000000AB";
+        let (_, legacy_path) = save(work.path(), known_id, &change, Some(known_event_id)).unwrap();
+        let unknown_event_id = save(work.path(), r"ROOT\UNKNOWN", &change, None).unwrap().0;
+        let legacy_bytes = serde_json::to_vec(&legacy).unwrap();
+        fs::write(&legacy_path, &legacy_bytes).unwrap();
+        change.instance_id = Some(new_id.to_ascii_lowercase());
+        let new_event_id = save(work.path(), new_id, &change, None).unwrap().0;
+        let mismatch_event_id = save(work.path(), known_id, &change, None).unwrap().0;
+
+        let directory = history_key(&root, known_id);
+        let mut oversized = serde_json::to_vec(&change).unwrap();
+        oversized.resize(MAX_EVENT_BYTES as usize + 1, b' ');
+        fs::write(
+            directory.join(format!("event-{}.json", "0".repeat(32))),
+            oversized,
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&change).unwrap();
+        fs::write(directory.join("event-invalid.json"), &bytes).unwrap();
+        fs::create_dir(root.join("not-a-hash")).unwrap();
+        fs::write(
+            root.join("not-a-hash")
+                .join(format!("event-{known_event_id}.json")),
+            &bytes,
+        )
+        .unwrap();
+
+        let entries = list_recent(work.path(), &known).unwrap();
+        assert_eq!(entries.len(), 4);
+        let identity_by_event: HashMap<_, _> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.history_id.as_deref().unwrap(),
+                    entry.instance_id.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(identity_by_event[known_event_id], Some(known_id));
+        assert_eq!(identity_by_event[unknown_event_id.as_str()], None);
+        assert_eq!(identity_by_event[new_event_id.as_str()], Some(r"root\new"));
+        assert_eq!(identity_by_event[mismatch_event_id.as_str()], None);
+        assert!(entries.iter().all(
+            |entry| entry.outcome == RestoreOutcome::RestartRequired && entry.pending.is_none()
+        ));
+        assert_eq!(fs::read(legacy_path).unwrap(), legacy_bytes);
+    }
+
+    #[test]
+    fn recent_history_keeps_only_the_newest_with_stable_ties() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().join("history");
+        let mut directories = [history_key(&root, "FIRST"), history_key(&root, "SECOND")];
+        directories.sort();
+        for directory in &directories {
+            fs::create_dir_all(directory).unwrap();
+        }
+        let mut event = serde_json::json!({
+            "action": "restore", "outcome": "applied",
+            "previousVersion": "2.0", "selectedVersion": "1.0",
+            "time": "2026-01-01T00:00:00Z"
+        });
+        for id in (0..400).rev() {
+            fs::write(
+                directories[id % 2].join(format!("event-{id:032x}.json")),
+                event.to_string(),
+            )
+            .unwrap();
+        }
+        event["time"] = serde_json::json!("2026-01-02T00:00:00Z");
+        fs::write(
+            directories[1].join("event-FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF.json"),
+            event.to_string(),
+        )
+        .unwrap();
+
+        let entries = list_recent(work.path(), &[]).unwrap();
+        assert_eq!(entries.len(), MAX_RECENT_EVENTS);
+        assert_eq!(
+            entries[0].history_id.as_deref(),
+            Some("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF")
+        );
+        for (index, entry) in entries[1..].iter().enumerate() {
+            assert_eq!(
+                entry.history_id.as_ref().unwrap(),
+                &format!("{:032x}", index * 2)
+            );
+        }
+    }
+
+    #[test]
     fn pending_change_requires_a_newer_boot() {
         assert!(!different_boot(Some("boot-a"), Some("boot-a")));
         assert!(different_boot(Some("boot-a"), Some("boot-b")));
@@ -574,6 +774,7 @@ mod tests {
         let instance_id = r"ROOT\FIXTURE";
         let change = DriverChange {
             history_id: None,
+            instance_id: Some(instance_id.into()),
             action: DriverAction::SystemRollback,
             outcome: RestoreOutcome::RestartRequired,
             previous_version: "2.0.0.0".into(),
@@ -638,6 +839,7 @@ mod tests {
         assert_eq!(applied[0].confirmed_at, Some(snapshot.captured_at));
         let saved = list(work.path(), instance_id, None).unwrap();
         assert_eq!(saved[0].history_id.as_deref(), Some(id.as_str()));
+        assert_eq!(saved[0].instance_id.as_deref(), Some(instance_id));
         assert_eq!(saved[0].outcome, RestoreOutcome::Applied);
     }
 
@@ -668,6 +870,7 @@ mod tests {
         let entries = list(work.path(), instance_id, None).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].history_id.as_deref(), Some(id));
+        assert_eq!(entries[0].instance_id.as_deref(), Some(instance_id));
         assert_eq!(entries[0].outcome, RestoreOutcome::Failed);
         assert!(entries[0].pending.is_none());
     }
@@ -685,6 +888,7 @@ mod tests {
         };
         let change = DriverChange {
             history_id: None,
+            instance_id: Some(request.instance_id.clone()),
             action: DriverAction::SystemRollback,
             outcome: RestoreOutcome::Started,
             previous_version: request.current_version.clone(),
@@ -724,6 +928,10 @@ mod tests {
         let entries = list(work.path(), &request.instance_id, None).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].history_id, request.history_id);
+        assert_eq!(
+            entries[0].instance_id.as_deref(),
+            Some(request.instance_id.as_str())
+        );
         assert_eq!(entries[0].outcome, RestoreOutcome::RestartRequired);
         assert_eq!(
             entries[0].pending.as_ref().unwrap().boot.as_deref(),
@@ -782,6 +990,7 @@ mod tests {
                 .expect("a stable built-in Windows driver");
             let change = DriverChange {
                 history_id: None,
+                instance_id: Some(device.instance_id.clone()),
                 action: DriverAction::Restore,
                 outcome: RestoreOutcome::RestartRequired,
                 previous_version: String::new(),

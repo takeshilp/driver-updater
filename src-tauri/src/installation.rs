@@ -228,7 +228,7 @@ fn oem_source(published_name: &str) -> Option<PathBuf> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DriverBackup {
-    instance_id: String,
+    pub(crate) instance_id: String,
     directory: String,
     published_inf: String,
     driver_version: String,
