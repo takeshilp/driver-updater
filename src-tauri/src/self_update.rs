@@ -882,6 +882,23 @@ mod tests {
         );
     }
 
+    fn check_profile_migration(app: &Path, root: &Path, phase: &str) {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let status = Command::new("node")
+            .current_dir(project)
+            .arg(project.join("tests/queue-webview.mjs"))
+            .arg(app)
+            .arg("--profile-migration")
+            .arg(root)
+            .arg(phase)
+            .status()
+            .expect("start the WebView profile migration check");
+        assert!(
+            status.success(),
+            "profile migration {phase} failed: {status}"
+        );
+    }
+
     #[test]
     #[ignore = "requires two signed portable release fixtures and an interactive Windows session"]
     fn upgrades_a_signed_portable_release_locally() {
@@ -941,6 +958,7 @@ mod tests {
         fs::create_dir(root.join(".data")).unwrap();
         let sentinel = root.join(".data").join("local-upgrade-sentinel");
         fs::write(&sentinel, b"preserve portable data").unwrap();
+        check_profile_migration(&launcher, root, "seed");
         let assert_preserved = |expected: &str| {
             assert_eq!(fs::read_to_string(&active).unwrap(), expected);
             assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
@@ -993,6 +1011,7 @@ mod tests {
         run_install(None);
         assert_preserved(&manifest.version);
         assert!(root.join(".data").join("webview").is_dir());
+        check_profile_migration(&target.join(APP), root, "verify");
         check_attestation(&target, &manifest.version).unwrap();
     }
 

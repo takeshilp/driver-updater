@@ -1,17 +1,35 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const args = process.argv.slice(2);
 const performanceOnly = args.includes("--inventory-performance");
 const queuePerformance = args.includes("--queue-performance");
 const binary = resolve(args.find(arg => !arg.startsWith("--")) ?? ".local/rust-target/debug/driver-updater.exe");
-await mkdir(".local", { recursive: true });
-const work = await mkdtemp(resolve(".local/queue-webview-"));
+let profileRoot, profilePhase, profileVersion;
+if (args.includes("--profile-migration")) {
+  assert(args.length === 4 && args[1] === "--profile-migration" && isAbsolute(args[2]) &&
+    ["seed", "verify"].includes(args[3]),
+    "Usage: node tests/queue-webview.mjs <exe> --profile-migration <absolute portable root> <seed|verify>");
+  profileRoot = await realpath(args[2]);
+  profilePhase = args[3];
+  const executable = relative(profileRoot, await realpath(binary)).split(sep);
+  await access(join(profileRoot, "portable-release.flag"));
+  profileVersion = (await readFile(join(profileRoot, "rust-active-version.txt"), "utf8")).trim();
+  assert.match(profileVersion, /^\d+\.\d+\.\d+$/);
+  if (profilePhase === "seed") {
+    assert.deepEqual(executable, ["driver-updater.exe"], "Seed must use the portable root executable");
+  } else {
+    assert.deepEqual(executable, ["versions", profileVersion, "driver-updater.exe"],
+      "Verify must use the active installed executable");
+  }
+}
+if (!profileRoot) await mkdir(".local", { recursive: true });
+const work = profileRoot ? join(profileRoot, ".data") : await mkdtemp(resolve(".local/queue-webview-"));
 const server = createServer();
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const port = server.address().port;
@@ -20,11 +38,22 @@ const children = [];
 const sockets = [];
 
 function launch() {
-  const child = spawn(binary, { windowsHide: true, stdio: "ignore", env: {
+  const env = {
     ...process.env,
-    DRIVERUPDATER_RUST_WORKDIR: work,
     WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`
-  } });
+  };
+  if (profileRoot) {
+    for (const key of Object.keys(env)) {
+      if (/^(driverupdater_rust_workdir|driverupdater_ready_event|webview2_user_data_folder|no_proxy|https?_proxy|all_proxy)$/i.test(key)) {
+        delete env[key];
+      }
+    }
+    const unavailableProxy = "http://127.0.0.1:0";
+    env.HTTP_PROXY = env.HTTPS_PROXY = env.ALL_PROXY = unavailableProxy;
+  } else {
+    env.DRIVERUPDATER_RUST_WORKDIR = work;
+  }
+  const child = spawn(binary, { cwd: profileRoot, windowsHide: true, stdio: "ignore", env });
   children.push(child);
   return child;
 }
@@ -39,14 +68,38 @@ async function until(description, check, timeoutMs = 30000) {
   throw Error(description);
 }
 
-async function attach(exclude) {
+function ownsDebugPort(child) {
+  assert(Number.isInteger(child.pid) && child.pid > 0);
+  assert.equal(child.exitCode, null, "The portable application exited before exposing its WebView");
+  const listeners = execFileSync("netstat.exe", ["-ano", "-p", "tcp"], {
+    encoding: "utf8", windowsHide: true, timeout: 5000
+  });
+  const listener = listeners.match(new RegExp(`^\\s*TCP\\s+127\\.0\\.0\\.1:${port}\\s+0\\.0\\.0\\.0:0\\s+\\S+\\s+(\\d+)`, "im"));
+  if (!listener) return false;
+  execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+    $tree = Get-CimInstance Win32_Process
+    $processId = ${Number(listener[1])}
+    while ($processId -gt 0) {
+      if ($processId -eq ${child.pid}) { exit 0 }
+      $process = $tree | Where-Object ProcessId -eq $processId
+      if (!$process -or $process.ParentProcessId -eq $processId) { break }
+      $processId = $process.ParentProcessId
+    }
+    exit 1
+  `], { windowsHide: true, timeout: 5000 });
+  return true;
+}
+
+async function attach(exclude, child) {
   const tab = await until("No application WebView", async () => {
+    if (child && !ownsDebugPort(child)) return null;
     try {
       const tabs = await (await fetch(`http://127.0.0.1:${port}/json/list`, {
         signal: AbortSignal.timeout(1000)
       })).json();
       return tabs.find(tab => tab.id !== exclude && tab.type === "page" &&
-        new URL(tab.url).hostname === "tauri.localhost" && tab.webSocketDebuggerUrl);
+        new URL(tab.url).hostname === "tauri.localhost" && tab.webSocketDebuggerUrl &&
+        (!child || tab.webSocketDebuggerUrl.startsWith(`ws://127.0.0.1:${port}/`)));
     } catch { return null; }
   });
   const socket = new WebSocket(tab.webSocketDebuggerUrl);
@@ -67,16 +120,78 @@ async function attach(exclude) {
       const response = JSON.parse(event.data);
       if (response.id !== request) return;
       done();
-      const error = response.error?.message ?? response.result?.exceptionDetails?.exception?.description;
-      if (error) reject(Error(error));
+      const exception = response.result?.exceptionDetails;
+      const error = response.error?.message ?? exception?.exception?.description ?? exception?.exception?.value ?? exception?.text;
+      if (error !== undefined) reject(Error(error));
       else resolve(response.result);
     };
     socket.addEventListener("message", receive);
     socket.send(JSON.stringify({ id: request, method, params }));
   });
-  const evaluate = async expression => (await command("Runtime.evaluate", { expression, returnByValue: true })).result.value;
+  const evaluate = async (expression, awaitPromise = false) => (await command("Runtime.evaluate", {
+    expression, returnByValue: true, awaitPromise
+  })).result.value;
   await until("Inventory did not load", () => evaluate('typeof inventory !== "undefined" && !!inventory && !busy'));
   return { id: tab.id, evaluate, command };
+}
+
+async function testProfileMigration() {
+  const instanceId = "ROOT\\DRIVERUPDATER_PROFILE_FIXTURE\\0000";
+  const historyId = "015a2dcd391f46f0a9399a8b2f182857";
+  const time = "2026-01-01T00:00:00Z";
+  const queue = [{
+    key: "portable-profile-fixture", instanceId, device: "Portable profile fixture", title: "Synthetic driver update",
+    packageName: "profile-fixture.cab", packageIndex: 0, state: "interrupted", historyId
+  }];
+  const history = { action: "update", outcome: "failed", previousVersion: "1.0.0.0", selectedVersion: "2.0.0.0", time };
+  const backupDirectory = join(work, "backups", `backup-${historyId}`);
+  const publishedInf = "oem0.inf";
+
+  const child = launch();
+  const app = await attach(undefined, child);
+  const info = await app.evaluate('invoke("app_update_info")', true);
+  assert.equal(info.version, profileVersion);
+  await until("Queue lock unavailable", () => app.evaluate("queueWritable"));
+
+  if (profilePhase === "seed") {
+    assert.equal(await app.evaluate("localStorage.getItem(queueStorage)"), null, "Seed requires a fresh queue profile");
+    const historyDirectory = join(work, "history", createHash("sha256").update(instanceId).digest("hex"));
+    await mkdir(historyDirectory, { recursive: true });
+    await writeFile(join(historyDirectory, `event-${historyId}.json`), JSON.stringify(history), { flag: "wx" });
+    // Schema 1 metadata is enough for listing. The synthetic backup has no driver payload.
+    await mkdir(backupDirectory, { recursive: true });
+    await writeFile(join(backupDirectory, "manifest.json"), JSON.stringify({
+      schemaVersion: 1, createdAt: time, instanceId, classGuid: "{00000000-0000-0000-0000-000000000000}",
+      hardwareIds: [], publishedInf, driverVersion: history.previousVersion, inf: "fixture.inf", catalog: "", files: []
+    }), { flag: "wx" });
+    assert.equal(await app.evaluate(`driverQueue = ${JSON.stringify(queue)}; saveDriverQueue()`), true);
+  }
+
+  const saved = await app.evaluate(`(() => {
+    selectTab(byId("queue-tab"));
+    return {
+      stored: JSON.parse(localStorage.getItem(queueStorage)), queue: driverQueue,
+      rows: [...document.querySelectorAll("#queue-list li strong")].map(row => row.textContent),
+      visible: !byId("queue").hidden && !byId("queue-list").hidden
+    };
+  })()`);
+  assert.deepEqual(saved, { stored: queue, queue, rows: [queue[0].device], visible: true });
+  const args = JSON.stringify({ instanceId: saved.queue[0].instanceId });
+  const changes = await app.evaluate(`invoke("list_driver_changes", ${args})`, true);
+  assert.deepEqual(changes, [{ ...history, historyId: saved.queue[0].historyId }]);
+  const backups = await app.evaluate(`invoke("list_driver_backups", ${args})`, true);
+  assert.equal(backups.length, 1);
+  const { directory, ...backup } = backups[0];
+  assert.equal(relative(await realpath(backupDirectory), await realpath(directory)), "");
+  assert.deepEqual(backup, {
+    instanceId, publishedInf, driverVersion: history.previousVersion, sha256: null, fileCount: 0, inbox: false, createdAt: time
+  });
+
+  await app.evaluate('setTimeout(() => byId("window-close").click(), 100)');
+  await until("The portable application did not close normally", () => child.exitCode !== null || child.signalCode !== null);
+  assert.equal(child.exitCode, 0);
+  await access(join(work, "webview"));
+  console.log(`Portable profile ${profilePhase} passed in ${profileVersion}.`);
 }
 
 async function benchmarkInventory() {
@@ -1013,7 +1128,8 @@ async function testWebview() {
 }
 
 try {
-  if (performanceOnly) await benchmarkInventory();
+  if (profileRoot) await testProfileMigration();
+  else if (performanceOnly) await benchmarkInventory();
   else if (queuePerformance) await benchmarkQueue();
   else await testWebview();
 } finally {
