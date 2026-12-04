@@ -1050,7 +1050,10 @@ async function buildQueuePlan() {
     queueDraft = draft;
     queuePlans.clear();
     clearPackagePreview();
-    renderQueue();
+    const list = byId("queue-list");
+    const scrollTop = list.scrollTop;
+    for (const block of list.querySelectorAll("[data-queue-plan]")) block.remove();
+    if (scrollTop) list.scrollTop = scrollTop;
     cancel.removeAttribute("aria-disabled");
     cancel.hidden = false;
     try {
@@ -1157,7 +1160,11 @@ function appendQueuePlan(parent, item, result) {
 function renderQueuePlan(item) {
   const row = queueRows.get(item);
   const plan = queuePlans.get(item);
-  if (row && plan && queueNeedsPackage(item)) appendQueuePlan(row, item, plan);
+  if (!row || !plan || !queueNeedsPackage(item)) return;
+  const fragment = document.createDocumentFragment();
+  appendQueuePlan(fragment, item, plan);
+  for (const block of fragment.children) block.dataset.queuePlan = "";
+  row.append(fragment);
 }
 
 function updateQueueActions() {

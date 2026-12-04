@@ -464,22 +464,38 @@ async function testWebview() {
         key: item.key, packages: [{ name: item.packageName }],
         matches: [{ instanceId: item.instanceId, kind: "HardwareId" }]
       }));
-      let firstRow;
       let firstInspection;
       let staysConnected = true;
+      let rendersIncrementally = true;
       let cancelSecond = true;
+      let cancelRequests = 0;
+      let clearedPreviousDetails = false;
       let queueProgress;
       const requestIds = [];
+      const requestOrder = [];
+      selectTab(byId("queue-tab"), true);
+      renderQueue();
+      const rows = [...list.children];
+      const buttons = rows.map(row => [...row.querySelectorAll("button")]);
+      const keepsRows = () => rows.length === 2 && list.children.length === rows.length &&
+        rows.every((row, position) => {
+          const currentButtons = row.querySelectorAll("button");
+          return list.children[position] === row && row.querySelector("strong")?.textContent === driverQueue[position]?.device &&
+            currentButtons.length === buttons[position].length &&
+            buttons[position].every((button, index) => currentButtons[index] === button);
+        });
       const completed = () => list.firstElementChild.querySelectorAll("dl").length;
       window.__TAURI__.core = { ...core, Channel: window.PackageTestChannel, invoke: async (name, args) => {
         if (name === "inspect_package") {
           requestIds.push(args.requestId);
+          requestOrder.push(args.update.key);
+          staysConnected &&= keepsRows();
           if (args.update.key === "A") {
-            firstRow = list.firstElementChild;
+            if (!cancelSecond) clearedPreviousDetails = !list.querySelector("dl, .plan-blockers");
             firstInspection = args;
             window.emitPackageProgress(args, args.requestId, "downloading", 25, 100);
           } else {
-            staysConnected &&= firstRow === list.firstElementChild && completed() === 1;
+            rendersIncrementally &&= completed() === 1;
             if (cancelSecond) {
               window.emitPackageProgress(args, args.requestId, "downloading", 40, 100);
               const current = window.readPackageProgress();
@@ -504,25 +520,34 @@ async function testWebview() {
             throw Error("The queue plan did not use this inspection ID");
           }
           return { inspectionId: args.inspectionId, packageSha256: "fixture",
-            currentVersion: "1.0", proposedVersion: "2.0", rollbackState: "source_available", blockers: [] };
+            currentVersion: "1.0", proposedVersion: cancelSecond ? "2.0" : "3.0", rollbackState: "source_available",
+            blockers: cancelSecond ? ["fixture first check"] : [] };
         }
         if (name === "list_driver_backups") return [];
-        if (name === "cancel_package") return true;
+        if (name === "cancel_package") {
+          cancelRequests++;
+          return true;
+        }
         if (name === "apply_driver_update") throw Error("The queue plan attempted an installation");
         return core.invoke(name, args);
       } };
-      selectTab(byId("queue-tab"), true);
       await buildQueuePlan();
-      const cancelled = queuePlans.size === 1 && completed() === 1 && !list.lastElementChild.querySelector("dl") &&
-        !busy && byId("queue-cancel-plan").hidden && document.activeElement === byId("queue-plan") &&
+      staysConnected &&= keepsRows();
+      const partial = queuePlans.size === 1 && completed() === 1 &&
+        list.firstElementChild.textContent.includes("1.0 → 2.0") &&
+        list.firstElementChild.querySelector(".plan-blockers")?.textContent === "fixture first check" &&
+        !list.lastElementChild.querySelector("dl, .plan-blockers");
+      const cancelled = !busy && byId("queue-cancel-plan").hidden && document.activeElement === byId("queue-plan") &&
         byId("queue-status").textContent === "Проверка очереди отменена. Готовые строки плана сохранены.";
       const afterCancellation = window.readPackageProgress();
       cancelSecond = false;
       await buildQueuePlan();
       window.queuePlanTest = {
-        cancelled, staysConnected, complete: queuePlans.size === 2 && completed() === 1 &&
-          list.lastElementChild.querySelectorAll("dl").length === 1,
-        queueProgress, requestIds, afterCancellation
+        cancelled, partial, clearedPreviousDetails, rendersIncrementally, staysConnected: staysConnected && keepsRows(),
+        complete: queuePlans.size === 2 && !list.querySelector(".plan-blockers") && rows.every(row =>
+          row.querySelectorAll("dl").length === 1 && row.textContent.includes("1.0 → 3.0")) &&
+          buttons.flat().every(button => !button.disabled),
+        queueProgress, requestIds, requestOrder, cancelRequests, afterCancellation
       };
     } catch (error) {
       window.queuePlanTest = { error: String(error) };
@@ -534,10 +559,13 @@ async function testWebview() {
       renderQueue();
     }
   }, 0)`);
-  const { queueProgress, requestIds, afterCancellation, ...plan } = await until("Queue plan checks did not complete",
+  const { queueProgress, requestIds, requestOrder, cancelRequests, afterCancellation, ...plan } = await until("Queue plan checks did not complete",
     () => first.evaluate("window.queuePlanTest"));
-  assert.deepEqual(plan, { cancelled: true, staysConnected: true, complete: true });
-  assert.equal(requestIds.length, 4);
+  assert.deepEqual(plan, {
+    cancelled: true, partial: true, clearedPreviousDetails: true, rendersIncrementally: true, staysConnected: true, complete: true
+  });
+  assert.deepEqual(requestOrder, ["A", "B", "A", "B"]);
+  assert.equal(cancelRequests, 1);
   assert(requestIds.every(id => Number.isInteger(id) && id > 0), "A queue row did not send a positive request ID");
   assert.equal(new Set([...packageRequestIds, ...requestIds]).size, 7, "An inspection reused a request ID");
   assert.equal(queueProgress.inQueue, true);
