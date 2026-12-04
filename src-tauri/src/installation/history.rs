@@ -281,7 +281,7 @@ pub(crate) fn reconcile_all(work: &Path, snapshot: &InventorySnapshot) {
     let boot = OnceCell::new();
     for device in snapshot.devices.iter().filter(|device| device.is_present) {
         if let Ok(mut history) = events(work, &device.instance_id) {
-            let _ = reconcile(work, snapshot, device, &mut history, &boot);
+            reconcile(work, snapshot, device, &mut history, &boot);
         }
     }
 }
@@ -291,6 +291,15 @@ pub(crate) fn list(
     instance_id: &str,
     snapshot: Option<&InventorySnapshot>,
 ) -> Result<Vec<DriverChange>, String> {
+    list_with_boot(work, instance_id, snapshot, &OnceCell::new())
+}
+
+fn list_with_boot(
+    work: &Path,
+    instance_id: &str,
+    snapshot: Option<&InventorySnapshot>,
+    boot: &OnceCell<Option<String>>,
+) -> Result<Vec<DriverChange>, String> {
     let mut history = events(work, instance_id)?;
     if let Some(snapshot) = snapshot {
         if let Some(device) = snapshot
@@ -298,7 +307,7 @@ pub(crate) fn list(
             .iter()
             .find(|device| device.instance_id.eq_ignore_ascii_case(instance_id))
         {
-            reconcile(work, snapshot, device, &mut history, &OnceCell::new())?;
+            reconcile(work, snapshot, device, &mut history, boot);
         }
     }
     Ok(history.into_iter().map(|(_, entry)| entry).collect())
@@ -310,7 +319,7 @@ fn reconcile(
     device: &Device,
     history: &mut [(PathBuf, DriverChange)],
     boot: &OnceCell<Option<String>>,
-) -> Result<(), String> {
+) {
     // A newer operation that did not touch the binding cannot supersede a pending change.
     let Some((path, change)) = history.iter_mut().find(|(_, change)| {
         !matches!(
@@ -318,10 +327,10 @@ fn reconcile(
             RestoreOutcome::Cancelled | RestoreOutcome::NoBackup
         )
     }) else {
-        return Ok(());
+        return;
     };
     let Some(pending) = change.pending.as_ref() else {
-        return Ok(());
+        return;
     };
     let system_rollback = matches!(pending.expected, ExpectedDriver::SystemRollback);
     if !(change.outcome == RestoreOutcome::RestartRequired
@@ -334,26 +343,26 @@ fn reconcile(
             boot.get_or_init(boot_id).as_deref(),
         )
     {
-        return Ok(());
+        return;
     }
     let Some(inf) = device.driver_inf_path.as_deref() else {
-        return Ok(());
+        return;
     };
     let Some(version) = device
         .driver_version
         .as_deref()
         .filter(|value| super::parse_version(value).is_some())
     else {
-        return Ok(());
+        return;
     };
     if inf.eq_ignore_ascii_case(&pending.previous_inf) && change.previous_version == version {
-        return Ok(());
+        return;
     }
     if !system_rollback
         && (super::parse_version(version) != super::parse_version(&change.selected_version)
             || !matches_driver(work, snapshot, device, inf, &pending.expected))
     {
-        return Ok(());
+        return;
     }
 
     let mut confirmed = DriverChange {
@@ -366,10 +375,10 @@ fn reconcile(
         pending: None,
         confirmed_at: Some(snapshot.captured_at),
     };
-    replace(path, &confirmed)?;
-    confirmed.history_id = change.history_id.take();
-    *change = confirmed;
-    Ok(())
+    if replace(path, &confirmed).is_ok() {
+        confirmed.history_id = change.history_id.take();
+        *change = confirmed;
+    }
 }
 
 fn different_boot(before: Option<&str>, after: Option<&str>) -> bool {
@@ -547,6 +556,89 @@ mod tests {
         assert!(different_boot(Some("boot-a"), Some("boot-b")));
         assert!(!different_boot(None, Some("boot-b")));
         assert!(!different_boot(Some("boot-a"), None));
+    }
+
+    #[test]
+    fn history_list_reports_an_invalid_history_directory() {
+        let work = tempfile::tempdir().unwrap();
+        fs::write(work.path().join("history"), b"not a directory").unwrap();
+        assert!(list(work.path(), r"ROOT\FIXTURE", None).is_err());
+    }
+
+    #[test]
+    fn history_stays_pending_until_confirmation_can_be_saved() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let work = tempfile::tempdir().unwrap();
+        let instance_id = r"ROOT\FIXTURE";
+        let change = DriverChange {
+            history_id: None,
+            action: DriverAction::SystemRollback,
+            outcome: RestoreOutcome::RestartRequired,
+            previous_version: "2.0.0.0".into(),
+            selected_version: String::new(),
+            time: OffsetDateTime::UNIX_EPOCH,
+            pending: Some(PendingDriver {
+                previous_inf: "oem2.inf".into(),
+                expected: ExpectedDriver::SystemRollback,
+                boot: Some("before".into()),
+            }),
+            confirmed_at: None,
+        };
+        let snapshot = InventorySnapshot {
+            captured_at: change.time + time::Duration::seconds(1),
+            computer: crate::inventory::ComputerProfile {
+                manufacturer: None,
+                model: None,
+                system_sku: None,
+                windows_version: String::new(),
+                architecture: String::new(),
+            },
+            devices: vec![Device {
+                instance_id: instance_id.into(),
+                name: String::new(),
+                class_name: String::new(),
+                class_guid: String::new(),
+                manufacturer: None,
+                driver_provider: None,
+                driver_version: Some("1.0.0.0".into()),
+                driver_date: None,
+                driver_inf_path: Some("oem1.inf".into()),
+                hardware_ids: Vec::new(),
+                compatible_ids: Vec::new(),
+                is_present: true,
+                problem_code: Some(0),
+                parent_instance_id: None,
+                service: None,
+            }],
+        };
+        let boot = OnceCell::from(Some("after".into()));
+        let (id, path) = save(work.path(), instance_id, &change, None).unwrap();
+        let original = fs::read(&path).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let pending = list_with_boot(work.path(), instance_id, Some(&snapshot), &boot).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].history_id.as_deref(), Some(id.as_str()));
+        assert_eq!(pending[0].outcome, RestoreOutcome::RestartRequired);
+        assert!(pending[0].pending.is_some());
+        assert!(pending[0].confirmed_at.is_none());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        drop(lock);
+
+        let applied = list_with_boot(work.path(), instance_id, Some(&snapshot), &boot).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].history_id.as_deref(), Some(id.as_str()));
+        assert_eq!(applied[0].outcome, RestoreOutcome::Applied);
+        assert!(applied[0].pending.is_none());
+        assert_eq!(applied[0].confirmed_at, Some(snapshot.captured_at));
+        let saved = list(work.path(), instance_id, None).unwrap();
+        assert_eq!(saved[0].history_id.as_deref(), Some(id.as_str()));
+        assert_eq!(saved[0].outcome, RestoreOutcome::Applied);
     }
 
     #[test]

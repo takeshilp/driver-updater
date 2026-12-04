@@ -149,14 +149,15 @@ async function benchmarkQueue() {
       const core = window.__TAURI__.core;
       let previews = 0;
       window.__TAURI__.core = { ...core, invoke: async (name, args) => {
-        if (name === "inspect_package") return { sha256: "fixture", drivers: [{
+        if (name === "inspect_package") return { inspectionId: String(args.requestId), sha256: "fixture", drivers: [{
           infPath: "test.inf", filesVerified: true, candidates: [
             { instanceId: args.update.instanceId, matchKind: "hardware" }
           ]
         }] };
         if (name === "preview_installation") {
           if (++previews % 10 === 0) await new Promise(resolve => setTimeout(resolve, 0));
-          return { currentVersion: "1.0", proposedVersion: "2.0", blockers: [], rollbackState: "source_available" };
+          return { inspectionId: args.inspectionId, packageSha256: "fixture",
+            currentVersion: "1.0", proposedVersion: "2.0", blockers: [], rollbackState: "source_available" };
         }
         if (name === "list_driver_backups") return [];
         return core.invoke(name, args);
@@ -494,13 +495,17 @@ async function testWebview() {
               throw "Проверка пакета отменена.";
             }
           }
-          return { sha256: "fixture", drivers: [{ filesVerified: true, infPath: "test.inf", candidates: [
+          return { inspectionId: String(args.requestId), sha256: "fixture", drivers: [{ filesVerified: true, infPath: "test.inf", candidates: [
             { instanceId: args.update.instanceId, matchKind: "hardware" }
           ] }] };
         }
-        if (name === "preview_installation") return {
-          currentVersion: "1.0", proposedVersion: "2.0", rollbackState: "source_available", blockers: []
-        };
+        if (name === "preview_installation") {
+          if (args.inspectionId !== String(requestIds.at(-1)) || Object.hasOwn(args, "packageSha256")) {
+            throw Error("The queue plan did not use this inspection ID");
+          }
+          return { inspectionId: args.inspectionId, packageSha256: "fixture",
+            currentVersion: "1.0", proposedVersion: "2.0", rollbackState: "source_available", blockers: [] };
+        }
         if (name === "list_driver_backups") return [];
         if (name === "cancel_package") return true;
         if (name === "apply_driver_update") throw Error("The queue plan attempted an installation");
@@ -546,6 +551,72 @@ async function testWebview() {
   const finishedProgress = await readProgress();
   assert.equal(finishedProgress.barVisible, false);
   assert.equal(finishedProgress.detail, "");
+  const packageDetails = await first.evaluate(`(() => {
+    const device = devices.find(item => item.isPresent && item.driverInfPath && item.driverVersion);
+    const core = window.__TAURI__.core;
+    const url = "https://example.test/fixture.cab";
+    const backup = { sha256: "backup-sha", restoreSupported: true, originalHashChecked: true,
+      driverVersion: device.driverVersion, publishedInf: device.driverInfPath, fileCount: 1 };
+    const requests = [];
+    window.fixturePackageButton = text => [...byId("package-details").querySelectorAll("button")]
+      .find(button => button.textContent === text);
+    window.__TAURI__.core = { ...core, Channel: window.PackageTestChannel, invoke: async (name, args) => {
+      if (name === "inspect_package") {
+        requests.push(args.url);
+        return { name: "fixture.cab", sha256: "package-sha", inspectionId: "inspection-" + requests.length,
+          drivers: [{ infPath: "fixture.inf", filesVerified: false, issues: [{ code: "missingfile", item: "fixture.sys" }],
+            candidates: [{ instanceId: device.instanceId, name: device.name, matchKind: "hardware" }] }] };
+      }
+      if (["preview_installation", "create_driver_backup"].includes(name) &&
+          (args.inspectionId !== "inspection-" + requests.length || Object.hasOwn(args, "packageSha256"))) {
+        throw Error("Package action did not receive its inspection ID");
+      }
+      if (name === "preview_installation") return { inspectionId: args.inspectionId, packageSha256: "package-sha",
+        currentInf: device.driverInfPath, currentVersion: device.driverVersion, rollbackState: "source_available",
+        blockers: ["backup_not_created", "package_unverified"] };
+      if (name === "create_driver_backup") {
+        if (window.fixturePackageStale) throw "Результат проверки пакета изменился. Проверьте пакет повторно.";
+        return { ...backup, directory: "fixture-backup" };
+      }
+      if (name === "verify_driver_backup") return backup;
+      if (name === "apply_driver_update") {
+        window.fixturePackageApply = true;
+        throw Error("An incomplete package attempted an installation");
+      }
+      return core.invoke(name, args);
+    } };
+    window.finishPackageDetailsTest = () => {
+      const state = { requests, hasApply: Boolean(window.fixturePackageApply) };
+      window.__TAURI__.core = core;
+      clearPackagePreview();
+      return state;
+    };
+    selectTab(byId("packages-tab"), true);
+    void inspectPackage(url);
+    return url;
+  })()`);
+  const packageButton = text => `window.fixturePackageButton(${JSON.stringify(text)})`;
+  const clickPackageButton = text => first.evaluate(`${packageButton(text)}.click()`);
+  await until("Incomplete package inspection did not render", () => first.evaluate(`!busy && !!${packageButton("Показать план")}`));
+  assert.match(await first.evaluate('byId("package-details").textContent'), /fixture\.sys.*Установка недоступна/s);
+  await clickPackageButton("Показать план");
+  await until("Incomplete package plan did not render", () => first.evaluate(`!busy && !!${packageButton("К истории и резервным копиям")}`));
+  await clickPackageButton("К истории и резервным копиям");
+  assert.match(await first.evaluate('byId("device-details").textContent'), /Показать сохранённые копии.*Показать историю изменений/s);
+  await first.evaluate('selectTab(byId("packages-tab"), true)');
+  await clickPackageButton("Создать резервную копию");
+  await until("The backup for an incomplete package was not shown", () => first.evaluate(`!busy && !!${packageButton("Проверить копию для отката")}`));
+  await clickPackageButton("Проверить копию для отката");
+  await until("Backup verification did not finish", () => first.evaluate('!busy && byId("package-details").textContent.includes("Контрольные суммы совпали")'));
+  assert.equal(await first.evaluate(`Boolean(${packageButton("Установить обновление")})`), false);
+  await first.evaluate("window.fixturePackageStale = true");
+  await clickPackageButton("Создать резервную копию");
+  await until("A stale backup action retained the plan", () => first.evaluate(`!busy && !packageReport &&
+    !${packageButton("Создать резервную копию")} && !byId("retry-package").hidden`));
+  assert.match(await first.evaluate('byId("package-status").textContent'), /Результат проверки пакета изменился/);
+  await first.evaluate('byId("retry-package").click()');
+  await until("Retry did not display a fresh inspection", () => first.evaluate('!busy && packageReport?.inspectionId === "inspection-2"'));
+  assert.deepEqual(await first.evaluate("window.finishPackageDetailsTest()"), { requests: [packageDetails, packageDetails], hasApply: false });
   const recovery = await first.evaluate(`(() => {
     const device = devices.find(item => item.isPresent && item.driverInfPath && item.driverVersion);
     const backup = {
@@ -633,6 +704,9 @@ async function testWebview() {
       }
       if (name !== "apply_driver_update") return original(name, args);
       const saved = loadDriverQueue(false)[0];
+      if (args.selection.inspectionId !== "fixture-inspection" || Object.hasOwn(args.selection, "packageSha256")) {
+        throw Error("Queue installation did not receive its inspection ID");
+      }
       window.queueTestId = args.selection.operationId;
       window.queueTestAttempts.push({
         id: window.queueTestId,
@@ -640,6 +714,7 @@ async function testWebview() {
         savedState: saved.state,
         savedId: saved.historyId
       });
+      if (window.queueTestStale) throw "Результат проверки пакета изменился. Проверьте пакет повторно.";
       if (window.queueTestUnknown) throw Error("Test apply response lost");
       return { outcome: window.queueTestOutcome ?? "restart_required", historySaved: true, historyId: window.queueTestId };
     } };
@@ -653,10 +728,10 @@ async function testWebview() {
     window.prepareQueueTestInstall = () => {
       preparedQueueItem = driverQueue[0];
       preparedQueueItem.state = "pending";
-      packageReport = { sha256: "fixture" };
+      packageReport = { inspectionId: "fixture-inspection", sha256: "fixture" };
       const host = document.createElement("section");
       byId("package-details").append(host);
-      appendDriverChangeAction(host, { selection: { packageSha256: "fixture", instanceId: "PCI_FIXTURE" } }, "apply_driver_update");
+      appendDriverChangeAction(host, { selection: { inspectionId: "fixture-inspection", instanceId: "PCI_FIXTURE" } }, "apply_driver_update");
       return host.querySelector("button");
     };
     window.prepareQueueTestInstall().click();
@@ -680,6 +755,22 @@ async function testWebview() {
   `);
   await until("A recorded failure was treated as an unknown outcome",
     () => second.evaluate('!busy && loadDriverQueue()[0]?.state === "review"'));
+
+  const historyReads = await second.evaluate(`(() => {
+    selectTab(byId("packages-tab"), true);
+    window.queueTestStale = true;
+    window.queueTestInstall = window.prepareQueueTestInstall();
+    window.queueTestInstall.click();
+    return window.queueTestHistoryReads;
+  })()`);
+  await until("A stale pre-launch rejection did not return the queue to review",
+    () => second.evaluate('!busy && loadDriverQueue(false)[0]?.state === "review" && loadDriverQueue(false)[0]?.historyId === null'));
+  assert.deepEqual(await second.evaluate(`({
+    historyReads: window.queueTestHistoryReads, action: byId("queue-next").textContent,
+    staleActionRemoved: !window.queueTestInstall.isConnected
+  })`), { historyReads, action: "Подготовить повторно", staleActionRemoved: true });
+  assert.match(await second.evaluate('byId("queue-status").textContent'), /Результат проверки пакета изменился/);
+  await second.evaluate("window.queueTestStale = false");
 
   const beforeWriteFailure = await second.evaluate(`(() => {
     driverQueue[0].state = "pending";
@@ -775,7 +866,7 @@ async function testWebview() {
   } finally {
     await second.evaluate("window.restoreQueueTestStorage()");
   }
-  console.log("WebView queue ownership, interrupted handoff, write failures, exact journal reconciliation and package progress passed.");
+  console.log("WebView queue ownership, interrupted handoff, write failures, exact journal reconciliation, inspection IDs and package progress passed.");
 }
 
 try {

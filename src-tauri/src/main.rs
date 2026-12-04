@@ -19,7 +19,7 @@ use std::{
 use tauri::{Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 struct AppState {
-    view: Mutex<CheckedView>,
+    view: Arc<Mutex<CheckedView>>,
     work: PathBuf,
     portable_root: Option<PathBuf>,
     update_cancel: Mutex<Option<ActiveSearch>>,
@@ -81,6 +81,74 @@ struct CheckedView {
 }
 
 type AppResult<T> = Result<T, String>;
+
+const STALE_INSPECTION: &str = "Результат проверки пакета изменился. Проверьте пакет повторно.";
+
+impl CheckedView {
+    fn inspected_package(&self, inspection_id: &str) -> AppResult<Arc<packages::PackageReport>> {
+        self.package
+            .as_ref()
+            .filter(|report| report.inspection_id == inspection_id)
+            .cloned()
+            .ok_or_else(|| STALE_INSPECTION.into())
+    }
+
+    fn require_current_inspection(&self, package: &Arc<packages::PackageReport>) -> AppResult<()> {
+        if self
+            .package
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, package))
+        {
+            Ok(())
+        } else {
+            Err(STALE_INSPECTION.into())
+        }
+    }
+}
+
+#[test]
+fn reinspection_rejects_stale_identity_even_with_the_same_inf_sha256() {
+    let snapshot = inventory::InventorySnapshot {
+        computer: inventory::ComputerProfile {
+            manufacturer: None,
+            model: None,
+            system_sku: None,
+            windows_version: "10.0.26100".into(),
+            architecture: "x64".into(),
+        },
+        devices: Vec::new(),
+        captured_at: time::OffsetDateTime::UNIX_EPOCH,
+    };
+    let work = tempfile::tempdir().unwrap();
+    let path = work.path().join("fixture.inf");
+    std::fs::write(&path, "[Version]\nSignature=\"$Windows NT$\"\n").unwrap();
+    let inspect = || Arc::new(packages::inspect(&path, work.path(), &snapshot).unwrap());
+    let first = inspect();
+    let second = inspect();
+    assert_eq!(first.sha256, second.sha256);
+    assert!(!first.inspection_id.is_empty() && !second.inspection_id.is_empty());
+    assert_ne!(first.inspection_id, second.inspection_id);
+
+    let mut view = CheckedView {
+        package: Some(first.clone()),
+        ..Default::default()
+    };
+    let accepted = view.inspected_package(&first.inspection_id).unwrap();
+    assert!(Arc::ptr_eq(&accepted, &first));
+    view.package = Some(second.clone());
+    assert_eq!(
+        view.inspected_package(&first.inspection_id).unwrap_err(),
+        STALE_INSPECTION
+    );
+    assert_eq!(
+        view.require_current_inspection(&accepted).unwrap_err(),
+        STALE_INSPECTION
+    );
+    assert!(Arc::ptr_eq(
+        &view.inspected_package(&second.inspection_id).unwrap(),
+        &second
+    ));
+}
 
 impl AppState {
     fn snapshot(&self) -> AppResult<Arc<inventory::InventorySnapshot>> {
@@ -632,17 +700,14 @@ mod update_download_tests {
 #[tauri::command]
 async fn export_driver_bundle(
     state: State<'_, AppState>,
-    package_sha256: String,
+    inspection_id: String,
     inf_path: String,
 ) -> AppResult<bool> {
-    let package = {
-        let view = state.view.lock().map_err(|error| error.to_string())?;
-        view.package
-            .as_ref()
-            .filter(|report| report.sha256 == package_sha256)
-            .cloned()
-            .ok_or("Проверьте этот пакет повторно.")?
-    };
+    let view = state.view.clone();
+    let package = view
+        .lock()
+        .map_err(|error| error.to_string())?
+        .inspected_package(&inspection_id)?;
     blocking(move || {
         let driver = package
             .drivers
@@ -657,6 +722,9 @@ async fn export_driver_bundle(
         else {
             return Ok(false);
         };
+        view.lock()
+            .map_err(|error| error.to_string())?
+            .require_current_inspection(&package)?;
         package.export_driver(driver, &destination)?;
         Ok(true)
     })
@@ -666,22 +734,30 @@ async fn export_driver_bundle(
 #[tauri::command]
 async fn preview_installation(
     state: State<'_, AppState>,
-    package_sha256: String,
+    inspection_id: String,
     inf_path: String,
     instance_id: String,
 ) -> AppResult<installation::InstallationPreview> {
+    let (_, preview) = checked_installation(&state, &inspection_id, inf_path, instance_id).await?;
+    Ok(preview)
+}
+
+async fn checked_installation(
+    state: &AppState,
+    inspection_id: &str,
+    inf_path: String,
+    instance_id: String,
+) -> AppResult<(
+    Arc<packages::PackageReport>,
+    installation::InstallationPreview,
+)> {
     let (snapshot, package) = {
         let view = state.view.lock().map_err(|error| error.to_string())?;
+        let package = view.inspected_package(inspection_id)?;
         let snapshot = view
             .snapshot
             .clone()
             .ok_or("Сначала просканируйте устройства.")?;
-        let package = view
-            .package
-            .as_ref()
-            .filter(|report| report.sha256 == package_sha256)
-            .cloned()
-            .ok_or("Проверьте этот пакет повторно.")?;
         (snapshot, package)
     };
     if let Some(key) = &package.update_key {
@@ -710,34 +786,31 @@ async fn preview_installation(
                 .ok_or("Устройство отсутствует. Повторите сканирование.")?;
             installation::preview(device, driver, evidence, &inspected)
         })
-        .await?
+        .await
     };
     let view = state.view.lock().map_err(|error| error.to_string())?;
+    view.require_current_inspection(&package)?;
     if !view
         .snapshot
         .as_ref()
         .is_some_and(|current| Arc::ptr_eq(current, &snapshot))
-        || !view
-            .package
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &package))
     {
         return Err("Результаты изменились. Запросите план повторно.".into());
     }
-    Ok(preview)
+    Ok((package, preview?))
 }
 
 #[tauri::command]
 async fn create_driver_backup(
     state: State<'_, AppState>,
-    package_sha256: String,
+    inspection_id: String,
     inf_path: String,
     instance_id: String,
     current_inf: String,
     current_version: String,
 ) -> AppResult<installation::DriverBackup> {
-    let plan =
-        preview_installation(state.clone(), package_sha256, inf_path, instance_id.clone()).await?;
+    let (package, plan) =
+        checked_installation(&state, &inspection_id, inf_path, instance_id.clone()).await?;
     if !plan
         .current_inf
         .as_deref()
@@ -747,7 +820,11 @@ async fn create_driver_backup(
         return Err("Текущий драйвер изменился. Откройте план повторно.".into());
     }
     let work = state.work.clone();
+    let view = state.view.clone();
     blocking(move || {
+        view.lock()
+            .map_err(|error| error.to_string())?
+            .require_current_inspection(&package)?;
         installation::backup_current(&work, &instance_id, &current_inf, &current_version)
     })
     .await
@@ -832,7 +909,7 @@ async fn restore_driver_backup(
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct InstallationRequest {
-    package_sha256: String,
+    inspection_id: String,
     inf_path: String,
     instance_id: String,
     current_inf: String,
@@ -847,36 +924,20 @@ async fn apply_driver_update(
     state: State<'_, AppState>,
     selection: InstallationRequest,
 ) -> AppResult<installation::history::ChangeResult> {
-    let plan = preview_installation(
-        state.clone(),
-        selection.package_sha256.clone(),
+    let (package, plan) = checked_installation(
+        &state,
+        &selection.inspection_id,
         selection.inf_path.clone(),
         selection.instance_id.clone(),
     )
     .await?;
-    if plan
-        .blockers
-        .iter()
-        .any(|code| *code != "backup_not_created")
-        || !plan
-            .current_inf
-            .as_deref()
-            .is_some_and(|value| value.eq_ignore_ascii_case(&selection.current_inf))
-        || plan.current_version.as_deref() != Some(&selection.current_version)
-    {
+    if !plan.allows_update(&selection.current_inf, &selection.current_version) {
         return Err("Установка заблокирована. Повторите проверку и откройте новый план.".into());
     }
-    let package = {
-        let view = state.view.lock().map_err(|error| error.to_string())?;
-        view.package
-            .as_ref()
-            .filter(|report| report.sha256 == selection.package_sha256)
-            .cloned()
-            .ok_or("Проверьте пакет повторно.")?
-    };
     let guard = ChangeGuard::acquire(&state.change_in_progress)
         .ok_or("Дождитесь завершения текущей операции.")?;
     let work = state.work.clone();
+    let view = state.view.clone();
     blocking(move || {
         let _guard = guard;
         let driver = package
@@ -907,6 +968,9 @@ async fn apply_driver_update(
                 update: Some(update),
             },
         };
+        view.lock()
+            .map_err(|error| error.to_string())?
+            .require_current_inspection(&package)?;
         let outcome = installation::history::launch(
             request,
             installation::history::DriverAction::Update,
@@ -1072,7 +1136,7 @@ fn main() {
             let webview_data = work.join("webview");
             let change_in_progress = Arc::new(AtomicBool::new(false));
             app.manage(AppState {
-                view: Mutex::new(CheckedView::default()),
+                view: Arc::new(Mutex::new(CheckedView::default())),
                 work,
                 portable_root: update_root.clone(),
                 update_cancel: Mutex::new(None),

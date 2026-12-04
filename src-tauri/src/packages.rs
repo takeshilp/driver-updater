@@ -27,6 +27,7 @@ pub struct PackageReport {
     pub target_windows: String,
     pub target_architecture: String,
     pub sha256: String,
+    pub(crate) inspection_id: String,
     pub drivers: Vec<DriverReport>,
     #[serde(skip)]
     pub(crate) update_key: Option<String>,
@@ -186,11 +187,14 @@ pub fn inspect_cancellable(
     if !direct {
         bundle::validate(&content, &drivers)?;
     }
+    let mut inspection_id = [0; 16];
+    getrandom::fill(&mut inspection_id).map_err(error)?;
     Ok(PackageReport {
         name: name.to_owned(),
         target_windows: snapshot.computer.windows_version.clone(),
         target_architecture: snapshot.computer.architecture.clone(),
         sha256,
+        inspection_id: hex::encode(inspection_id),
         drivers,
         staging: temp,
         update_key: None,

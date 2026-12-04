@@ -21,6 +21,7 @@ pub struct InstallationPreview {
     proposed_provider: Option<String>,
     proposed_version: Option<String>,
     package_sha256: String,
+    inspection_id: String,
     match_kind: &'static str,
     matched_id: String,
     install_sections: Vec<String>,
@@ -29,6 +30,19 @@ pub struct InstallationPreview {
     files_verified: bool,
     rollback_state: &'static str,
     pub(crate) blockers: Vec<&'static str>,
+}
+
+impl InstallationPreview {
+    pub(crate) fn allows_update(&self, current_inf: &str, current_version: &str) -> bool {
+        self.blockers
+            .iter()
+            .all(|code| *code == "backup_not_created")
+            && self
+                .current_inf
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case(current_inf))
+            && self.current_version.as_deref() == Some(current_version)
+    }
 }
 
 pub fn preview(
@@ -124,6 +138,7 @@ pub fn preview(
         proposed_provider: driver.driver_provider.clone(),
         proposed_version: driver.driver_version.clone(),
         package_sha256: report.sha256.clone(),
+        inspection_id: report.inspection_id.clone(),
         match_kind: if evidence.match_kind == "hardware" && exact {
             "hardware"
         } else {
@@ -834,13 +849,21 @@ DriverVer=01/02/2025,12.34.56.78
             .iter()
             .find(|item| item.instance_id == device.instance_id)
             .unwrap();
-        let plan = preview(device, driver, evidence, &report).unwrap();
+        let mut plan = preview(device, driver, evidence, &report).unwrap();
         assert_eq!(plan.proposed_version.as_deref(), Some("12.34.56.78"));
         assert_eq!(plan.proposed_provider.as_deref(), Some("Test Publisher"));
         assert_eq!(plan.instance_id, device.instance_id);
         assert_eq!(plan.match_kind, "hardware");
         assert!(plan.blockers.contains(&"package_unverified"));
         assert!(!plan.blockers.contains(&"class_mismatch"));
+        assert_eq!(plan.inspection_id, report.inspection_id);
+        plan.current_inf = Some("oem42.inf".into());
+        plan.current_version = Some("1.0.0.0".into());
+        plan.blockers.retain(|code| *code == "package_unverified");
+        plan.blockers.push("backup_not_created");
+        assert!(!plan.allows_update("oem42.inf", "1.0.0.0"));
+        plan.blockers.remove(0);
+        assert!(plan.allows_update("oem42.inf", "1.0.0.0"));
     }
 
     #[test]
