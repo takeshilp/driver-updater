@@ -40,6 +40,7 @@ let backupLibrary = null;
 let preparedQueueItem = null;
 const queuePlans = new Map();
 const queueRows = new WeakMap();
+let markedQueueRow;
 let queueCandidateSource;
 let queueCandidatesByKey = new Map();
 let queueDraft = null;
@@ -407,7 +408,11 @@ const deviceResults = resultList("device", device => ({
 }, true);
 
 function appendBackupHistory(parent, device) {
-  const section = detailGroup(parent, "Резервные копии");
+  const section = detailGroup(parent, "Восстановление драйвера");
+  section.id = "device-recovery";
+  section.firstElementChild.id = "device-recovery-title";
+  section.setAttribute("aria-labelledby", "device-recovery-title");
+  section.tabIndex = -1;
   const button = element("button", "button", "Показать сохранённые копии");
   button.type = "button";
   button.dataset.driverAction = "";
@@ -415,7 +420,8 @@ function appendBackupHistory(parent, device) {
   status.setAttribute("role", "status");
   const results = element("div");
   if (device.isPresent && device.driverInfPath && device.driverVersion) {
-    const system = element("div");
+    const system = element("div", "recovery-option");
+    system.append(element("p", "label", "Windows сама выбирает предыдущий драйвер из своего хранилища."));
     section.append(system);
     appendDriverChangeAction(system, {
       instanceId: device.instanceId,
@@ -423,7 +429,9 @@ function appendBackupHistory(parent, device) {
       currentVersion: device.driverVersion
     }, "rollback_driver_with_windows", () => { if (button.isConnected) button.click(); });
   }
-  section.append(button, status, results);
+  const saved = element("div", "recovery-option");
+  saved.append(button, status, results);
+  section.append(saved);
   button.disabled = busy;
 
   button.addEventListener("click", () => operation(async () => {
@@ -1140,6 +1148,20 @@ function updateQueueActions() {
   byId("queue-plan").disabled = byId("queue-check").disabled;
   button.textContent = queueNeedsHistory(next) ? "Проверить результат"
     : ["review", "interrupted"].includes(next?.state) ? "Подготовить повторно" : "Подготовить следующий";
+  const nextRow = next && queueRows.get(next);
+  if (markedQueueRow !== nextRow) {
+    markedQueueRow?.removeAttribute("aria-current");
+    nextRow?.setAttribute("aria-current", "step");
+    markedQueueRow = nextRow;
+  }
+  byId("queue-next-context").hidden = !driverQueue.length;
+  byId("queue-next-device").textContent = next?.device ?? (driverQueue.length ? "Очередь завершена" : "");
+  const nextReason = next?.state === "restart" ? "Если Windows ещё не перезагружалась, перезагрузите её и проверьте результат."
+    : next?.state === "interrupted" && next.historyId ? "Проверьте журнал незавершённой попытки."
+    : next?.state === "installing" ? "Дождитесь результата установки."
+    : next?.state === "review" || next?.state === "interrupted" ? "Снова проверьте пакет и текущий драйвер устройства."
+    : next ? "Проверьте пакет перед установкой." : "";
+  byId("queue-next-reason").textContent = nextReason;
   for (const action of byId("queue-list").querySelectorAll("button")) {
     action.disabled = busy || (action.hasAttribute("data-queue-write") && !queueWritable);
   }
@@ -1155,14 +1177,19 @@ function renderQueue() {
   const fragment = document.createDocumentFragment();
   list.hidden = !driverQueue.length;
   byId("queue-empty").hidden = !list.hidden;
-  byId("queue-count").textContent = driverQueue.length ? numberFormat.format(driverQueue.length) : "";
+  const installed = driverQueue.filter(item => item.state === "installed").length;
+  byId("queue-count").textContent = driverQueue.length
+    ? `Установлено ${numberFormat.format(installed)} из ${numberFormat.format(driverQueue.length)}` : "";
   byId("queue-tab").textContent = driverQueue.length ? "Очередь · " + driverQueue.length : "Очередь";
   for (const [position, item] of driverQueue.entries()) {
     const row = element("li", "");
-    row.append(element("strong", "", item.device));
+    const header = element("div", "queue-row-heading");
+    header.append(element("strong", "", item.device), element("span",
+      ["restart", "review", "interrupted"].includes(item.state) ? "badge warning" : "badge", queueStates[item.state]));
+    row.append(header);
     const details = element("div", "tools");
     details.append(element("span", "label", parts(" • ", item.title === item.device ? "" : item.title,
-      item.packageName, queueStates[item.state],
+      item.packageName,
       windowsCandidates && queueNeedsPackage(item) ? queuePackage(item).reason : "")));
     const remove = element("button", "button", "Убрать");
     remove.type = "button";
@@ -1170,12 +1197,19 @@ function renderQueue() {
     remove.setAttribute("aria-label", "Убрать из очереди " + item.device);
     remove.addEventListener("click", () => {
       if (busy || !queueWritable) return;
+      const position = driverQueue.indexOf(item);
       driverQueue = driverQueue.filter(entry => entry !== item);
       queuePlans.delete(item);
       if (preparedQueueItem === item) clearPackagePreview();
       setStatus("queue-status", "");
       saveDriverQueue();
-      byId("queue-tab").focus();
+      const adjacent = list.children[Math.min(position, driverQueue.length - 1)];
+      if (adjacent) {
+        adjacent.tabIndex = -1;
+        adjacent.focus();
+      } else {
+        byId("queue-tab").focus();
+      }
     });
     const actions = element("div", "tools");
     if (item.state === "pending") {
@@ -1200,8 +1234,9 @@ function renderQueue() {
       }
     }
     if (["restart", "review", "interrupted"].includes(item.state)) {
-      const history = element("button", "button", "Открыть устройство");
+      const history = element("button", "button", "К восстановлению");
       history.type = "button";
+      history.setAttribute("aria-label", "Параметры восстановления · " + item.device);
       history.addEventListener("click", () => {
         const device = devicesById.get(item.instanceId.toUpperCase());
         if (!device) {
@@ -1212,7 +1247,8 @@ function renderQueue() {
         deviceFilter.value = device.instanceId;
         deviceState.value = "all";
         filterDevices();
-        selectTab(byId("devices-tab"), true);
+        selectTab(byId("devices-tab"));
+        byId("device-recovery")?.focus();
       });
       actions.append(history);
     }
@@ -1520,10 +1556,22 @@ function appendBackupVerification(section, args, isCurrent, device, afterVerifie
         ["Вычисленный SHA-256 манифеста", verification.sha256]
       ]);
       if (verification.restoreSupported && device?.driverInfPath && device?.driverVersion) {
+        const preview = element("div", "recovery-preview");
+        preview.append(element("strong", "", "Изменение для этого устройства"));
+        appendFields(preview, [
+          ["Сейчас", parts(" · ", device.driverVersion, device.driverInfPath)],
+          ["Версия для восстановления", parts(" · ", verification.driverVersion, verification.publishedInf)]
+        ]);
+        preview.append(element("p", "label", "Windows запросит разрешение и подтверждение. Может понадобиться перезагрузка."));
+        result.append(preview);
         appendDriverChangeAction(result, {
           ...args, expectedSha256: verification.sha256,
           currentInf: device.driverInfPath, currentVersion: device.driverVersion
         }, "restore_driver_backup");
+      } else if (device) {
+        result.append(element("p", "status", verification.restoreSupported
+          ? "Текущий драйвер не определён. Обновите список устройств перед восстановлением."
+          : "Эту копию нельзя применить к устройству. Выберите другую копию."));
       }
       afterVerified?.(result, verification);
     }, error => {

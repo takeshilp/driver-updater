@@ -429,6 +429,63 @@ async function testWebview() {
   }, 0)`);
   assert.deepEqual(await until("Queue plan checks did not complete", () => first.evaluate("window.queuePlanTest")),
     { cancelled: true, staysConnected: true, complete: true });
+  const recovery = await first.evaluate(`(() => {
+    const device = devices.find(item => item.isPresent && item.driverInfPath && item.driverVersion);
+    const backup = {
+      instanceId: device.instanceId, directory: "fixture-backup", sha256: "fixture-sha",
+      driverVersion: "1.0.0.1", publishedInf: "fixture.inf", fileCount: 2, createdAt: new Date().toISOString()
+    };
+    const previousQueue = driverQueue;
+    driverQueue = [
+      { device: "Готово", state: "installed" },
+      { device: "Тест отката", state: "restart", instanceId: device.instanceId, packageName: "test.cab" }
+    ];
+    selectTab(byId("queue-tab"), true);
+    renderQueue();
+    const row = byId("queue-list").querySelector('[aria-current="step"]');
+    const highlightsNext = row === byId("queue-list").children[1] &&
+      byId("queue-next-device").textContent === "Тест отката" &&
+      byId("queue-count").textContent === "Установлено 1 из 2";
+    row.querySelector('button[aria-label^="Параметры восстановления"]').click();
+    const focusesRecovery = document.activeElement.id === "device-recovery";
+    driverQueue = previousQueue;
+    renderQueue();
+    const core = window.__TAURI__.core;
+    window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      if (name === "list_driver_backups" && args.instanceId === device.instanceId) return [backup];
+      if (name === "verify_driver_backup") return { ...backup, originalHashChecked: true, restoreSupported: window.acceptTestBackup };
+      if (name === "restore_driver_backup" || name === "rollback_driver_with_windows") {
+        window.recoveryWasInvoked = true;
+        throw Error("Verification must not change the driver");
+      }
+      return core.invoke(name, args);
+    } };
+    window.finishRecoveryTest = () => {
+      window.__TAURI__.core = core;
+      deviceFilter.value = "";
+      filterDevices();
+    };
+    [...byId("device-recovery").querySelectorAll("button")]
+      .find(button => button.textContent === "Показать сохранённые копии").click();
+    return { highlightsNext, focusesRecovery };
+  })()`);
+  assert.deepEqual(recovery, { highlightsNext: true, focusesRecovery: true });
+  const verify = `[...byId("device-recovery").querySelectorAll("button")]
+    .find(button => button.textContent === "Проверить копию для отката")`;
+  await until("Recovery backup was not shown", () => first.evaluate(`!busy && !!(${verify})`));
+  await first.evaluate(`(${verify}).click()`);
+  await until("Unsupported recovery did not explain the missing action",
+    () => first.evaluate('!busy && byId("device-recovery").textContent.includes("Эту копию нельзя применить")'));
+  await first.evaluate(`window.acceptTestBackup = true; (${verify}).click()`);
+  await until("Verified recovery did not display the driver change",
+    () => first.evaluate('!busy && document.querySelector(".recovery-preview")?.textContent.includes("1.0.0.1")'));
+  assert.equal(await first.evaluate("Boolean(window.recoveryWasInvoked)"), false);
+  if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
+    await first.evaluate('document.querySelector(".recovery-preview").scrollIntoView({ block: "center" })');
+    const shot = await first.command("Page.captureScreenshot", { format: "png" });
+    await writeFile(join(work, "recovery.png"), shot.data, "base64");
+  }
+  await first.evaluate("window.finishRecoveryTest()");
   launch();
   const second = await attach(first.id);
   assert.equal(await second.evaluate("queueWritable"), false);

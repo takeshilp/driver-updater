@@ -138,7 +138,7 @@
 
     <section id="queue" class="page" role="tabpanel" aria-labelledby="queue-tab" hidden>
       <div class="tools">
-        <button id="queue-next" class="button primary" type="button" disabled>Подготовить следующий</button>
+        <button id="queue-next" class="button primary" type="button" aria-describedby="queue-next-device queue-next-reason" disabled>Подготовить следующий</button>
         <button id="queue-check" class="button" type="button" disabled>Проверить очередь</button>
         <button id="queue-plan" class="button" type="button" disabled>Составить план установки</button>
         <button id="queue-cancel-plan" class="button" type="button" hidden>Остановить проверку</button>
@@ -148,6 +148,10 @@
       <p id="queue-storage-warning" class="status" role="status"></p>
       <section class="card list-card queue-card" aria-labelledby="queue-title">
         <div class="card-header"><h2 id="queue-title">План обновления</h2><span id="queue-count" class="label"></span></div>
+        <div id="queue-next-context" class="queue-next-context" hidden>
+          <strong id="queue-next-device"></strong>
+          <p id="queue-next-reason" class="label"></p>
+        </div>
         <ol id="queue-list" class="result-list queue-list"></ol>
         <p id="queue-empty" class="empty">Добавьте драйверы из результатов Windows Update.</p>
       </section>

@@ -229,6 +229,14 @@ input[type="search"] { padding-left: 38px; }
 .package-tools form button { flex-shrink: 0; }
 .queue-card { flex: 1; }
 .queue-list { list-style-position: inside; margin: 0; }
+.queue-next-context { padding: 8px 10px; background: var(--raised); border-radius: 8px; overflow-wrap: anywhere; }
+.queue-next-context .label:empty { display: none; }
+.queue-row-heading { display: inline-flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.queue-list > li[aria-current="step"] { border-inline-start: 2px solid var(--accent); padding-inline-start: 6px; }
+.recovery-option { margin-bottom: 8px; }
+.recovery-option > .label { margin-bottom: 5px; }
+.recovery-preview { border-inline-start: 2px solid var(--control-line); padding-inline-start: 8px; margin-block: 8px; }
+.recovery-preview > dl { margin-top: 6px; }
 .queue-list > li { padding: 8px; overflow-wrap: anywhere; }
 .queue-list > li + li { border-top: 1px solid var(--line); }
 .queue-list > li > .tools { justify-content: space-between; margin: 3px 0 0 16px; }
@@ -271,6 +279,7 @@ input[type="search"] { padding-left: 38px; }
   .app:has(#updates-tab[aria-selected="true"]) .computer { display: none; }
 }
 @media (forced-colors: active) {
+  .queue-list > li[aria-current="step"] { border-inline-start-color: Highlight; }
   .tabs button[aria-selected="true"], .row[aria-selected="true"] { border-color: Highlight; }
   :focus-visible { outline-color: Highlight; }
 }
