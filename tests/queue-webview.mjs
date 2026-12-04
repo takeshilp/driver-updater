@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -8,7 +8,8 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const args = process.argv.slice(2);
 const performanceOnly = args.includes("--inventory-performance");
-const binary = resolve(args.find(arg => arg !== "--inventory-performance") ?? ".local/rust-target/debug/driver-updater.exe");
+const queuePerformance = args.includes("--queue-performance");
+const binary = resolve(args.find(arg => !arg.startsWith("--")) ?? ".local/rust-target/debug/driver-updater.exe");
 await mkdir(".local", { recursive: true });
 const work = await mkdtemp(resolve(".local/queue-webview-"));
 const server = createServer();
@@ -28,8 +29,9 @@ function launch() {
   return child;
 }
 
-async function until(description, check) {
-  for (let attempt = 0; attempt < 120; attempt++) {
+async function until(description, check, timeoutMs = 30000) {
+  const deadline = performance.now() + timeoutMs;
+  while (performance.now() < deadline) {
     const result = await check();
     if (result) return result;
     await delay(250);
@@ -60,7 +62,7 @@ async function attach(exclude) {
       clearTimeout(timer);
       socket.removeEventListener("message", receive);
     };
-    const timer = setTimeout(() => { done(); reject(Error("WebView evaluation timed out")); }, 10000);
+    const timer = setTimeout(() => { done(); reject(Error(`WebView ${method} timed out`)); }, 10000);
     const receive = event => {
       const response = JSON.parse(event.data);
       if (response.id !== request) return;
@@ -106,6 +108,79 @@ async function benchmarkInventory() {
     freshProfileReadyMs, devices: result.devices.length, samples: samples.length,
     inventoryMedianMs: (samples[14] + samples[15]) / 2, inventoryP95Ms: samples[28], fingerprint
   }));
+}
+
+function privateProcessBytes(pid) {
+  assert(Number.isInteger(pid) && pid > 0);
+  return Number(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
+    $tree = [Collections.Generic.HashSet[int]]::new()
+    [void]$tree.Add(${pid})
+    $processes = Get-CimInstance Win32_Process
+    do {
+      $count = $tree.Count
+      foreach ($p in $processes) {
+        if ($tree.Contains($p.ParentProcessId)) { [void]$tree.Add($p.ProcessId) }
+      }
+    } while ($tree.Count -ne $count)
+    (Get-Process -Id @($tree) -ErrorAction SilentlyContinue | Measure-Object PrivateMemorySize64 -Sum).Sum
+  `], { encoding: "utf8", windowsHide: true, timeout: 10000 }).trim());
+}
+
+async function benchmarkQueue() {
+  const child = launch();
+  const app = await attach();
+  await until("Queue lock unavailable", () => app.evaluate("queueWritable"));
+  const memory = async () => {
+    await app.command("HeapProfiler.collectGarbage", {});
+    const { usedSize } = await app.command("Runtime.getHeapUsage", {});
+    return { jsHeapBytes: usedSize, privateProcessTreeBytes: privateProcessBytes(child.pid) };
+  };
+  const before = await memory();
+  await app.evaluate(`setTimeout(async () => {
+    try {
+      driverQueue = Array.from({ length: 400 }, (_, index) => ({
+        key: "bench-" + index, instanceId: "BENCH-" + index, device: "Test device " + index,
+        title: "Test driver", packageName: "test.cab", packageIndex: 0, state: "pending"
+      }));
+      windowsCandidates = driverQueue.map(item => ({
+        key: item.key, packages: [{ name: item.packageName }],
+        matches: [{ instanceId: item.instanceId, kind: "HardwareId" }]
+      }));
+      const core = window.__TAURI__.core;
+      let previews = 0;
+      window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+        if (name === "inspect_package") return { sha256: "fixture", drivers: [{
+          infPath: "test.inf", filesVerified: true, candidates: [
+            { instanceId: args.update.instanceId, matchKind: "hardware" }
+          ]
+        }] };
+        if (name === "preview_installation") {
+          if (++previews % 10 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+          return { currentVersion: "1.0", proposedVersion: "2.0", blockers: [], rollbackState: "source_available" };
+        }
+        if (name === "list_driver_backups") return [];
+        return core.invoke(name, args);
+      } };
+      selectTab(byId("queue-tab"), true);
+      renderQueue();
+      const list = byId("queue-list");
+      const planMs = [];
+      for (let trial = 0; trial < 3; trial++) {
+        const start = performance.now();
+        await buildQueuePlan();
+        list.lastElementChild.getBoundingClientRect();
+        planMs.push(performance.now() - start);
+      }
+      window.queueBenchmark = { planMs, rows: list.children.length, plans: queuePlans.size };
+    } catch (error) {
+      window.queueBenchmark = { error: String(error) };
+    }
+  }, 0)`);
+  const result = await until("Queue benchmark did not complete", () => app.evaluate("window.queueBenchmark"), 120000);
+  if (result.error) throw Error(result.error);
+  assert.equal(result.rows, 400);
+  assert.equal(result.plans, 400);
+  console.log(JSON.stringify({ ...result, before, after: await memory() }));
 }
 
 async function testWebview() {
@@ -215,6 +290,64 @@ async function testWebview() {
   }
   await first.command("Emulation.clearDeviceMetricsOverride", {});
   if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") console.log(work);
+  await first.evaluate(`setTimeout(async () => {
+    const core = window.__TAURI__.core;
+    const previousQueue = driverQueue;
+    const previousCandidates = windowsCandidates;
+    const list = byId("queue-list");
+    try {
+      driverQueue = ["A", "B"].map(key => ({
+        key, instanceId: key, device: "Test " + key, title: "Test driver", packageName: "test.cab",
+        packageIndex: 0, state: "pending"
+      }));
+      windowsCandidates = driverQueue.map(item => ({
+        key: item.key, packages: [{ name: item.packageName }],
+        matches: [{ instanceId: item.instanceId, kind: "HardwareId" }]
+      }));
+      let firstRow;
+      let staysConnected = true;
+      let cancelSecond = true;
+      const completed = () => list.firstElementChild.querySelectorAll("dl").length;
+      window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+        if (name === "inspect_package") {
+          if (args.update.key === "A") firstRow = list.firstElementChild;
+          else {
+            staysConnected &&= firstRow === list.firstElementChild && completed() === 1;
+            if (cancelSecond) cancelQueuePlan();
+          }
+          return { sha256: "fixture", drivers: [{ filesVerified: true, infPath: "test.inf", candidates: [
+            { instanceId: args.update.instanceId, matchKind: "hardware" }
+          ] }] };
+        }
+        if (name === "preview_installation") return {
+          currentVersion: "1.0", proposedVersion: "2.0", rollbackState: "source_available", blockers: []
+        };
+        if (name === "list_driver_backups") return [];
+        if (name === "cancel_package") return true;
+        if (name === "apply_driver_update") throw Error("The queue plan attempted an installation");
+        return core.invoke(name, args);
+      } };
+      selectTab(byId("queue-tab"), true);
+      await buildQueuePlan();
+      const cancelled = queuePlans.size === 1 && completed() === 1 && !list.lastElementChild.querySelector("dl");
+      cancelSecond = false;
+      await buildQueuePlan();
+      window.queuePlanTest = {
+        cancelled, staysConnected, complete: queuePlans.size === 2 && completed() === 1 &&
+          list.lastElementChild.querySelectorAll("dl").length === 1
+      };
+    } catch (error) {
+      window.queuePlanTest = { error: String(error) };
+    } finally {
+      window.__TAURI__.core = core;
+      queuePlans.clear();
+      driverQueue = previousQueue;
+      windowsCandidates = previousCandidates;
+      renderQueue();
+    }
+  }, 0)`);
+  assert.deepEqual(await until("Queue plan checks did not complete", () => first.evaluate("window.queuePlanTest")),
+    { cancelled: true, staysConnected: true, complete: true });
   launch();
   const second = await attach(first.id);
   assert.equal(await second.evaluate("queueWritable"), false);
@@ -282,6 +415,7 @@ async function testWebview() {
 
 try {
   if (performanceOnly) await benchmarkInventory();
+  else if (queuePerformance) await benchmarkQueue();
   else await testWebview();
 } finally {
   for (const socket of sockets) socket.close();

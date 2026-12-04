@@ -38,6 +38,9 @@ let appDownloadActive = false;
 let backupLibrary = null;
 let preparedQueueItem = null;
 const queuePlans = new Map();
+const queueRows = new WeakMap();
+let queueCandidateSource;
+let queueCandidatesByKey = new Map();
 let queueDraft = null;
 const queueStorage = "driver-update-queue-v1";
 const queueStates = { pending: "Ожидает проверки", installed: "Установлен", restart: "Требуется перезагрузка",
@@ -916,10 +919,20 @@ function queuePackage(item) {
   const index = -1;
   if (!windowsCandidates) return { index, reason: "Нужна новая проверка Windows Update." };
   if (updateRules.has(item.key)) return { index, reason: "Обновление скрыто." };
-  const candidate = windowsCandidates.find(entry => entry.key === item.key);
+  if (queueCandidateSource !== windowsCandidates) {
+    queueCandidateSource = windowsCandidates;
+    queueCandidatesByKey = new Map();
+    for (const entry of windowsCandidates) {
+      if (!queueCandidatesByKey.has(entry.key)) queueCandidatesByKey.set(entry.key, entry);
+    }
+  }
+  const candidate = queueCandidatesByKey.get(item.key);
   if (!candidate) return { index, reason: windowsSearchPartial ? "Пакет не найден в частичных результатах."
     : "Windows Update больше не предлагает этот пакет." };
-  if (!queueTargets(candidate, item.instanceId).length) return { index, reason: "Нет точного совпадения с устройством." };
+  const target = item.instanceId.toUpperCase();
+  if (!candidate.matches?.some(match => keyOf(match.kind) === "hardwareid" && match.instanceId?.toUpperCase() === target)) {
+    return { index, reason: "Нет точного совпадения с устройством." };
+  }
   const matches = candidate.packages?.map((pkg, index) => pkg.name === item.packageName ? index : -1)
     .filter(index => index >= 0) ?? [];
   const packageIndex = matches.includes(item.packageIndex) ? item.packageIndex : matches.length === 1 ? matches[0] : -1;
@@ -965,7 +978,7 @@ async function buildQueuePlan() {
             message: parts(" ", "Не удалось проверить пакет.", errorDetails(error))
           });
         }
-        renderQueue();
+        if (!draft.cancelled) renderQueuePlan(item);
       }
       const ready = entries.filter(item => {
         const row = queuePlans.get(item);
@@ -1024,7 +1037,7 @@ function cancelQueuePlan() {
 
 function appendQueuePlan(parent, item, result) {
   if (result.message) {
-    const installed = devices.find(device => device.instanceId.toUpperCase() === item.instanceId.toUpperCase());
+    const installed = devicesById.get(item.instanceId.toUpperCase());
     if (installed?.driverVersion) appendFields(parent, [["Текущая версия", installed.driverVersion]]);
     parent.append(element("p", "status", result.message));
     return;
@@ -1043,6 +1056,12 @@ function appendQueuePlan(parent, item, result) {
     for (const message of messages) list.append(element("li", "label", message));
     parent.append(list);
   }
+}
+
+function renderQueuePlan(item) {
+  const row = queueRows.get(item);
+  const plan = queuePlans.get(item);
+  if (row && plan && queueNeedsPackage(item)) appendQueuePlan(row, item, plan);
 }
 
 function updateQueueActions() {
@@ -1065,12 +1084,12 @@ function queueNeedsHistory(item) {
 function renderQueue() {
   const list = byId("queue-list");
   const scrollTop = list.scrollTop;
-  list.replaceChildren();
+  const fragment = document.createDocumentFragment();
   list.hidden = !driverQueue.length;
   byId("queue-empty").hidden = !list.hidden;
   byId("queue-count").textContent = driverQueue.length ? numberFormat.format(driverQueue.length) : "";
   byId("queue-tab").textContent = driverQueue.length ? "Очередь · " + driverQueue.length : "Очередь";
-  for (const item of driverQueue) {
+  for (const [position, item] of driverQueue.entries()) {
     const row = element("li", "");
     row.append(element("strong", "", item.device));
     const details = element("div", "tools");
@@ -1093,7 +1112,7 @@ function renderQueue() {
     const actions = element("div", "tools");
     if (item.state === "pending") {
       for (const [offset, arrow, text] of [[-1, "↑", "Выше"], [1, "↓", "Ниже"]]) {
-        if (driverQueue[driverQueue.indexOf(item) + offset]?.state !== "pending") continue;
+        if (driverQueue[position + offset]?.state !== "pending") continue;
         const move = element("button", "button", arrow);
         move.type = "button";
         move.dataset.queueWrite = "";
@@ -1132,10 +1151,11 @@ function renderQueue() {
     actions.append(remove);
     details.append(actions);
     row.append(details);
-    const plan = queuePlans.get(item);
-    if (plan && queueNeedsPackage(item)) appendQueuePlan(row, item, plan);
-    list.append(row);
+    queueRows.set(item, row);
+    renderQueuePlan(item);
+    fragment.append(row);
   }
+  list.replaceChildren(fragment);
   list.scrollTop = scrollTop;
   updateQueueActions();
 }
@@ -1665,6 +1685,8 @@ function resetChecks() {
   clearPackagePreview();
   queuePlans.clear();
   windowsCandidates = null;
+  queueCandidateSource = null;
+  queueCandidatesByKey.clear();
   windowsSearchPartial = false;
   updateDevice = null;
   showHiddenUpdates = false;
