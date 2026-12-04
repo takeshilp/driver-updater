@@ -75,9 +75,9 @@ try {
         Start-Sleep -Milliseconds 500
     }
     if ($Restart) {
-        foreach ($name in 'before.log','runner-error.txt') {
+        foreach ($name in 'before.log','before-error.log','after-error.log','runner-error.txt') {
             $path = Join-Path $outputDir $name
-            if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path | Write-Host }
+            if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path -Encoding UTF8 | Write-Host }
         }
         if ((Get-Content -LiteralPath $exitFile -Raw).Trim() -ne '0' -or
             -not (Select-String -LiteralPath (Join-Path $outputDir 'before.log') -Pattern 'remained pending' -Quiet) -or
