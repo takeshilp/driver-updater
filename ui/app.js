@@ -52,6 +52,7 @@ let backupLibrary = null;
 const driverResultStorage = "driver-last-result-v1";
 let lastDriverResult = null;
 let recoveryReturn = null;
+const recoveryReaders = new WeakMap();
 let preparedQueueItem = null;
 const queuePlans = new Map();
 const queueRows = new WeakMap();
@@ -514,7 +515,7 @@ function appendBackupHistory(parent, instanceId, device) {
   section.append(saved);
   button.disabled = busy;
 
-  button.addEventListener("click", () => operation(async () => {
+  bindRecoveryReader(section, button, async () => {
     results.replaceChildren();
     setBackupStatus(status, "Чтение сохранённых копий…", "busy");
     const backups = await invoke("list_driver_backups", { instanceId });
@@ -531,7 +532,20 @@ function appendBackupHistory(parent, instanceId, device) {
       }
     }
   }, error => setBackupStatus(status,
-    parts(" ", "Не удалось прочитать список резервных копий.", errorDetails(error)), "error")));
+    parts(" ", "Не удалось прочитать список резервных копий.", errorDetails(error)), "error"));
+}
+
+function bindRecoveryReader(section, button, load, onError) {
+  const reader = {
+    requested: false,
+    onError,
+    async read() {
+      reader.requested = true;
+      await load();
+    }
+  };
+  recoveryReaders.set(section, reader);
+  button.addEventListener("click", () => operation(reader.read, onError));
 }
 
 function appendBackupFields(parent, backup) {
@@ -616,7 +630,7 @@ function appendDriverHistory(parent, instanceId, sectionId = "device-history") {
   status.setAttribute("role", "status");
   const results = element("div");
   section.append(show, status, results);
-  show.addEventListener("click", () => operation(async () => {
+  bindRecoveryReader(section, show, async () => {
     const visit = recoveryReturn;
     setBackupStatus(status, "Чтение истории…", "busy");
     results.replaceChildren();
@@ -637,7 +651,7 @@ function appendDriverHistory(parent, instanceId, sectionId = "device-history") {
       ]);
       item.append(badge);
       results.append(item);
-      if (visit && recoveryReturn === visit && instanceId === visit.instanceId &&
+      if (visit && recoveryReturn === visit && instanceId.toUpperCase() === visit.instanceId.toUpperCase() &&
           visit.historyId && entry.historyId === visit.historyId) {
         item.setAttribute("aria-current", "true");
       }
@@ -647,8 +661,7 @@ function appendDriverHistory(parent, instanceId, sectionId = "device-history") {
       results.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
     }
   }, error => setBackupStatus(status,
-    parts(" ", "Не удалось прочитать историю.", errorDetails(error)), "error")));
-  return section;
+    parts(" ", "Не удалось прочитать историю.", errorDetails(error)), "error"));
 }
 
 function backupDate(value) {
@@ -1312,30 +1325,66 @@ function openDeviceRecovery(instanceId, trigger, { history = false, historyId, q
       pane => [pane, pane.scrollTop]),
     windowScroll: window.scrollY
   };
-  recoveryReturn = { ...origin, instanceId: device?.instanceId ?? instanceId, historyId };
+  recoveryReturn = { ...origin, instanceId, name: name ?? device?.name, historyId, history };
+  renderDeviceRecovery(recoveryReturn, device);
+  selectTab(byId("devices-tab"));
+  byId("return-from-recovery").hidden = false;
+  const [historySection, backupSection] = recoverySections();
+  const destination = history || !device ? historySection : backupSection;
+  destination?.focus();
+  if (history || !device) destination?.querySelector("button")?.click();
+}
+
+function recoverySections() {
+  const prefix = deviceHistoryView.hidden ? "device-" : "missing-device-";
+  return [byId(prefix + "history"), byId(prefix + "recovery")];
+}
+
+function renderDeviceRecovery(visit, device) {
+  const wasKnown = deviceHistoryView.hidden;
   deviceHistoryView.hidden = !!device;
   deviceInventory.hidden = !device;
   const details = byId("missing-device-details");
   details.replaceChildren();
-  let destination;
   if (device) {
     selectedDeviceId = device.instanceId;
     deviceFilter.value = device.instanceId;
     deviceState.value = "all";
     filterDevices();
-    destination = byId(history ? "device-history" : "device-recovery");
   } else {
-    const title = element("h2", "detail-title", name || instanceId);
+    if (wasKnown) {
+      deviceResults.set([], "");
+      deviceListDirty = true;
+    }
+    const title = element("h2", "detail-title", visit.name || visit.instanceId);
     title.id = "missing-device-title";
     details.append(title, element("p", "status",
       "Устройства нет в текущем списке. Доступны история изменений и сохранённые копии."));
-    destination = appendDriverHistory(details, instanceId, "missing-device-history");
-    appendBackupHistory(details, instanceId);
+    appendDriverHistory(details, visit.instanceId, "missing-device-history");
+    appendBackupHistory(details, visit.instanceId);
   }
-  selectTab(byId("devices-tab"));
-  byId("return-from-recovery").hidden = false;
-  destination?.focus();
-  if (history || !device) destination?.querySelector("button")?.click();
+}
+
+async function refreshDeviceRecovery(visit) {
+  const device = devicesById.get(visit.instanceId.toUpperCase());
+  const previous = recoverySections();
+  let sections = previous;
+  if (device || deviceHistoryView.hidden) {
+    const focus = document.activeElement;
+    const focusedSection = previous.findIndex(section => section?.contains(focus));
+    const focusWillBeHidden = (device ? deviceHistoryView : deviceInventory).contains(focus);
+    renderDeviceRecovery(visit, device);
+    sections = recoverySections();
+    if (focusedSection >= 0) sections[focusedSection]?.focus();
+    else if (focusWillBeHidden) sections[visit.history || !device ? 0 : 1]?.focus();
+  }
+  for (const [index, section] of sections.entries()) {
+    if (recoveryReturn !== visit) return;
+    if ((index === 0 && !device) || recoveryReaders.get(previous[index])?.requested) {
+      const reader = recoveryReaders.get(section);
+      if (reader) await reader.read().catch(reader.onError);
+    }
+  }
 }
 
 function restoreRecoveryLocation(goBack) {
@@ -2099,10 +2148,11 @@ async function refreshInventory(message = "Сканирование заверш
     time.textContent = "Сканирование " + timeFormat.format(date);
   }
   deviceListDirty = true;
-  if (!byId("devices").hidden) filterDevices();
+  if (!byId("devices").hidden && !recoveryReturn) filterDevices();
   filterBackupLibrary();
   resetChecks();
   setStatus("inventory-status", message, tone);
+  if (recoveryReturn) await refreshDeviceRecovery(recoveryReturn);
 }
 
 function showInventoryError(error) {
