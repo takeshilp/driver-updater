@@ -82,6 +82,7 @@
       <div class="tools">
         <button id="cancel-search" class="button" type="button" hidden>Отменить поиск</button>
         <button id="show-hidden-updates" class="button" type="button" aria-pressed="false" disabled>Показать скрытые</button>
+        <button id="retry-update-search" class="button secondary" type="button" hidden>Повторить поиск</button>
         <p id="update-status" class="status" role="status">Ожидание списка устройств…</p>
       </div>
       <div id="update-device-context" class="tools" hidden>
@@ -101,6 +102,7 @@
         <section class="card detail-card" aria-labelledby="update-details-title">
           <h2 id="update-details-title">Сведения о драйвере</h2>
           <div id="update-details" class="details" tabindex="0"></div>
+          <div id="update-actions" class="tools update-actions" hidden></div>
         </section>
       </div>
     </section>

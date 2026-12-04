@@ -28,6 +28,7 @@ let busy = false;
 let windowsCandidates = null;
 let windowsSearchPartial = false;
 let updateRules = new Map();
+const updateChoices = new WeakMap();
 let showHiddenUpdates = false;
 let updateDevice = null;
 let searchPending = false;
@@ -621,6 +622,9 @@ const updateResults = resultList("update", candidate => ({
   warning: !updateRules.has(candidate.key) && candidate.securitySeverity === "critical"
 }), candidate => {
   const details = byId("update-details");
+  const actionBar = byId("update-actions");
+  actionBar.replaceChildren();
+  actionBar.hidden = true;
   details.replaceChildren();
   details.scrollTop = 0;
   if (!candidate) {
@@ -633,27 +637,31 @@ const updateResults = resultList("update", candidate => ({
   if (rule) {
     const description = rule.until ? "Отложено до " + backupDate(rule.until) : "Обновление скрыто";
     details.append(element("p", "status", description));
-    if (candidate.title !== label.title) appendFields(details, [["Название в Windows Update", candidate.title]]);
     appendUpdateRuleActions(details, candidate);
-    if (candidate.matches?.length) appendMatches(details, candidate.matches);
-    return;
+  } else {
+    appendUpdatePackage(details, actionBar, candidate, label);
+    appendUpdateRuleActions(details, candidate);
   }
+  const technical = element("details", "detail-group update-technical");
+  technical.append(element("summary", "", "Технические сведения"));
   const fields = [
     ["Источник", "Windows Update"],
     ["Поставщик", candidate.provider],
     [candidate.version ? "Версия" : "Версия в названии", candidate.version || label.listedVersion],
     ["Дата", dateOnly(candidate.date)], ["Класс", candidate.driverClass],
-    ["Название в Windows Update", candidate.title]
+    ["Название в Windows Update", candidate.title !== label.title ? candidate.title : ""]
   ].filter(([, value]) => value);
   if (typeof candidate.isOptional === "boolean") fields.push(["Необязательное обновление", candidate.isOptional ? "Да" : "Нет"]);
   const autoSelection = updateAutoSelectionLabels[candidate.autoSelection];
   if (autoSelection) fields.push(["Выбор в Windows Update", autoSelection]);
   const severity = securitySeverityLabels[candidate.securitySeverity];
   if (severity) fields.push(["Важность для безопасности", severity]);
-  appendFields(details, fields);
-  appendUpdatePackage(details, candidate);
-  appendUpdateRuleActions(details, candidate);
-  appendMatches(details, candidate.matches ?? []);
+  technical.addEventListener("toggle", () => {
+    if (!technical.open || technical.querySelector("dl")) return;
+    appendFields(technical, fields);
+    if (candidate.matches?.length) appendMatches(technical, candidate.matches);
+  });
+  details.append(technical);
 });
 
 function displayUpdateResults() {
@@ -691,7 +699,8 @@ function displayUpdateResults() {
 }
 
 function matchesDevice(candidate, instanceId) {
-  return candidate.matches?.some(match => match.instanceId === instanceId);
+  const key = instanceId.toUpperCase();
+  return candidate.matches?.some(match => match.instanceId?.toUpperCase() === key);
 }
 
 function updateDeviceAction() {
@@ -731,9 +740,9 @@ function toggleHiddenUpdates() {
 function appendUpdateRuleActions(parent, candidate) {
   if (!candidate.key) return;
   const rule = updateRules.get(candidate.key);
-  const section = detailGroup(parent, "Показ обновления");
   const actions = element("div", "tools");
-  section.append(actions);
+  actions.classList.add("update-rule-actions");
+  parent.append(actions);
   const buttons = rule
     ? [[null, "Вернуть в список"]]
     : [["hide", "Скрыть"], ["snooze", "Отложить на неделю"]];
@@ -762,11 +771,74 @@ function appendUpdateRuleActions(parent, candidate) {
   }
 }
 
-function appendUpdatePackage(parent, candidate) {
-  if (!candidate.key) return;
-  const section = detailGroup(parent, "Пакет обновления");
-  if (candidate.packages?.length) {
-    const form = element("form", "plan-form");
+function appendUpdatePackage(parent, actionBar, candidate, label) {
+  const section = element("section", "detail-group update-package");
+  parent.append(section);
+  const targets = updateTargets(candidate);
+  let choice = updateChoices.get(candidate);
+  if (!choice) {
+    choice = { targetId: "", packageIndex: 0 };
+    updateChoices.set(candidate, choice);
+  }
+  const canDownload = Boolean(candidate.key && candidate.packages?.length);
+  const form = element("form", "plan-form update-package-form");
+  form.id = "update-package-form";
+  section.append(form);
+  let target;
+  if (targets.length > 1) {
+    const targetLabel = element("label", "", "Устройство");
+    targetLabel.htmlFor = "queue-target";
+    target = element("select", "plan-device");
+    target.id = "queue-target";
+    target.dataset.updateAction = "";
+    target.disabled = busy;
+    const names = new Map();
+    for (const match of targets) {
+      const name = deviceName(match.deviceName) || match.instanceId;
+      names.set(name, (names.get(name) ?? 0) + 1);
+    }
+    for (const [index, match] of targets.entries()) {
+      const name = deviceName(match.deviceName) || match.instanceId;
+      const option = element("option", "", names.get(name) > 1
+        ? parts(" • ", name, match.instanceId) : name);
+      option.value = String(index);
+      target.append(option);
+    }
+    const savedIndex = targets.findIndex(match => match.instanceId.toUpperCase() === choice.targetId);
+    const exactIndex = targets.findIndex(isExactUpdateMatch);
+    target.selectedIndex = savedIndex >= 0 ? savedIndex : Math.max(0, exactIndex);
+    form.append(targetLabel, target);
+  }
+  const evidence = element("div", "update-evidence");
+  evidence.setAttribute("role", "status");
+  const matchLabel = element("strong", "");
+  const version = element("span", "label");
+  const note = element("span", "label");
+  evidence.append(matchLabel, version, note);
+  form.append(evidence);
+  const actionableMatch = () => targets[target?.selectedIndex ?? 0];
+  let add;
+  function showEvidence() {
+    const match = actionableMatch();
+    const exact = isExactUpdateMatch(match);
+    const device = match && devicesById.get(match.instanceId.toUpperCase());
+    const name = targets.length === 1 ? deviceName(match?.deviceName) : "";
+    matchLabel.textContent = parts(" · ", name && name !== label.title ? name : "", exact ? "Точное совпадение по ИД"
+      : match ? "Совпадение по совместимому ИД" : "Windows Update не указал устройство");
+    const proposed = candidate.version || label.listedVersion;
+    version.textContent = proposed
+      ? parts(" · ", device?.driverVersion ? `Установлен ${device.driverVersion}` : "",
+        `${candidate.version ? "Предложен" : "Версия в названии"} ${proposed}`)
+      : device?.driverVersion ? `Установлен ${device.driverVersion}` : "";
+    note.textContent = exact ? "Подпись и файлы проверяются при подготовке пакета."
+      : match ? "Совпадение по совместимому ИД требует ручной проверки пакета." : "";
+    if (add) add.hidden = !exact;
+  }
+  target?.addEventListener("change", () => {
+    choice.targetId = actionableMatch()?.instanceId.toUpperCase() ?? "";
+    showEvidence();
+  });
+  if (canDownload) {
     let select;
     if (candidate.packages.length > 1) {
       const label = element("label", "label", "Файл пакета");
@@ -779,55 +851,47 @@ function appendUpdatePackage(parent, candidate) {
         option.value = String(index);
         select.append(option);
       }
+      select.selectedIndex = choice.packageIndex;
+      select.addEventListener("change", () => { choice.packageIndex = select.selectedIndex; });
       form.append(label, select);
     }
-    const prepare = element("button", "button primary", "Скачать и проверить пакет");
+    const prepare = element("button", "button primary", "Проверить пакет");
     prepare.type = "submit";
+    prepare.setAttribute("form", form.id);
     prepare.dataset.updateAction = "";
     prepare.disabled = busy;
-    form.append(prepare);
-    const targets = queueTargets(candidate);
-    if (targets.length) {
-      const add = element("button", "button", "В очередь");
+    actionBar.append(prepare);
+    if (targets.some(isExactUpdateMatch)) {
+      add = element("button", "button secondary", "В очередь");
       add.type = "button";
       add.dataset.updateAction = "";
       add.dataset.queueWrite = "";
       add.disabled = busy || !queueWritable;
-      let target;
-      if (targets.length > 1) {
-        const label = element("label", "label", "Устройство для очереди");
-        label.htmlFor = "queue-target";
-        target = element("select", "plan-device");
-        target.id = "queue-target";
-        target.dataset.updateAction = "";
-        target.disabled = busy;
-        for (const [index, match] of targets.entries()) {
-          const option = element("option", "", parts(" • ", deviceName(match.deviceName), match.instanceId));
-          option.value = String(index);
-          target.append(option);
-        }
-        form.append(label, target);
-      }
-      form.append(add);
+      actionBar.append(add);
       add.addEventListener("click", () => {
-        if (busy || !queueWritable) return;
-        addToQueue(candidate, Number(select?.value ?? 0), targets[Number(target?.value ?? 0)]);
+        const match = actionableMatch();
+        if (busy || !queueWritable || !isExactUpdateMatch(match)) return;
+        addToQueue(candidate, Number(select?.value ?? 0), match);
       });
     }
-    section.append(form);
     form.addEventListener("submit", event => {
       event.preventDefault();
       if (busy || !section.isConnected) return;
       selectTab(byId("packages-tab"), true);
       inspectPackage(undefined, {
-        key: candidate.key, index: Number(select?.value ?? 0), instanceId: updateDevice?.instanceId
+        key: candidate.key, index: Number(select?.value ?? 0),
+        instanceId: actionableMatch()?.instanceId ?? updateDevice?.instanceId
       });
     });
   } else {
-    section.append(element("p", "label", "Windows Update не предоставил прямую ссылку на полный пакет."));
+    section.append(element("p", "label", candidate.key ? "Windows Update не предоставил прямую ссылку на полный пакет."
+      : "Из этого результата нельзя открыть пакет."));
+    form.addEventListener("submit", event => event.preventDefault());
   }
+  showEvidence();
 
-  const catalog = element("button", "button", "Открыть в каталоге Microsoft");
+  if (!candidate.key) return;
+  const catalog = element("button", canDownload ? "button secondary" : "button primary", "Открыть в каталоге Microsoft");
   catalog.type = "button";
   catalog.dataset.updateAction = "";
   catalog.disabled = busy;
@@ -835,7 +899,9 @@ function appendUpdatePackage(parent, candidate) {
     () => invoke("open_update_catalog", { key: candidate.key }),
     error => setStatus("update-status", parts(" ", "Не удалось открыть каталог Microsoft.", errorDetails(error)), "error")
   ));
-  section.append(catalog);
+  if (canDownload) section.append(catalog);
+  else actionBar.append(catalog);
+  actionBar.hidden = false;
 }
 
 function loadDriverQueue(recoverInterrupted = true) {
@@ -880,14 +946,16 @@ function saveDriverQueue() {
   }
 }
 
-function queueTargets(candidate, instanceId) {
+function isExactUpdateMatch(match) {
+  return keyOf(match?.kind) === "hardwareid";
+}
+
+function updateTargets(candidate) {
   const targets = new Map();
-  const selected = instanceId ?? updateDevice?.instanceId;
+  const selected = updateDevice?.instanceId.toUpperCase();
   for (const match of candidate.matches ?? []) {
-    if (match.instanceId && keyOf(match.kind) === "hardwareid" &&
-        (!selected || match.instanceId.toUpperCase() === selected.toUpperCase())) {
-      targets.set(match.instanceId.toUpperCase(), match);
-    }
+    const key = match.instanceId?.toUpperCase();
+    if (key && (!selected || key === selected) && (!targets.has(key) || isExactUpdateMatch(match))) targets.set(key, match);
   }
   return [...targets.values()];
 }
@@ -1644,7 +1712,7 @@ function updateActions() {
     button.disabled = busy;
   }
   for (const button of byId("backup-details").querySelectorAll("[data-driver-action]")) button.disabled = busy;
-  for (const control of byId("update-details").querySelectorAll("[data-update-action]")) {
+  for (const control of document.querySelectorAll("#update-details [data-update-action], #update-actions [data-update-action]")) {
     control.disabled = busy || (control.hasAttribute("data-queue-write") && !queueWritable);
   }
   for (const button of byId("package-details").querySelectorAll("[data-bundle-action]")) {
@@ -1693,6 +1761,7 @@ function resetChecks() {
   displayUpdateResults();
   renderQueue();
   setStatus("update-status", "");
+  byId("retry-update-search").hidden = true;
 }
 
 async function refreshInventory(message = "Сканирование завершено", tone = "ok") {
@@ -1776,6 +1845,7 @@ function checkAppUpdate() {
 
 function setSearchStatus(message, tone) {
   setStatus("update-status", message, tone);
+  byId("retry-update-search").hidden = !(tone === "error" || (tone === "warning" && windowsSearchPartial));
   if (searchFromQueue) setStatus("queue-status", message, tone);
 }
 
@@ -2014,6 +2084,7 @@ resetDeviceFilters.addEventListener("click", () => {
   filterDevices();
 });
 byId("search-updates").addEventListener("click", () => searchUpdates());
+byId("retry-update-search").addEventListener("click", () => searchUpdates());
 byId("queue-next").addEventListener("click", prepareNextInQueue);
 byId("queue-check").addEventListener("click", checkQueue);
 byId("queue-plan").addEventListener("click", buildQueuePlan);

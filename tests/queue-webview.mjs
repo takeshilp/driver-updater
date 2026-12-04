@@ -273,11 +273,78 @@ async function testWebview() {
   assert.deepEqual(keyboard, {
     device: "filter", update: "update-filter", preserved: true, afterCancel: "updates-tab", summary: "Найдено обновлений: 2."
   });
+  const decisions = await first.evaluate(`(() => {
+    const device = devices.find(item => item.isPresent && item.driverVersion);
+    const counterpart = "FIXTURE-TARGET-2";
+    const tentative = "FIXTURE-COMPATIBLE";
+    const match = (instanceId, kind, deviceName = "Сетевой адаптер") => ({
+      instanceId, kind, deviceName, hardwareIdentifier: "PCI_FIXTURE_ID"
+    });
+    const matches = [
+      match(device.instanceId.toLowerCase(), "CompatibleId"), match(device.instanceId, "HardwareId"),
+      match(counterpart, "HardwareId"), match(tentative, "CompatibleId", "USB-адаптер")
+    ];
+    windowsCandidates = [
+      { key: "network", title: "Intel – Net – 2.0.0.0", driverClass: "Net", provider: "Intel",
+        version: "2.0.0.0", packages: [{ name: "test.cab" }, { name: "second.cab" }], matches },
+      { key: "catalog-only", title: "Пакет из каталога", matches: [match(tentative, "CompatibleId", "USB-адаптер")] }
+    ];
+    displayUpdateResults();
+    const panel = byId("update-details");
+    const target = byId("queue-target");
+    const add = [...byId("update-actions").querySelectorAll("button")].find(button => button.textContent === "В очередь");
+    const evidence = () => panel.querySelector(".update-evidence").textContent;
+    const exact = target.options.length === 3 && evidence().includes("Точное совпадение") &&
+      evidence().includes(device.driverVersion) && evidence().includes("2.0.0.0") && !add.hidden;
+    target.selectedIndex = 2;
+    target.dispatchEvent(new Event("change"));
+    const previousQueue = driverQueue.length;
+    add.click();
+    const tentativeOnly = add.hidden && evidence().includes("требует ручной проверки") && driverQueue.length === previousQueue;
+    target.selectedIndex = 1;
+    target.dispatchEvent(new Event("change"));
+    byId("update-package").selectedIndex = 1;
+    byId("update-package").dispatchEvent(new Event("change"));
+    displayUpdateResults();
+    const keptChoices = byId("queue-target").selectedIndex === 1 && byId("update-package").selectedIndex === 1;
+    const core = window.__TAURI__.core;
+    window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      if (name === "inspect_package") {
+        window.updateInspectSelection = args.update;
+        return null;
+      }
+      return core.invoke(name, args);
+    } };
+    window.restoreUpdateTest = () => { window.__TAURI__.core = core; };
+    panel.querySelector("form").requestSubmit();
+    return { exact, tentativeOnly, keptChoices, counterpart, duplicateNames: target.options[1].textContent.includes(counterpart) };
+  })()`);
+  assert.equal(decisions.exact && decisions.tentativeOnly && decisions.keptChoices && decisions.duplicateNames, true);
+  await until("Preparation did not use the selected device",
+    () => first.evaluate(`!busy && window.updateInspectSelection?.instanceId === ${JSON.stringify(decisions.counterpart)} &&
+      window.updateInspectSelection.index === 1`));
+  const catalog = await first.evaluate(`(() => {
+    window.restoreUpdateTest();
+    selectTab(byId("updates-tab"), true);
+    byId("update-list").children[1].click();
+    const fallback = byId("update-actions").querySelector("button.primary")?.textContent;
+    windowsSearchPartial = true;
+    setSearchStatus("Частичные результаты", "warning");
+    const canRetry = !byId("retry-update-search").hidden;
+    windowsSearchPartial = false;
+    setSearchStatus("Найдено обновлений: 2.", "ok");
+    byId("update-list").children[0].click();
+    return { fallback, canRetry };
+  })()`);
+  assert.deepEqual(catalog, { fallback: "Открыть в каталоге Microsoft", canRetry: true });
   for (const [width, height] of [[1180, 756], [780, 576]]) {
     await first.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
     assert.equal(await first.evaluate(`
       document.documentElement.scrollWidth <= innerWidth &&
-      [...document.querySelectorAll(".header button")].every(button => button.getBoundingClientRect().right <= innerWidth)
+      [...document.querySelectorAll(".header button, #update-actions .primary")].every(button => {
+        const bounds = button.getBoundingClientRect();
+        return bounds.right <= innerWidth && bounds.bottom <= innerHeight;
+      })
     `), true, `Header overflow at ${width}px`);
     if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
       const { data } = await first.command("Page.captureScreenshot", { format: "png" });
@@ -288,6 +355,20 @@ async function testWebview() {
       await first.evaluate('selectTab(byId("updates-tab"), true)');
     }
   }
+  await first.command("Emulation.setDeviceMetricsOverride", { width: 520, height: 384, deviceScaleFactor: 1, mobile: false });
+  await first.command("Emulation.setEmulatedMedia", { features: [{ name: "forced-colors", value: "active" }] });
+  const narrow = await first.evaluate(`(() => {
+    const activeTab = byId("updates-tab");
+    const action = byId("update-actions").querySelector("button.primary");
+    return {
+      reflow: document.documentElement.scrollWidth <= innerWidth,
+      contrast: matchMedia("(forced-colors: active)").matches &&
+        getComputedStyle(activeTab).borderTopColor !== "rgba(0, 0, 0, 0)",
+      hasAction: !!action?.getClientRects().length
+    };
+  })()`);
+  assert.deepEqual(narrow, { reflow: true, contrast: true, hasAction: true });
+  await first.command("Emulation.setEmulatedMedia", { features: [] });
   await first.command("Emulation.clearDeviceMetricsOverride", {});
   if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") console.log(work);
   await first.evaluate(`setTimeout(async () => {
