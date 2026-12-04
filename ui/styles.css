@@ -79,6 +79,7 @@ h3 { font-size: 15px; }
   grid-template-rows: auto auto minmax(0, 1fr) auto;
   gap: 14px;
 }
+.app:has(#driver-result:not([hidden])) { grid-template-rows: auto auto auto minmax(0, 1fr) auto; }
 .header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
 .overview { padding: clamp(14px, 2vw, 22px); }
 .actions, .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -132,6 +133,13 @@ h3 { font-size: 15px; }
 .tabs button:hover { background: var(--hover); color: var(--text); }
 .tabs button[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); }
 .page { display: flex; flex-direction: column; gap: 9px; min-height: 0; }
+.driver-result { justify-content: space-between; padding: 6px 12px; border-radius: 12px; }
+.driver-result-summary { flex: 1 1 12rem; overflow-wrap: anywhere; }
+.driver-result .button, #return-from-recovery { min-height: 32px; padding: 4px 10px; }
+#return-from-recovery { align-self: flex-start; }
+.offline-package-flow summary { width: fit-content; color: var(--muted); font-weight: 600; cursor: pointer; }
+.offline-package-flow ol { margin: 4px 0 0; padding-inline-start: 22px; }
+#device-history [aria-current="true"] { border-inline-start: 2px solid var(--accent); padding-inline-start: 8px; }
 #update-status { overflow-wrap: anywhere; }
 .split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(270px, 2fr); gap: 14px; flex: 1; min-height: 0; }
 .list-card, .detail-card { padding: 15px 16px 10px; display: flex; flex-direction: column; gap: 10px; min-height: 0; }

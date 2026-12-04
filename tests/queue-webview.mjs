@@ -579,6 +579,54 @@ async function testWebview() {
   const finishedProgress = await readProgress();
   assert.equal(finishedProgress.barVisible, false);
   assert.equal(finishedProgress.detail, "");
+  await first.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: false });
+  try {
+    await first.evaluate(`(() => {
+      const core = window.__TAURI__.core;
+      const previousQueue = driverQueue;
+      const previousCandidates = windowsCandidates;
+      const device = devices.find(item => item.isPresent);
+      driverQueue = [0, 1].map(index => ({
+        key: "blocker-" + index, instanceId: device.instanceId, device: device.name + " " + index, title: "Test driver",
+        packageName: "original.cab", packageIndex: 0, state: "pending"
+      }));
+      windowsCandidates = driverQueue.map((item, index) => ({ key: item.key,
+        packages: [{ name: index ? item.packageName : "replacement.cab" }],
+        matches: [{ instanceId: item.instanceId, kind: "HardwareId" }]
+      }));
+      window.blockerCalls = [];
+      window.__TAURI__.core = { ...core, invoke: async name => {
+        window.blockerCalls.push(name);
+        throw Error("A blocked queue item issued a command: " + name);
+      } };
+      window.finishBlockerTest = () => {
+        window.__TAURI__.core = core;
+        driverQueue = previousQueue;
+        windowsCandidates = previousCandidates;
+        renderQueue();
+      };
+      selectTab(byId("queue-tab"), true);
+      renderQueue();
+      byId("queue-next").focus();
+    })()`);
+    assert.deepEqual(await first.evaluate(`({
+      current: byId("queue-list").firstElementChild.getAttribute("aria-current"),
+      device: byId("queue-next-device").textContent === driverQueue[0].device,
+      reason: byId("queue-next-reason").textContent,
+      action: byId("queue-next").textContent,
+      reflow: document.documentElement.scrollWidth <= innerWidth
+    })`), { current: "step", device: true, reason: "Выбранный файл пакета недоступен.", action: "К строке очереди", reflow: true });
+    const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+    await first.command("Input.dispatchKeyEvent", { type: "keyDown", ...enter, text: "\r", unmodifiedText: "\r" });
+    await first.command("Input.dispatchKeyEvent", { type: "keyUp", ...enter });
+    assert.deepEqual(await first.evaluate(`({
+      focused: byId("queue-list").firstElementChild.contains(document.activeElement) && document.activeElement.textContent === "Убрать",
+      states: driverQueue.map(item => item.state), calls: window.blockerCalls
+    })`), { focused: true, states: ["pending", "pending"], calls: [] });
+  } finally {
+    await first.evaluate("window.finishBlockerTest?.()");
+    await first.command("Emulation.clearDeviceMetricsOverride", {});
+  }
   const packageDetails = await first.evaluate(`(() => {
     const device = devices.find(item => item.isPresent && item.driverInfPath && item.driverVersion);
     const core = window.__TAURI__.core;
@@ -586,10 +634,18 @@ async function testWebview() {
     const backup = { sha256: "backup-sha", restoreSupported: true, originalHashChecked: true,
       driverVersion: device.driverVersion, publishedInf: device.driverInfPath, fileCount: 1 };
     const requests = [];
+    let localRequests = 0;
+    const forbiddenCalls = [];
     window.fixturePackageButton = text => [...byId("package-details").querySelectorAll("button")]
       .find(button => button.textContent === text);
     window.__TAURI__.core = { ...core, Channel: window.PackageTestChannel, invoke: async (name, args) => {
       if (name === "inspect_package") {
+        if (args.url == null && args.update == null) {
+          localRequests++;
+          return { name: localRequests === 1 ? "incomplete.zip" : "replacement.inf", sha256: "local-sha",
+            inspectionId: "local-" + localRequests, drivers: [{ infPath: "local.inf", filesVerified: false,
+              issues: [{ code: "missingfile", item: "local.sys" }], candidates: [] }] };
+        }
         requests.push(args.url);
         return { name: "fixture.cab", sha256: "package-sha", inspectionId: "inspection-" + requests.length,
           drivers: [{ infPath: "fixture.inf", filesVerified: false, issues: [{ code: "missingfile", item: "fixture.sys" }],
@@ -607,14 +663,14 @@ async function testWebview() {
         return { ...backup, directory: "fixture-backup" };
       }
       if (name === "verify_driver_backup") return backup;
-      if (name === "apply_driver_update") {
-        window.fixturePackageApply = true;
-        throw Error("An incomplete package attempted an installation");
+      if (["apply_driver_update", "search_updates"].includes(name)) {
+        forbiddenCalls.push(name);
+        throw Error("Unexpected command for an incomplete package: " + name);
       }
       return core.invoke(name, args);
     } };
     window.finishPackageDetailsTest = () => {
-      const state = { requests, hasApply: Boolean(window.fixturePackageApply) };
+      const state = { requests, localRequests, forbiddenCalls };
       window.__TAURI__.core = core;
       clearPackagePreview();
       return state;
@@ -644,30 +700,40 @@ async function testWebview() {
   assert.match(await first.evaluate('byId("package-status").textContent'), /Результат проверки пакета изменился/);
   await first.evaluate('byId("retry-package").click()');
   await until("Retry did not display a fresh inspection", () => first.evaluate('!busy && packageReport?.inspectionId === "inspection-2"'));
-  assert.deepEqual(await first.evaluate("window.finishPackageDetailsTest()"), { requests: [packageDetails, packageDetails], hasApply: false });
-  const recovery = await first.evaluate(`(() => {
+  assert.equal(await first.evaluate(`(() => {
+    const flow = byId("offline-package-flow");
+    flow.querySelector("summary").click();
+    return flow.open && Boolean(flow.querySelector("ol").getClientRects().length);
+  })()`), true);
+  for (const [index, name] of ["incomplete.zip", "replacement.inf"].entries()) {
+    await first.evaluate('byId("open-package").click()');
+    await until(`Local file ${name} did not replace the previous report`, () => first.evaluate(`!busy &&
+      packageReport?.inspectionId === "local-${index + 1}" && byId("package-details").textContent.includes(${JSON.stringify(name)})`));
+    assert.match(await first.evaluate('byId("package-details").textContent'), /local\.sys.*Установка недоступна/s);
+    assert.equal(await first.evaluate(`Boolean(${packageButton("Установить обновление")})`), false);
+  }
+  assert.doesNotMatch(await first.evaluate('byId("package-details").textContent'), /incomplete\.zip/);
+  assert.deepEqual(await first.evaluate("window.finishPackageDetailsTest()"), {
+    requests: [packageDetails, packageDetails], localRequests: 2, forbiddenCalls: []
+  });
+  await first.evaluate(`(() => {
     const device = devices.find(item => item.isPresent && item.driverInfPath && item.driverVersion);
     const backup = {
       instanceId: device.instanceId, directory: "fixture-backup", sha256: "fixture-sha",
       driverVersion: "1.0.0.1", publishedInf: "fixture.inf", fileCount: 2, createdAt: new Date().toISOString()
     };
-    const previousQueue = driverQueue;
-    driverQueue = [
-      { device: "Готово", state: "installed" },
-      { device: "Тест отката", state: "restart", instanceId: device.instanceId, packageName: "test.cab" }
-    ];
-    selectTab(byId("queue-tab"), true);
-    renderQueue();
-    const row = byId("queue-list").querySelector('[aria-current="step"]');
-    const highlightsNext = row === byId("queue-list").children[1] &&
-      byId("queue-next-device").textContent === "Тест отката" &&
-      byId("queue-count").textContent === "Установлено 1 из 2";
-    row.querySelector('button[aria-label^="Параметры восстановления"]').click();
-    const focusesRecovery = document.activeElement.id === "device-recovery";
-    driverQueue = previousQueue;
-    renderQueue();
+    const historyId = "a".repeat(32);
+    const historyEntry = { action: "update", outcome: "applied", historyId,
+      previousVersion: "1.0", selectedVersion: "2.0", time: backup.createdAt };
     const core = window.__TAURI__.core;
     window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      if (name === "apply_driver_update") {
+        if (args.selection.instanceId !== device.instanceId) throw Error("Installation targeted the wrong device");
+        return { outcome: "applied", historySaved: true, historyId };
+      }
+      if (name === "list_driver_changes" && args.instanceId === device.instanceId) {
+        return [{ ...historyEntry, historyId: "b".repeat(32), selectedVersion: "3.0" }, historyEntry];
+      }
       if (name === "list_driver_backups" && args.instanceId === device.instanceId) return [backup];
       if (name === "verify_driver_backup") return { ...backup, originalHashChecked: true, restoreSupported: window.acceptTestBackup };
       if (name === "restore_driver_backup" || name === "rollback_driver_with_windows") {
@@ -676,11 +742,53 @@ async function testWebview() {
       }
       return core.invoke(name, args);
     } };
+    const previousQueue = driverQueue;
+    window.showRecoveryQueue = () => {
+      driverQueue = [
+        { device: "Готово", state: "installed", instanceId: device.instanceId, historyId },
+        { device: "Тест отката", state: "restart", instanceId: device.instanceId, packageName: "test.cab" }
+      ];
+      selectTab(byId("queue-tab"), true);
+      renderQueue();
+    };
     window.finishRecoveryTest = () => {
       window.__TAURI__.core = core;
+      driverQueue = previousQueue;
+      renderQueue();
       deviceFilter.value = "";
+      deviceState.value = "all";
       filterDevices();
     };
+    const host = document.createElement("section");
+    byId("package-details").append(host);
+    appendDriverChangeAction(host, { selection: { instanceId: device.instanceId,
+      currentVersion: historyEntry.previousVersion } }, "apply_driver_update");
+    host.querySelector("button").click();
+  })()`);
+  await until("Successful installation did not show a stable result",
+    () => first.evaluate('!busy && !byId("driver-result").hidden && !byId("packages").hidden'));
+  await first.evaluate('deviceFilter.value = "fixture-filter"; deviceState.value = "problems"; filterDevices()');
+  const expectHistoryAndReturn = async (trigger, origin) => {
+    await first.evaluate(`${trigger}.click()`);
+    await until("Recovery did not mark the exact journal entry",
+      () => first.evaluate(`!busy && byId("device-history")?.querySelector('[aria-current="true"]')?.textContent.includes("1.0 → 2.0")`));
+    assert.equal(await first.evaluate(`!byId("devices").hidden && !byId("return-from-recovery").hidden &&
+      document.activeElement === byId("device-history")`), true);
+    await first.evaluate('byId("return-from-recovery").click()');
+    assert.equal(await first.evaluate(`!byId("${origin}").hidden && byId("return-from-recovery").hidden &&
+      deviceFilter.value === "fixture-filter" && deviceState.value === "problems" &&
+      document.activeElement === ${trigger}`), true);
+  };
+  await expectHistoryAndReturn('byId("driver-result-recovery")', "packages");
+  await first.evaluate("window.showRecoveryQueue()");
+  await expectHistoryAndReturn('byId("queue-list").firstElementChild.querySelector("[data-queue-recovery]")', "queue");
+  const recovery = await first.evaluate(`(() => {
+    const row = byId("queue-list").querySelector('[aria-current="step"]');
+    const highlightsNext = row === byId("queue-list").children[1] &&
+      byId("queue-next-device").textContent === "Тест отката" &&
+      byId("queue-count").textContent === "Установлено 1 из 2";
+    row.querySelector('[data-queue-recovery]').click();
+    const focusesRecovery = document.activeElement.id === "device-recovery";
     [...byId("device-recovery").querySelectorAll("button")]
       .find(button => button.textContent === "Показать сохранённые копии").click();
     return { highlightsNext, focusesRecovery };
@@ -702,6 +810,13 @@ async function testWebview() {
     await writeFile(join(work, "recovery.png"), shot.data, "base64");
   }
   await first.evaluate("window.finishRecoveryTest()");
+  const resultBeforeReload = await first.evaluate('byId("driver-result").textContent');
+  await first.command("Page.reload", {});
+  await until("Reload did not restore the driver result",
+    () => first.evaluate(`performance.getEntriesByType("navigation")[0]?.type === "reload" &&
+      typeof inventory !== "undefined" && !!inventory && !busy && !byId("driver-result").hidden`));
+  assert.equal(await first.evaluate('byId("driver-result").textContent'), resultBeforeReload);
+  assert.equal(await first.evaluate("!packageReport && !planControls && !preparedQueueItem"), true);
   launch();
   const second = await attach(first.id);
   assert.equal(await second.evaluate("queueWritable"), false);
@@ -894,7 +1009,7 @@ async function testWebview() {
   } finally {
     await second.evaluate("window.restoreQueueTestStorage()");
   }
-  console.log("WebView queue ownership, interrupted handoff, write failures, exact journal reconciliation, inspection IDs and package progress passed.");
+  console.log("WebView queue ownership, interrupted handoff, write failures, exact journal reconciliation, recovery navigation, narrow queue blockers, local packages, inspection IDs and package progress passed.");
 }
 
 try {

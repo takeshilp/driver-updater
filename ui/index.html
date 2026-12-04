@@ -46,7 +46,16 @@
       <button type="button" id="backups-tab" role="tab" aria-controls="backups" aria-selected="false" tabindex="-1">Резервные копии</button>
     </div>
 
+    <section id="driver-result" class="driver-result card tools" aria-labelledby="driver-result-message" hidden>
+      <div role="status" class="driver-result-summary">
+        <h2 id="driver-result-message" class="status" tabindex="-1"></h2>
+        <p id="driver-result-details" class="label"></p>
+      </div>
+      <button id="driver-result-recovery" class="button" type="button">К истории и резервным копиям</button>
+    </section>
+
     <section id="devices" class="page" role="tabpanel" aria-labelledby="devices-tab">
+      <button id="return-from-recovery" class="button secondary" type="button" hidden>Назад</button>
       <div class="split">
         <section class="card list-card" aria-labelledby="devices-title">
           <div class="card-header"><h2 id="devices-title">Устройства</h2><span id="device-count" class="label"></span></div>
@@ -116,7 +125,14 @@
           <button id="download-package" class="button primary" type="submit" disabled>Скачать и проверить</button>
         </form>
       </div>
-      <p class="hint">Проверка сверяет файлы с каталогом CAT и ищет совпадения с устройствами.</p>
+      <details id="offline-package-flow" class="offline-package-flow">
+        <summary>Пакет для ПК без интернета</summary>
+        <ol class="hint">
+          <li>На ПК без интернета выберите устройство и нажмите «Сохранить профиль устройства».</li>
+          <li>На ПК с интернетом откройте «Поиск по профилю устройства», найдите пакет, скачайте и проверьте его. В отчёте INF нажмите «Сохранить ZIP для другого ПК».</li>
+          <li>Перенесите ZIP и откройте его кнопкой «Открыть INF, ZIP или CAB». Проверку, план установки и подготовку к откату можно выполнить без поиска в Windows Update.</li>
+        </ol>
+      </details>
       <div class="tools">
         <p id="package-status" class="status" role="status">Ожидание списка устройств…</p>
         <button id="cancel-package" class="button" type="button" hidden>Отменить подготовку</button>
