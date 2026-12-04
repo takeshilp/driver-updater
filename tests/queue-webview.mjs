@@ -841,7 +841,19 @@ async function testWebview() {
     const historyEntry = { action: "update", outcome: "applied", historyId,
       previousVersion: "1.0", selectedVersion: "2.0", time: backup.createdAt };
     const core = window.__TAURI__.core;
+    const disallowed = ["verify_driver_backup", "restore_driver_backup", "rollback_driver_with_windows",
+      "apply_driver_update", "preview_installation", "create_driver_backup", "search_updates", "open_catalog"];
+    window.missingRecoveryScans = 0;
+    window.missingRecoveryActions = [];
     window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      if (name === "scan_inventory" && window.recoveryDeviceDisconnected) {
+        window.missingRecoveryScans++;
+        return { ...inventory, devices: inventory.devices.filter(item => item.instanceId !== device.instanceId) };
+      }
+      if (window.missingRecoveryScans && disallowed.includes(name)) {
+        window.missingRecoveryActions.push(name);
+        throw Error("Missing-device history must only read stored records");
+      }
       if (name === "apply_driver_update") {
         if (args.selection.instanceId !== device.instanceId) throw Error("Installation targeted the wrong device");
         return { outcome: "applied", historySaved: true, historyId };
@@ -883,20 +895,27 @@ async function testWebview() {
   await until("Successful installation did not show a stable result",
     () => first.evaluate('!busy && !byId("driver-result").hidden && !byId("packages").hidden'));
   await first.evaluate('deviceFilter.value = "fixture-filter"; deviceState.value = "problems"; filterDevices()');
-  const expectHistoryAndReturn = async (trigger, origin) => {
+  const resultRecovery = 'byId("driver-result-recovery")';
+  const queueRecovery = 'byId("queue-list").firstElementChild.querySelector("[data-queue-recovery]")';
+  const filtersRestored = 'deviceFilter.value === "fixture-filter" && deviceState.value === "problems"';
+  const exactHistory = id => `byId("${id}")?.querySelector('[aria-current="true"]')?.textContent.includes("1.0 → 2.0")`;
+  const openHistory = async (trigger, id) => {
     await first.evaluate(`${trigger}.click()`);
     await until("Recovery did not mark the exact journal entry",
-      () => first.evaluate(`!busy && byId("device-history")?.querySelector('[aria-current="true"]')?.textContent.includes("1.0 → 2.0")`));
+      () => first.evaluate(`!busy && ${exactHistory(id)}`));
     assert.equal(await first.evaluate(`!byId("devices").hidden && !byId("return-from-recovery").hidden &&
-      document.activeElement === byId("device-history")`), true);
+      document.activeElement === byId("${id}")`), true);
+  };
+  const backFromHistory = async (trigger, origin) => {
     await first.evaluate('byId("return-from-recovery").click()');
     assert.equal(await first.evaluate(`!byId("${origin}").hidden && byId("return-from-recovery").hidden &&
-      deviceFilter.value === "fixture-filter" && deviceState.value === "problems" &&
-      document.activeElement === ${trigger}`), true);
+      ${filtersRestored} && document.activeElement === ${trigger}`), true);
   };
-  await expectHistoryAndReturn('byId("driver-result-recovery")', "packages");
+  await openHistory(resultRecovery, "device-history");
+  await backFromHistory(resultRecovery, "packages");
   await first.evaluate("window.showRecoveryQueue()");
-  await expectHistoryAndReturn('byId("queue-list").firstElementChild.querySelector("[data-queue-recovery]")', "queue");
+  await openHistory(queueRecovery, "device-history");
+  await backFromHistory(queueRecovery, "queue");
   const recovery = await first.evaluate(`(() => {
     const row = byId("queue-list").querySelector('[aria-current="step"]');
     const highlightsNext = row === byId("queue-list").children[1] &&
@@ -924,6 +943,39 @@ async function testWebview() {
     const shot = await first.command("Page.captureScreenshot", { format: "png" });
     await writeFile(join(work, "recovery.png"), shot.data, "base64");
   }
+  await backFromHistory('byId("queue-list").children[1].querySelector("[data-queue-recovery]")', "queue");
+  await first.evaluate('window.recoveryDeviceDisconnected = true; byId("scan").click()');
+  await until("Rescanning did not remove the device from the inventory",
+    () => first.evaluate('!busy && window.missingRecoveryScans === 1 && !devices.some(device => device.instanceId === lastDriverResult.instanceId)'));
+  const missingHistory = "missing-device-history";
+  const missingRecovery = 'byId("missing-device-recovery")';
+  const expectReadOnlyBackup = async trigger => {
+    await openHistory(trigger, missingHistory);
+    assert.equal(await first.evaluate(`!byId("device-history-view").hidden && byId("device-inventory").hidden &&
+      byId("${missingHistory}").querySelectorAll('[aria-current="true"]').length === 1 &&
+      byId("${missingHistory}").textContent.includes("1.0 → 3.0")`), true);
+    await first.evaluate(`${missingRecovery}.querySelector("button").click()`);
+    await until("Missing-device backup metadata was not shown",
+      () => first.evaluate(`!busy && ${missingRecovery}.textContent.includes("1.0.0.1") &&
+        ${missingRecovery}.textContent.includes("fixture.inf")`));
+    assert.deepEqual(await first.evaluate(`[...${missingRecovery}.querySelectorAll("button")].map(button => button.textContent)`),
+      ["Показать сохранённые копии"]);
+  };
+  await first.evaluate('byId("packages-tab").click()');
+  await expectReadOnlyBackup(resultRecovery);
+  await backFromHistory(resultRecovery, "packages");
+  await first.evaluate('byId("queue-tab").click()');
+  await expectReadOnlyBackup(queueRecovery);
+  await first.evaluate(`window.previousMissingRecoveryButton = ${queueRecovery}; byId("scan").click()`);
+  await until("Refreshing during history lost the journal selection or did not rebuild the queue",
+    () => first.evaluate(`!busy && window.missingRecoveryScans === 2 && !window.previousMissingRecoveryButton.isConnected &&
+      !byId("device-history-view").hidden && ${exactHistory(missingHistory)}`));
+  await backFromHistory(queueRecovery, "queue");
+  await openHistory(queueRecovery, missingHistory);
+  await first.evaluate('byId("packages-tab").click(); byId("devices-tab").click()');
+  assert.equal(await first.evaluate(`byId("device-history-view").hidden && !byId("device-inventory").hidden &&
+    byId("return-from-recovery").hidden && ${filtersRestored}`), true);
+  assert.deepEqual(await first.evaluate("window.missingRecoveryActions"), []);
   await first.evaluate("window.finishRecoveryTest()");
   const resultBeforeReload = await first.evaluate('byId("driver-result").textContent');
   await first.command("Page.reload", {});

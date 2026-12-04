@@ -15,12 +15,16 @@ const updateFilter = byId("update-filter");
 const backupFilter = byId("backup-filter");
 const deviceState = byId("device-state");
 const resetDeviceFilters = byId("reset-device-filters");
+const deviceInventory = byId("device-inventory");
+const deviceHistoryView = byId("device-history-view");
+const devicePanes = [byId("device-list"), byId("device-details")];
 const packageAddress = byId("package-url");
 
 let inventory = null;
 let devices = [];
 let devicesById = new Map();
 let deviceListDirty = false;
+let deviceScroll = [0, 0];
 const deviceSearchFields = new WeakMap();
 let selectedDeviceId = null;
 let packageReport = null;
@@ -454,7 +458,7 @@ const deviceResults = resultList("device", device => ({
     ["Служба", device.service], ["GUID класса", device.classGuid],
     ...(deviceName(device.name) !== device.name ? [["Название в Windows", device.name]] : [])
   ]);
-  appendBackupHistory(details, device);
+  appendBackupHistory(details, device.instanceId, device);
   if (device.hardwareIds?.some(id => /^(?:PCI\\VEN_|USB\\VID_)/i.test(id))) {
     const profile = element("button", "button", "Сохранить профиль устройства");
     profile.type = "button";
@@ -483,11 +487,11 @@ const deviceResults = resultList("device", device => ({
   details.append(identifiers);
 }, true);
 
-function appendBackupHistory(parent, device) {
-  const section = detailGroup(parent, "Восстановление драйвера");
-  section.id = "device-recovery";
-  section.firstElementChild.id = "device-recovery-title";
-  section.setAttribute("aria-labelledby", "device-recovery-title");
+function appendBackupHistory(parent, instanceId, device) {
+  const section = detailGroup(parent, device ? "Восстановление драйвера" : "Резервные копии");
+  section.id = device ? "device-recovery" : "missing-device-recovery";
+  section.firstElementChild.id = section.id + "-title";
+  section.setAttribute("aria-labelledby", section.firstElementChild.id);
   section.tabIndex = -1;
   const button = element("button", "button", "Показать сохранённые копии");
   button.type = "button";
@@ -495,12 +499,12 @@ function appendBackupHistory(parent, device) {
   const status = element("p", "status");
   status.setAttribute("role", "status");
   const results = element("div");
-  if (device.isPresent && device.driverInfPath && device.driverVersion) {
+  if (device?.isPresent && device.driverInfPath && device.driverVersion) {
     const system = element("div", "recovery-option");
     system.append(element("p", "label", "Windows сама выбирает предыдущий драйвер из своего хранилища."));
     section.append(system);
     appendDriverChangeAction(system, {
-      instanceId: device.instanceId,
+      instanceId,
       currentInf: device.driverInfPath,
       currentVersion: device.driverVersion
     }, "rollback_driver_with_windows", () => { if (button.isConnected) button.click(); });
@@ -513,16 +517,16 @@ function appendBackupHistory(parent, device) {
   button.addEventListener("click", () => operation(async () => {
     results.replaceChildren();
     setBackupStatus(status, "Чтение сохранённых копий…", "busy");
-    const backups = await invoke("list_driver_backups", { instanceId: device.instanceId });
+    const backups = await invoke("list_driver_backups", { instanceId });
     if (!section.isConnected) return;
     setBackupStatus(status, backups.length ? "" : "Для этого устройства нет сохранённых копий.");
     for (const backup of backups) {
       const item = element("div", "detail-item");
       results.append(item);
       appendBackupFields(item, backup);
-      if (device.isPresent) {
+      if (device?.isPresent) {
         appendBackupVerification(item, {
-          directory: backup.directory, expectedSha256: backup.sha256, instanceId: device.instanceId
+          directory: backup.directory, expectedSha256: backup.sha256, instanceId
         }, () => item.isConnected, device, undefined, backup.inbox);
       }
     }
@@ -598,12 +602,12 @@ function loadBackupLibrary() {
   }, error => setStatus("library-status", parts(" ", "Не удалось прочитать список копий.", errorDetails(error)), "error"));
 }
 
-function appendDriverHistory(parent, instanceId) {
+function appendDriverHistory(parent, instanceId, sectionId = "device-history") {
   const section = detailGroup(parent, "История драйверов");
-  section.id = "device-history";
+  section.id = sectionId;
   section.tabIndex = -1;
-  section.firstElementChild.id = "device-history-title";
-  section.setAttribute("aria-labelledby", "device-history-title");
+  section.firstElementChild.id = section.id + "-title";
+  section.setAttribute("aria-labelledby", section.firstElementChild.id);
   const show = element("button", "button", "Показать историю изменений");
   show.type = "button";
   show.dataset.driverAction = "";
@@ -644,6 +648,7 @@ function appendDriverHistory(parent, instanceId) {
     }
   }, error => setBackupStatus(status,
     parts(" ", "Не удалось прочитать историю.", errorDetails(error)), "error")));
+  return section;
 }
 
 function backupDate(value) {
@@ -657,7 +662,7 @@ function setBackupStatus(node, text, tone = "") {
 }
 
 function filterDevices() {
-  if (!inventory) return;
+  if (!inventory || !deviceHistoryView.hidden) return;
   deviceListDirty = false;
   const query = deviceFilter.value.trim().toLocaleLowerCase("ru");
   const state = deviceState.value;
@@ -1296,44 +1301,66 @@ function queueNeedsHistory(item) {
   return item?.state === "restart" || (item?.state === "interrupted" && !!item.historyId);
 }
 
-function openDeviceRecovery(instanceId, trigger, { history = false, historyId, queueItem } = {}) {
+function openDeviceRecovery(instanceId, trigger, { history = false, historyId, queueItem, name = queueItem?.device } = {}) {
   const device = devicesById.get(instanceId.toUpperCase());
-  if (!device) return false;
+  if (!device && name == null) return;
+  const tab = tabs.find(tab => tab.getAttribute("aria-selected") === "true");
   const origin = recoveryReturn || {
-    tab: tabs.find(tab => tab.getAttribute("aria-selected") === "true"),
-    trigger, queueItem, filter: deviceFilter.value, state: deviceState.value,
-    selection: selectedDeviceId, listScroll: byId("device-list").scrollTop,
-    detailScroll: byId("device-details").scrollTop
+    tab, trigger, queueItem, filter: deviceFilter.value, state: deviceState.value, selection: selectedDeviceId,
+    deviceScroll: tab.id === "devices-tab" ? devicePanes.map(pane => pane.scrollTop) : deviceScroll,
+    tabScroll: Array.from(byId(tab.getAttribute("aria-controls")).querySelectorAll(".result-list, .details"),
+      pane => [pane, pane.scrollTop]),
+    windowScroll: window.scrollY
   };
-  recoveryReturn = { ...origin, instanceId: device.instanceId, historyId };
-  selectedDeviceId = device.instanceId;
-  deviceFilter.value = device.instanceId;
-  deviceState.value = "all";
-  filterDevices();
+  recoveryReturn = { ...origin, instanceId: device?.instanceId ?? instanceId, historyId };
+  deviceHistoryView.hidden = !!device;
+  deviceInventory.hidden = !device;
+  const details = byId("missing-device-details");
+  details.replaceChildren();
+  let destination;
+  if (device) {
+    selectedDeviceId = device.instanceId;
+    deviceFilter.value = device.instanceId;
+    deviceState.value = "all";
+    filterDevices();
+    destination = byId(history ? "device-history" : "device-recovery");
+  } else {
+    const title = element("h2", "detail-title", name || instanceId);
+    title.id = "missing-device-title";
+    details.append(title, element("p", "status",
+      "Устройства нет в текущем списке. Доступны история изменений и сохранённые копии."));
+    destination = appendDriverHistory(details, instanceId, "missing-device-history");
+    appendBackupHistory(details, instanceId);
+  }
   selectTab(byId("devices-tab"));
   byId("return-from-recovery").hidden = false;
-  const destination = byId(history ? "device-history" : "device-recovery");
   destination?.focus();
-  if (history) destination?.querySelector("button")?.click();
-  return true;
+  if (history || !device) destination?.querySelector("button")?.click();
 }
 
 function restoreRecoveryLocation(goBack) {
   const origin = recoveryReturn;
   if (!origin) return;
+  const refreshDevices = deviceHistoryView.hidden || deviceListDirty || selectedDeviceId !== origin.selection ||
+    deviceFilter.value !== origin.filter || deviceState.value !== origin.state;
   recoveryReturn = null;
   byId("return-from-recovery").hidden = true;
+  deviceHistoryView.hidden = true;
+  byId("missing-device-details").replaceChildren();
+  deviceInventory.hidden = false;
   deviceFilter.value = origin.filter;
   deviceState.value = origin.state;
   selectedDeviceId = origin.selection;
-  filterDevices();
-  byId("device-list").scrollTop = origin.listScroll;
-  byId("device-details").scrollTop = origin.detailScroll;
+  if (refreshDevices) filterDevices();
+  deviceScroll = origin.deviceScroll;
+  devicePanes.forEach((pane, index) => { pane.scrollTop = deviceScroll[index]; });
   if (goBack) {
     selectTab(origin.tab);
+    for (const [pane, scrollTop] of origin.tabScroll) pane.scrollTop = scrollTop;
     const trigger = origin.trigger?.isConnected ? origin.trigger
       : queueRows.get(origin.queueItem)?.querySelector("[data-queue-recovery]");
-    (trigger && !trigger.disabled ? trigger : origin.tab).focus();
+    (trigger && !trigger.disabled ? trigger : origin.tab).focus({ preventScroll: true });
+    window.scrollTo(0, origin.windowScroll);
   }
 }
 
@@ -1402,17 +1429,14 @@ function renderQueue() {
       }
     }
     if (["installed", "restart", "review", "interrupted"].includes(item.state)) {
-      const history = element("button", "button", "К восстановлению");
+      const known = devicesById.has(item.instanceId.toUpperCase());
+      const history = element("button", "button", known ? "К восстановлению" : "К истории и резервным копиям");
       history.type = "button";
       history.dataset.queueRecovery = "";
-      history.setAttribute("aria-label", "Параметры восстановления · " + item.device);
-      history.addEventListener("click", () => {
-        if (!openDeviceRecovery(item.instanceId, history, {
-          history: item.state === "installed", historyId: item.historyId, queueItem: item
-        })) {
-          setStatus("queue-status", "Устройство отсутствует в текущем списке. Обновите устройства.", "warning");
-        }
-      });
+      history.setAttribute("aria-label", (known ? "Параметры восстановления · " : "История и резервные копии · ") + item.device);
+      history.addEventListener("click", () => openDeviceRecovery(item.instanceId, history, {
+        history: item.state === "installed", historyId: item.historyId, queueItem: item
+      }));
       actions.append(history);
     }
     actions.append(remove);
@@ -1988,10 +2012,9 @@ function updateActions() {
     byId(id).disabled = busy || !inventory;
   }
   packageAddress.readOnly = busy;
-  for (const button of byId("device-details").querySelectorAll("[data-driver-action]")) {
+  for (const button of document.querySelectorAll("#devices [data-driver-action], #backup-details [data-driver-action]")) {
     button.disabled = busy;
   }
-  for (const button of byId("backup-details").querySelectorAll("[data-driver-action]")) button.disabled = busy;
   for (const control of document.querySelectorAll("#update-details [data-update-action], #update-actions [data-update-action]")) {
     control.disabled = busy || (control.hasAttribute("data-queue-write") && !queueWritable);
   }
@@ -2397,7 +2420,11 @@ async function cancelPackage() {
 }
 
 function selectTab(tab, focus = false) {
-  if (tab.id !== "devices-tab") restoreRecoveryLocation(false);
+  const devicesWereHidden = byId("devices").hidden;
+  if (tab.id !== "devices-tab") {
+    restoreRecoveryLocation(false);
+    if (!devicesWereHidden) deviceScroll = devicePanes.map(pane => pane.scrollTop);
+  }
   for (const other of tabs) {
     const active = other === tab;
     other.tabIndex = active ? 0 : -1;
@@ -2405,7 +2432,10 @@ function selectTab(tab, focus = false) {
     byId(other.getAttribute("aria-controls")).hidden = !active;
   }
   if (focus) tab.focus();
-  if (tab.id === "devices-tab" && deviceListDirty) filterDevices();
+  if (tab.id === "devices-tab" && deviceHistoryView.hidden) {
+    if (deviceListDirty) filterDevices();
+    if (devicesWereHidden) devicePanes.forEach((pane, index) => { pane.scrollTop = deviceScroll[index]; });
+  }
   if (tab.id === "backups-tab" && !backupLibrary && !busy) loadBackupLibrary();
 }
 
@@ -2471,10 +2501,8 @@ byId("queue-cancel-search").addEventListener("click", cancelSearch);
 byId("return-to-queue").addEventListener("click", () => selectTab(byId("queue-tab"), true));
 byId("driver-result-recovery").addEventListener("click", event => {
   if (!lastDriverResult) return;
-  const { instanceId, historyId } = lastDriverResult;
-  if (!openDeviceRecovery(instanceId, event.currentTarget, { history: true, historyId })) {
-    setStatus("inventory-status", "Устройство отсутствует в текущем списке. Обновите устройства.", "warning");
-  }
+  const { instanceId, historyId, device: name } = lastDriverResult;
+  openDeviceRecovery(instanceId, event.currentTarget, { history: true, historyId, name });
 });
 byId("return-from-recovery").addEventListener("click", () => restoreRecoveryLocation(true));
 updateFilter.addEventListener("input", () => displayUpdateResults());
@@ -2514,6 +2542,7 @@ document.addEventListener("keydown", event => {
     scan();
   } else if (event.ctrlKey && !event.altKey && !event.shiftKey && (key === "f" || event.code === "KeyF")) {
     event.preventDefault();
+    if (!deviceHistoryView.hidden) restoreRecoveryLocation(false);
     const tab = tabs.find(tab => tab.getAttribute("aria-selected") === "true");
     const panel = byId(tab.getAttribute("aria-controls"));
     let field = panel.querySelector('input[type="search"]');

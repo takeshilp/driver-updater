@@ -56,7 +56,10 @@
 
     <section id="devices" class="page" role="tabpanel" aria-labelledby="devices-tab">
       <button id="return-from-recovery" class="button secondary" type="button" hidden>Назад</button>
-      <div class="split">
+      <section id="device-history-view" class="card detail-card" aria-labelledby="missing-device-title" hidden>
+        <div id="missing-device-details" class="details"></div>
+      </section>
+      <div id="device-inventory" class="split">
         <section class="card list-card" aria-labelledby="devices-title">
           <div class="card-header"><h2 id="devices-title">Устройства</h2><span id="device-count" class="label"></span></div>
           <label class="search">
