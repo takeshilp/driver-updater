@@ -1,5 +1,5 @@
 use super::{
-    MAX_PACKAGE, PackageReport, archive, check_cancel, checked_metadata, error,
+    InspectionProgress, MAX_PACKAGE, PackageReport, archive, check_cancel, checked_metadata, error,
     inspect_cancellable, work_directory,
 };
 use crate::inventory::InventorySnapshot;
@@ -36,6 +36,7 @@ const RETAINED_KEYS: usize = 7;
 const RETAINED_AGE: Duration = Duration::from_secs(60 * 60);
 const IO_TIMEOUT: Duration = Duration::from_secs(45);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Serialize, Deserialize)]
 struct Resume {
@@ -71,6 +72,7 @@ pub(super) fn download_and_inspect(
     work: &Path,
     snapshot: &InventorySnapshot,
     cancel: &AtomicBool,
+    mut progress: impl FnMut(InspectionProgress),
 ) -> Result<PackageReport, String> {
     check_cancel(cancel)?;
     let mut url = Url::parse(input).map_err(error)?;
@@ -113,6 +115,7 @@ pub(super) fn download_and_inspect(
             let complete = cache.join(format!("{key}.{kind}"));
             if let Some(metadata) = checked_metadata(&complete)? {
                 if fresh(&metadata) && metadata.len() <= MAX_PACKAGE {
+                    progress(InspectionProgress::CHECKING);
                     if let Ok(mut report) = inspect_cancellable(&complete, &work, snapshot, cancel)
                         && verified(&report)
                     {
@@ -148,9 +151,11 @@ pub(super) fn download_and_inspect(
         &mut part,
         &metadata_path,
         cancel,
+        &mut progress,
         async |resume, offset| send(&client, &url, resume, offset, cancel, official_https).await,
     ))?;
     check_cancel(cancel)?;
+    progress(InspectionProgress::CHECKING);
 
     part.rewind().map_err(error)?;
     let mut prefix = [0; 4];
@@ -261,12 +266,13 @@ async fn fill(
     part: &mut File,
     metadata_path: &Path,
     cancel: &AtomicBool,
+    progress: &mut impl FnMut(InspectionProgress),
     mut fetch: impl AsyncFnMut(Option<&Resume>, u64) -> FetchResult,
 ) -> Result<(), String> {
     let mut retries = 0;
     loop {
         check_cancel(cancel)?;
-        match transfer(part, metadata_path, cancel, &mut fetch).await {
+        match transfer(part, metadata_path, cancel, progress, &mut fetch).await {
             Ok(()) => return Ok(()),
             Err(TransferError {
                 retry_after: Some(delay),
@@ -293,6 +299,7 @@ async fn transfer(
     part: &mut File,
     metadata_path: &Path,
     cancel: &AtomicBool,
+    progress: &mut impl FnMut(InspectionProgress),
     fetch: &mut impl AsyncFnMut(Option<&Resume>, u64) -> FetchResult,
 ) -> Result<(), TransferError> {
     let mut offset = part.metadata().map_err(error)?.len();
@@ -342,6 +349,7 @@ async fn transfer(
                     && saved.total.is_none_or(|total| total == offset)
                     && etag.as_ref() == Some(&saved.etag)
             }) {
+                progress(InspectionProgress::downloading(offset, total));
                 return Ok(());
             }
             reset(part, metadata_path)?;
@@ -400,6 +408,8 @@ async fn transfer(
         part.seek(SeekFrom::Start(offset)).map_err(error)?;
         let limit = total.unwrap_or(MAX_PACKAGE);
         let mut transferred = offset;
+        progress(InspectionProgress::downloading(transferred, total));
+        let mut last_progress = Instant::now();
         loop {
             let Some(chunk) = wait_for_network(cancel, response.chunk())
                 .await?
@@ -413,6 +423,10 @@ async fn transfer(
             }
             part.write_all(&chunk).map_err(error)?;
             transferred += chunk.len() as u64;
+            if last_progress.elapsed() >= PROGRESS_INTERVAL {
+                progress(InspectionProgress::downloading(transferred, total));
+                last_progress = Instant::now();
+            }
         }
         if transferred == 0 || total.is_some_and(|total| total != transferred) {
             return Err(interrupted_transfer());
@@ -690,7 +704,12 @@ mod tests {
         replies: Vec<&'static str>,
         existing: &[u8],
         resume_size: Option<u64>,
-    ) -> (Result<(), String>, Vec<u8>, Vec<String>) {
+    ) -> (
+        Result<(), String>,
+        Vec<u8>,
+        Vec<String>,
+        Vec<InspectionProgress>,
+    ) {
         let (url, server) = serve(replies, || {});
         let client = fixture_client();
         let dir = tempfile::tempdir().unwrap();
@@ -714,10 +733,16 @@ mod tests {
             .open(&path)
             .unwrap();
         let cancel = AtomicBool::new(false);
+        let mut frames = Vec::new();
         let result = tauri::async_runtime::block_on(fill(
             &mut part,
             &meta,
             &cancel,
+            &mut |frame: InspectionProgress| {
+                assert_eq!(frame.phase, "downloading");
+                assert_eq!(frame.received, fs::metadata(&path).unwrap().len());
+                frames.push(frame);
+            },
             async |saved, offset| {
                 send(&client, &url, saved, offset, &cancel, |allowed| {
                     allowed.origin() == url.origin()
@@ -725,12 +750,17 @@ mod tests {
                 .await
             },
         ));
-        (result, fs::read(path).unwrap(), server.join().unwrap())
+        (
+            result,
+            fs::read(path).unwrap(),
+            server.join().unwrap(),
+            frames,
+        )
     }
 
     #[test]
     fn interrupted_response_resumes_with_the_matching_range_and_etag() {
-        let (result, bytes, requests) = fixture(
+        let (result, bytes, requests, frames) = fixture(
             vec![
                 "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nabcde",
                 "HTTP/1.1 206 Partial Content\r\nContent-Length: 5\r\nContent-Range: bytes 5-9/10\r\nETag: \"v1\"\r\nConnection: close\r\n\r\nfghij",
@@ -744,11 +774,17 @@ mod tests {
         assert!(!requests[0].contains("\r\nrange:"));
         assert!(requests[1].contains("\r\nrange: bytes=5-\r\n"));
         assert!(requests[1].contains("\r\nif-range: \"v1\"\r\n"));
+        assert_eq!((frames[0].received, frames[0].total), (0, Some(10)));
+        assert!(
+            frames
+                .iter()
+                .any(|frame| (frame.received, frame.total) == (5, Some(10)))
+        );
     }
 
     #[test]
     fn interrupted_response_with_a_weak_validator_restarts_from_zero() {
-        let (result, bytes, requests) = fixture(
+        let (result, bytes, requests, _) = fixture(
             vec![
                 "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nETag: W/\"v1\"\r\nConnection: close\r\n\r\nabcde",
                 "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nABCDEFGHIJ",
@@ -802,17 +838,18 @@ mod tests {
             ],
         ] {
             let count = replies.len();
-            let (result, bytes, requests) = fixture(replies, b"abcde", Some(10));
+            let (result, bytes, requests, frames) = fixture(replies, b"abcde", Some(10));
             result.unwrap();
             assert_eq!(bytes, b"ABCDEFGHIJ");
             assert_eq!(requests.len(), count);
             assert!(requests[0].contains("\r\nrange: bytes=5-\r\n"));
+            assert_eq!((frames[0].received, frames[0].total), (0, Some(10)));
             if count > 1 {
                 assert!(!requests[1].contains("\r\nrange:"));
                 assert!(!requests[1].contains("\r\nif-range:"));
             }
         }
-        let (result, bytes, requests) = fixture(
+        let (result, bytes, requests, frames) = fixture(
             vec![
                 "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
             ],
@@ -822,12 +859,14 @@ mod tests {
         result.unwrap();
         assert_eq!(bytes, b"abcdefghij");
         assert!(requests[0].contains("\r\nrange: bytes=10-\r\n"));
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].received, frames[0].total), (10, Some(10)));
     }
 
     #[test]
     fn temporary_service_failure_retries_but_proxy_authentication_does_not() {
         const BUSY: &str = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let (result, bytes, requests) = fixture(
+        let (result, bytes, requests, _) = fixture(
             vec![
                 BUSY,
                 "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nMSCF",
@@ -838,11 +877,12 @@ mod tests {
         result.unwrap();
         assert_eq!(bytes, b"MSCF");
         assert_eq!(requests.len(), 2);
-        let (result, _, requests) = fixture(vec![BUSY, BUSY, BUSY], b"", None);
+        let (result, _, requests, frames) = fixture(vec![BUSY, BUSY, BUSY], b"", None);
         assert!(result.unwrap_err().contains("503"));
         assert_eq!(requests.len(), 3);
+        assert!(frames.is_empty());
 
-        let (result, _, requests) = fixture(
+        let (result, _, requests, _) = fixture(
             vec![
                 "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             ],
@@ -863,6 +903,7 @@ mod tests {
             &mut part,
             &dir.path().join("download.resume"),
             &cancel,
+            &mut |_| {},
             async |_, _| {
                 attempts += 1;
                 cancel.store(true, Ordering::Release);
@@ -904,6 +945,7 @@ mod tests {
             &mut part,
             &meta,
             &cancel,
+            &mut |_| {},
             async |saved, offset| {
                 send(&client, &url, saved, offset, &cancel, |allowed| {
                     allowed.origin() == url.origin()

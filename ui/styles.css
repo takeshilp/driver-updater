@@ -227,6 +227,8 @@ input[type="search"] { padding-left: 38px; }
 .package-tools form { flex: 1 1 390px; display: flex; gap: 8px; align-items: center; }
 .package-tools form input { flex: 1; min-width: 0; }
 .package-tools form button { flex-shrink: 0; }
+#package-progress { display: grid; gap: 3px; }
+#package-download-progress { inline-size: min(100%, 24rem); accent-color: var(--accent); }
 .queue-card { flex: 1; }
 .queue-list { list-style-position: inside; margin: 0; }
 .queue-next-context { padding: 8px 10px; background: var(--raised); border-radius: 8px; overflow-wrap: anywhere; }

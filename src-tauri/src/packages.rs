@@ -197,13 +197,36 @@ pub fn inspect_cancellable(
     })
 }
 
+#[derive(Serialize)]
+pub(crate) struct InspectionProgress {
+    phase: &'static str,
+    received: u64,
+    total: Option<u64>,
+}
+
+impl InspectionProgress {
+    pub(crate) const CHECKING: Self = Self {
+        phase: "checking",
+        received: 0,
+        total: None,
+    };
+
+    fn downloading(received: u64, total: Option<u64>) -> Self {
+        Self {
+            phase: "downloading",
+            received,
+            total,
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub fn download_and_inspect(
     url: &str,
     work: &Path,
     snapshot: &InventorySnapshot,
 ) -> Result<PackageReport, String> {
-    download_and_inspect_cancellable(url, work, snapshot, &AtomicBool::new(false))
+    download_and_inspect_cancellable(url, work, snapshot, &AtomicBool::new(false), |_| {})
 }
 
 pub fn download_and_inspect_cancellable(
@@ -211,8 +234,9 @@ pub fn download_and_inspect_cancellable(
     work: &Path,
     snapshot: &InventorySnapshot,
     cancel: &AtomicBool,
+    progress: impl FnMut(InspectionProgress),
 ) -> Result<PackageReport, String> {
-    download::download_and_inspect(url, work, snapshot, cancel)
+    download::download_and_inspect(url, work, snapshot, cancel, progress)
 }
 
 pub(crate) fn windows_update_package(input: &str) -> Option<(String, reqwest::Url)> {

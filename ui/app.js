@@ -8,6 +8,7 @@ const invoke = (command, args) => {
 const ru = new Intl.Collator("ru", { sensitivity: "base", numeric: true });
 const timeFormat = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short" });
 const numberFormat = new Intl.NumberFormat("ru");
+const packageSizeFormat = new Intl.NumberFormat("ru", { maximumFractionDigits: 1 });
 const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
 const deviceFilter = byId("filter");
 const updateFilter = byId("update-filter");
@@ -35,6 +36,8 @@ let searchPending = false;
 let searchCancelRequested = false;
 let searchFromQueue = false;
 let pendingPackage = null;
+let nextPackageRequestId = 0;
+let activePackageRequestId = null;
 let packageRetry = null;
 const packageCancelled = "Проверка пакета отменена.";
 const packageFinishing = "Завершается предыдущая проверка пакета. Повторите попытку.";
@@ -1089,7 +1092,7 @@ async function previewQueueItem(item, draft) {
   draft.downloading = true;
   let report;
   try {
-    report = await invoke("inspect_package", { url: null, update });
+    report = await inspectPackageWithProgress(null, update, "queue-status");
   } finally {
     draft.downloading = false;
   }
@@ -1118,6 +1121,7 @@ function cancelQueuePlan() {
   const draft = queueDraft;
   if (!draft || draft.cancelled) return;
   draft.cancelled = true;
+  clearPackageProgress();
   byId("queue-cancel-plan").setAttribute("aria-disabled", "true");
   setStatus("queue-status", "Остановка проверки…", "busy");
   if (draft.downloading) invoke("cancel_package").catch(() => {});
@@ -2015,6 +2019,57 @@ function setPackageRetry(request) {
   byId("retry-package").hidden = !request;
 }
 
+async function inspectPackageWithProgress(url, update, statusId) {
+  const requestId = ++nextPackageRequestId;
+  activePackageRequestId = requestId;
+  try {
+    byId(statusId).closest(".tools").after(byId("package-progress"));
+    const Channel = window.__TAURI__?.core?.Channel;
+    if (!Channel) throw new Error("Запустите приложение в Tauri.");
+    const onProgress = new Channel();
+    onProgress.onmessage = payload => {
+      if (requestId === activePackageRequestId && payload.requestId === requestId) renderPackageProgress(payload);
+    };
+    return await invoke("inspect_package", { url, update, requestId, onProgress });
+  } finally {
+    clearPackageProgress();
+  }
+}
+
+function renderPackageProgress({ phase, received, total }) {
+  if (phase !== "checking" && phase !== "downloading") return;
+  const checking = phase === "checking";
+  const progress = byId("package-download-progress");
+  progress.hidden = checking;
+  if (!checking && total > 0) {
+    progress.max = total;
+    progress.value = received;
+  } else {
+    progress.removeAttribute("value");
+    progress.removeAttribute("max");
+  }
+  byId("package-progress-detail").textContent = checking ? "Проверка пакета…" : formatPackageProgress(received, total);
+  byId("package-progress").hidden = false;
+}
+
+function formatPackageProgress(received, total) {
+  const size = total ?? received;
+  const [scale, unit] = size >= 1024 ** 2 ? [1024 ** 2, "МиБ"] : size >= 1024 ? [1024, "КиБ"] : [1, "Б"];
+  const current = packageSizeFormat.format(received / scale);
+  const amount = total == null ? current : `${current} из ${packageSizeFormat.format(total / scale)}`;
+  return `Загружено ${amount} ${unit}`;
+}
+
+function clearPackageProgress() {
+  activePackageRequestId = null;
+  byId("package-progress").hidden = true;
+  byId("package-progress-detail").textContent = "";
+  const progress = byId("package-download-progress");
+  progress.hidden = true;
+  progress.removeAttribute("value");
+  progress.removeAttribute("max");
+}
+
 async function inspectPackage(url, update, queueItem = null) {
   if (!inventory || busy) return;
   const request = { url, update, started: false, cancelRequested: false };
@@ -2038,7 +2093,7 @@ async function inspectPackage(url, update, queueItem = null) {
       setStatus("package-status", url || update
         ? "Подготовка загрузки…" : "Выберите файл в открывшемся окне…", "busy");
       if (!(await packageStartListener)) startPackageInspection(request);
-      const result = await invoke("inspect_package", { url, update });
+      const result = await inspectPackageWithProgress(url, update, "package-status");
       if (!result) {
         if (request.cancelRequested) throw packageCancelled;
         setStatus("package-status", previousText, previousTone);
@@ -2091,17 +2146,21 @@ async function cancelPackage() {
   const request = pendingPackage;
   if (!request?.started || request.cancelRequested) return;
   request.cancelRequested = true;
+  const requestId = activePackageRequestId;
+  clearPackageProgress();
   byId("cancel-package").setAttribute("aria-disabled", "true");
   setStatus("package-status", "Остановка подготовки пакета…", "busy");
   try {
     const accepted = await invoke("cancel_package");
     if (!accepted && pendingPackage === request) {
       request.cancelRequested = false;
+      activePackageRequestId = requestId;
       startPackageInspection(request);
     }
   } catch (error) {
     if (pendingPackage !== request) return;
     request.cancelRequested = false;
+    activePackageRequestId = requestId;
     byId("cancel-package").removeAttribute("aria-disabled");
     setStatus("package-status", parts(" ", "Не удалось остановить подготовку пакета.", errorDetails(error)), "error");
   }

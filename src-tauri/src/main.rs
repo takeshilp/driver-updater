@@ -9,6 +9,7 @@ mod update_rules;
 mod updates;
 
 use std::{
+    num::NonZeroU64,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -427,6 +428,8 @@ fn cancel_package(state: State<'_, AppState>) -> AppResult<bool> {
 async fn inspect_package(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
+    request_id: NonZeroU64,
+    on_progress: tauri::ipc::Channel<PackageProgress>,
     url: Option<String>,
     update: Option<UpdateDownload>,
 ) -> PackageResult {
@@ -480,13 +483,26 @@ async fn inspect_package(
         if token.load(Ordering::Acquire) {
             return Ok(None);
         }
+        let progress = |progress| {
+            if !token.load(Ordering::Acquire) {
+                let _ = on_progress.send(PackageProgress {
+                    request_id,
+                    progress,
+                });
+            }
+        };
         if let Some((url, targets, key)) = linked {
             if update_rules::is_hidden(work.parent().ok_or("Папка приложения недоступна.")?, &key)?
             {
                 return Err("Сначала верните обновление из скрытых.".into());
             }
-            let mut package =
-                packages::download_and_inspect_cancellable(url.as_str(), &work, &snapshot, &token)?;
+            let mut package = packages::download_and_inspect_cancellable(
+                url.as_str(),
+                &work,
+                &snapshot,
+                &token,
+                progress,
+            )?;
             for driver in &mut package.drivers {
                 driver
                     .candidates
@@ -507,8 +523,10 @@ async fn inspect_package(
             return Ok(Some(package));
         }
         if let Some(url) = url {
-            return packages::download_and_inspect_cancellable(&url, &work, &snapshot, &token)
-                .map(Some);
+            return packages::download_and_inspect_cancellable(
+                &url, &work, &snapshot, &token, progress,
+            )
+            .map(Some);
         }
 
         let Some(path) = rfd::FileDialog::new()
@@ -521,6 +539,7 @@ async fn inspect_package(
             return Ok(None);
         }
         let _ = worker_app.emit("package-inspection-started", ());
+        progress(packages::InspectionProgress::CHECKING);
         packages::inspect_cancellable(&path, &work, &snapshot, &token).map(Some)
     });
     tauri::async_runtime::spawn(async move {
@@ -567,6 +586,14 @@ async fn inspect_package(
         .recv()
         .await
         .ok_or("Проверка пакета завершилась без результата.")?
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackageProgress {
+    request_id: NonZeroU64,
+    #[serde(flatten)]
+    progress: packages::InspectionProgress,
 }
 
 fn restrict_update_targets(

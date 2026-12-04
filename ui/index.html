@@ -124,6 +124,10 @@
         <button id="open-device-profile" class="button" type="button">Поиск по профилю устройства</button>
         <button id="return-to-queue" class="button" type="button" hidden>К очереди</button>
       </div>
+      <div id="package-progress" hidden>
+        <p id="package-progress-detail" class="label"></p>
+        <progress id="package-download-progress" aria-label="Загрузка пакета" aria-describedby="package-progress-detail" hidden></progress>
+      </div>
       <div class="split">
         <section class="card list-card" aria-labelledby="package-list-title">
           <div class="card-header"><h2 id="package-list-title">Файлы INF</h2><span id="package-count" class="label"></span></div>

@@ -310,9 +310,23 @@ async function testWebview() {
     const core = window.__TAURI__.core;
     window.packageTestRequests = [];
     window.packageTestCancels = 0;
-    window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+    window.PackageTestChannel = class { onmessage = null; };
+    window.emitPackageProgress = ({ onProgress }, requestId, phase, received, total) =>
+      onProgress.onmessage({ requestId, phase, received, total });
+    window.readPackageProgress = () => {
+      const progress = byId("package-download-progress");
+      const detail = byId("package-progress-detail");
+      const barVisible = !!progress.getClientRects().length;
+      return {
+        barVisible,
+        detail: detail.getClientRects().length ? detail.textContent.trim() : "",
+        value: progress.hasAttribute("value") ? progress.value : null,
+        max: progress.max
+      };
+    };
+    window.__TAURI__.core = { ...core, Channel: window.PackageTestChannel, invoke: async (name, args) => {
       if (name === "inspect_package") {
-        window.packageTestRequests.push(args.update);
+        window.packageTestRequests.push(args);
         if (window.packageTestRequests.length === 1) {
           startPackageInspection(pendingPackage);
           return new Promise((_, reject) => {
@@ -334,6 +348,31 @@ async function testWebview() {
   })()`);
   assert.equal(decisions.exact && decisions.tentativeOnly && decisions.keptChoices && decisions.duplicateNames, true);
   await until("Cancel preparation did not become available", () => first.evaluate("!!window.finishPackageCancellation"));
+  const requestId = await first.evaluate("window.packageTestRequests[0].requestId");
+  assert(Number.isInteger(requestId) && requestId > 0, "Package inspection did not send a positive request ID");
+  const emitProgress = (id, phase, received, total) => first.evaluate(
+    `window.emitPackageProgress(window.packageTestRequests[0], ${id}, ${JSON.stringify(phase)}, ${received}, ${total})`);
+  const readProgress = () => first.evaluate("window.readPackageProgress()");
+  await emitProgress(requestId, "downloading", 25, 100);
+  const known = await readProgress();
+  assert.equal(known.barVisible, true);
+  assert.equal(known.value, 25);
+  assert.equal(known.max, 100);
+  assert.match(known.detail, /25.*100/);
+  await emitProgress(requestId + 1, "downloading", 80, 90);
+  assert.deepEqual(await readProgress(), known, "A foreign request changed package progress");
+  await emitProgress(requestId, "downloading", 50, null);
+  const unknown = await readProgress();
+  assert.equal(unknown.barVisible, true);
+  assert.equal(unknown.value, null);
+  assert.match(unknown.detail, /50/);
+  assert.doesNotMatch(unknown.detail, /100/);
+  await emitProgress(requestId, "downloading", 100, 100);
+  await emitProgress(requestId, "checking", 100, 100);
+  const checking = await readProgress();
+  assert(!checking.barVisible || checking.value === null, "Checking retained a determinate download bar");
+  assert.match(checking.detail, /провер/i);
+  assert.doesNotMatch(checking.detail, /50|100/);
   assert.equal(await first.evaluate(`(() => {
     const cancel = byId("cancel-package");
     cancel.focus();
@@ -347,14 +386,21 @@ async function testWebview() {
     byId("cancel-package").hidden && !byId("retry-package").disabled && document.activeElement === byId("retry-package")`));
   assert.equal(await first.evaluate("window.packageTestRequests.length"), 1);
   assert.equal(await first.evaluate("window.packageTestCancels"), 1);
+  await emitProgress(requestId, "downloading", 95, 100);
+  const cancelledProgress = await readProgress();
+  assert.equal(cancelledProgress.barVisible, false);
+  assert.equal(cancelledProgress.detail, "");
   await first.evaluate('byId("retry-package").click()');
   await until("A draining preparation did not leave retry available", () => first.evaluate(`!busy &&
     byId("package-status").dataset.tone === "warning" && !byId("retry-package").hidden &&
     document.activeElement === byId("retry-package")`));
   await first.evaluate('byId("retry-package").click()');
   await until("Repeated preparation did not send the original selection", () => first.evaluate(`!busy &&
-    window.packageTestRequests.length === 3 && window.packageTestRequests.every(selection =>
-      selection.instanceId === ${JSON.stringify(decisions.counterpart)} && selection.index === 1)`));
+    window.packageTestRequests.length === 3 && window.packageTestRequests.every(({ update }) =>
+      update.instanceId === ${JSON.stringify(decisions.counterpart)} && update.index === 1)`));
+  const packageRequestIds = await first.evaluate("window.packageTestRequests.map(request => request.requestId)");
+  assert(packageRequestIds.every(id => Number.isInteger(id) && id > 0), "A retry did not send a positive request ID");
+  assert.equal(new Set(packageRequestIds).size, 3, "A retry reused a package request ID");
   const catalog = await first.evaluate(`(() => {
     window.restoreUpdateTest();
     selectTab(byId("updates-tab"), true);
@@ -418,15 +464,30 @@ async function testWebview() {
         matches: [{ instanceId: item.instanceId, kind: "HardwareId" }]
       }));
       let firstRow;
+      let firstInspection;
       let staysConnected = true;
       let cancelSecond = true;
+      let queueProgress;
+      const requestIds = [];
       const completed = () => list.firstElementChild.querySelectorAll("dl").length;
-      window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      window.__TAURI__.core = { ...core, Channel: window.PackageTestChannel, invoke: async (name, args) => {
         if (name === "inspect_package") {
-          if (args.update.key === "A") firstRow = list.firstElementChild;
-          else {
+          requestIds.push(args.requestId);
+          if (args.update.key === "A") {
+            firstRow = list.firstElementChild;
+            firstInspection = args;
+            window.emitPackageProgress(args, args.requestId, "downloading", 25, 100);
+          } else {
             staysConnected &&= firstRow === list.firstElementChild && completed() === 1;
             if (cancelSecond) {
+              window.emitPackageProgress(args, args.requestId, "downloading", 40, 100);
+              const current = window.readPackageProgress();
+              window.emitPackageProgress(firstInspection, firstInspection.requestId, "downloading", 75, 100);
+              const afterStale = window.readPackageProgress();
+              queueProgress = {
+                current, afterStale,
+                inQueue: byId("queue").contains(byId("package-download-progress"))
+              };
               const cancel = byId("queue-cancel-plan");
               cancel.focus();
               cancel.click();
@@ -450,11 +511,13 @@ async function testWebview() {
       const cancelled = queuePlans.size === 1 && completed() === 1 && !list.lastElementChild.querySelector("dl") &&
         !busy && byId("queue-cancel-plan").hidden && document.activeElement === byId("queue-plan") &&
         byId("queue-status").textContent === "Проверка очереди отменена. Готовые строки плана сохранены.";
+      const afterCancellation = window.readPackageProgress();
       cancelSecond = false;
       await buildQueuePlan();
       window.queuePlanTest = {
         cancelled, staysConnected, complete: queuePlans.size === 2 && completed() === 1 &&
-          list.lastElementChild.querySelectorAll("dl").length === 1
+          list.lastElementChild.querySelectorAll("dl").length === 1,
+        queueProgress, requestIds, afterCancellation
       };
     } catch (error) {
       window.queuePlanTest = { error: String(error) };
@@ -466,8 +529,23 @@ async function testWebview() {
       renderQueue();
     }
   }, 0)`);
-  assert.deepEqual(await until("Queue plan checks did not complete", () => first.evaluate("window.queuePlanTest")),
-    { cancelled: true, staysConnected: true, complete: true });
+  const { queueProgress, requestIds, afterCancellation, ...plan } = await until("Queue plan checks did not complete",
+    () => first.evaluate("window.queuePlanTest"));
+  assert.deepEqual(plan, { cancelled: true, staysConnected: true, complete: true });
+  assert.equal(requestIds.length, 4);
+  assert(requestIds.every(id => Number.isInteger(id) && id > 0), "A queue row did not send a positive request ID");
+  assert.equal(new Set([...packageRequestIds, ...requestIds]).size, 7, "An inspection reused a request ID");
+  assert.equal(queueProgress.inQueue, true);
+  assert.equal(queueProgress.current.barVisible, true);
+  assert.equal(queueProgress.current.value, 40);
+  assert.equal(queueProgress.current.max, 100);
+  assert.match(queueProgress.current.detail, /40.*100/);
+  assert.deepEqual(queueProgress.afterStale, queueProgress.current, "A previous row changed the current queue progress");
+  assert.equal(afterCancellation.barVisible, false);
+  assert.equal(afterCancellation.detail, "");
+  const finishedProgress = await readProgress();
+  assert.equal(finishedProgress.barVisible, false);
+  assert.equal(finishedProgress.detail, "");
   const recovery = await first.evaluate(`(() => {
     const device = devices.find(item => item.isPresent && item.driverInfPath && item.driverVersion);
     const backup = {
@@ -587,7 +665,7 @@ async function testWebview() {
   `);
   await until("A recorded failure was treated as an unknown outcome",
     () => second.evaluate('!busy && loadDriverQueue()[0]?.state === "review"'));
-  console.log("WebView queue ownership, interrupted handoff, durable ID and cancelled retry passed.");
+  console.log("WebView queue ownership, interrupted handoff, durable ID, cancelled retry and package progress passed.");
 }
 
 try {
