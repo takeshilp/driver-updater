@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Build', 'Test', 'Run', 'Check', 'Publish', 'TestBinding', 'TestRestart', 'TestUpgrade', 'TestPortable')]
+    [ValidateSet('Build', 'Test', 'Run', 'Check', 'Publish', 'TestBinding', 'TestRestart', 'TestUpgrade', 'TestPortable', 'TestLocalUpgrade')]
     [string]$Action = 'Build',
     [string]$OemFixture,
     [string]$UpdateFixture,
@@ -24,10 +24,10 @@ $settings = @{
     TEMP = (Join-Path $local 'tmp')
     TMP = (Join-Path $local 'tmp')
 }
-if ($Action -in 'Publish', 'TestPortable') {
+if ($Action -in 'Publish', 'TestPortable', 'TestLocalUpgrade') {
     $version = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src-tauri/tauri.conf.json')) | ConvertFrom-Json).version
 }
-if ($Action -eq 'TestPortable') {
+if ($Action -in 'TestPortable', 'TestLocalUpgrade') {
     $fixture = Join-Path $local "release/$version"
     foreach ($asset in @("DriverUpdater-$version-win-x64.zip", 'updater-win-x64.manifest.json', 'updater-win-x64.manifest.sig')) {
         if (!(Test-Path -LiteralPath (Join-Path $fixture $asset) -PathType Leaf)) {
@@ -36,6 +36,21 @@ if ($Action -eq 'TestPortable') {
     }
     $settings.DRIVERUPDATER_RUST_WORKDIR = ''
     $settings.DRIVERUPDATER_RELEASE_FIXTURE = $fixture
+}
+if ($Action -eq 'TestLocalUpgrade') {
+    if ($FromVersion -notmatch '\A\d+\.\d+\.\d+\z' -or [version]$FromVersion -ge [version]$version) {
+        throw 'Specify an older source release with -FromVersion.'
+    }
+    $sourceFixture = Join-Path $local "release/public-$FromVersion"
+    if (!(Test-Path -LiteralPath $sourceFixture -PathType Container)) {
+        $sourceFixture = Join-Path $local "release/$FromVersion"
+    }
+    foreach ($asset in @("DriverUpdater-$FromVersion-win-x64.zip", 'updater-win-x64.manifest.json', 'updater-win-x64.manifest.sig')) {
+        if (!(Test-Path -LiteralPath (Join-Path $sourceFixture $asset) -PathType Leaf)) {
+            throw "Signed source asset missing at $(Join-Path $sourceFixture $asset)."
+        }
+    }
+    $settings.DRIVERUPDATER_PREVIOUS_RELEASE_FIXTURE = $sourceFixture
 }
 $previous = @{}
 foreach ($name in $settings.Keys) {
@@ -52,6 +67,9 @@ try {
         'Test' { cargo test --locked --manifest-path $manifest }
         'TestPortable' {
             cargo test --locked --manifest-path $manifest activates_a_signed_portable_release_only_after_startup -- --ignored --nocapture
+        }
+        'TestLocalUpgrade' {
+            cargo test --offline --locked --manifest-path $manifest upgrades_a_signed_portable_release_locally -- --ignored --nocapture
         }
         'TestUpgrade' {
             & (Join-Path $PSScriptRoot 'tests/Invoke-UpgradeSmoke.ps1') -LocalState $local -FromVersion $FromVersion -ToVersion $ToVersion

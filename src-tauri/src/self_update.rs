@@ -676,12 +676,21 @@ fn unpack(input: &Path, target: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTIVE, APP, MARKER, Release, STANDARD, SignedRelease, UpdateLock, archive_digest,
-        check_attestation, forward_from, github_client, install_release, latest_release,
-        newer_version, signed_release, verify_manifest, version,
+        ACTIVE, APP, MANIFEST, MARKER, READY, Release, SIGNATURE, STANDARD, SignedRelease,
+        UpdateLock, archive_digest, check_attestation, forward_from, github_client,
+        install_release, latest_release, newer_version, portable_directory, signed_release, unpack,
+        verify_manifest, verify_payload, version,
     };
     use base64::Engine as _;
-    use std::{fs, io::Read, path::PathBuf};
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs,
+        io::{self, Read},
+        os::windows::process::CommandExt,
+        path::{Path, PathBuf},
+        process::Command,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn published_manifest_verifies_and_changes_are_rejected() {
@@ -808,6 +817,183 @@ mod tests {
         fallback.wait().unwrap();
         assert!(running);
         assert_eq!(fs::read_to_string(root.join(ACTIVE)).unwrap(), "999.0.0");
+    }
+
+    fn signed_fixture(variable: &str) -> (SignedRelease, PathBuf) {
+        let directory = PathBuf::from(std::env::var_os(variable).expect(variable));
+        let bytes = fs::read(directory.join(MANIFEST)).unwrap();
+        let signature = fs::read(directory.join(SIGNATURE)).unwrap();
+        let manifest = verify_manifest(&bytes, &signature).unwrap();
+        let asset = format!("DriverUpdater-{}-win-x64.zip", manifest.version);
+        assert_eq!(manifest.asset, asset);
+        (
+            SignedRelease {
+                manifest,
+                bytes,
+                signature,
+            },
+            directory.join(asset),
+        )
+    }
+
+    fn reopen_original_launcher(root: &Path, target: &Path) {
+        let mut launcher = Command::new(root.join(APP))
+            .current_dir(root)
+            .env_remove(READY)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = launcher.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                launcher.kill().unwrap();
+                break launcher.wait().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let stopped = Command::new("powershell.exe")
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .env("DRIVERUPDATER_TEST_TARGET", target.join(APP))
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                r#"$ErrorActionPreference = 'Stop'
+                   $target = @(Get-CimInstance Win32_Process -Filter "Name = 'driver-updater.exe'" |
+                       Where-Object ExecutablePath -EQ $env:DRIVERUPDATER_TEST_TARGET)
+                   $target | ForEach-Object {
+                       $process = Get-Process -Id $_.ProcessId
+                       Stop-Process -InputObject $process
+                       if (!$process.WaitForExit(10000)) { exit 1 }
+                   }
+                   if ($target.Count -ne 1) { exit 1 }"#,
+            ])
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "original launcher did not forward: {status}"
+        );
+        assert!(
+            stopped.success(),
+            "expected one restarted target process: {stopped}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires two signed portable release fixtures and an interactive Windows session"]
+    fn upgrades_a_signed_portable_release_locally() {
+        const ROOT: &str = "DRIVERUPDATER_TEST_UPGRADE_ROOT";
+        const WORKDIR: &str = "DRIVERUPDATER_RUST_WORKDIR";
+        let (signed, archive) = signed_fixture("DRIVERUPDATER_RELEASE_FIXTURE");
+        let manifest = &signed.manifest;
+        let digest = archive_digest(manifest).unwrap();
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            let target = root.join("versions").join(&manifest.version);
+            let update = UpdateLock::acquire(&root).unwrap().unwrap();
+            let result =
+                install_release(&update, &signed, digest, || Ok(fs::File::open(&archive)?));
+            if std::env::var_os(WORKDIR).is_some() {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Новая версия не завершила запуск."
+                );
+                check_attestation(&target, &manifest.version).unwrap();
+            } else {
+                let mut child = result.expect("the signed target must signal readiness");
+                let running = child.try_wait();
+                let _ = child.kill();
+                child.wait().unwrap();
+                assert!(running.unwrap().is_none());
+                drop(update);
+                reopen_original_launcher(&root, &target);
+            }
+            return;
+        }
+
+        let (previous, previous_archive) = signed_fixture("DRIVERUPDATER_PREVIOUS_RELEASE_FIXTURE");
+        assert!(version(&previous.manifest.version) < version(&manifest.version));
+        let mut previous_hash = Sha256::new();
+        let previous_digest = archive_digest(&previous.manifest).unwrap();
+        let previous_size = io::copy(
+            &mut fs::File::open(&previous_archive)
+                .unwrap()
+                .take(previous.manifest.size + 1),
+            &mut previous_hash,
+        )
+        .unwrap();
+        assert_eq!(previous_size, previous.manifest.size);
+        assert_eq!(previous_hash.finalize()[..], previous_digest);
+        let portable = tempfile::tempdir().unwrap();
+        let root = portable.path();
+        unpack(&previous_archive, root).unwrap();
+        assert!(portable_directory(root));
+        verify_payload(root, &previous.manifest).unwrap();
+        let launcher = root.join(APP);
+        let launcher_hash = Sha256::digest(fs::read(&launcher).unwrap());
+        let marker = root.join(MARKER);
+        let marker_bytes = fs::read(&marker).unwrap();
+        let active = root.join(ACTIVE);
+        fs::write(&active, &previous.manifest.version).unwrap();
+        fs::create_dir(root.join(".data")).unwrap();
+        let sentinel = root.join(".data").join("local-upgrade-sentinel");
+        fs::write(&sentinel, b"preserve portable data").unwrap();
+        let assert_preserved = |expected: &str| {
+            assert_eq!(fs::read_to_string(&active).unwrap(), expected);
+            assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
+            assert_eq!(Sha256::digest(fs::read(&launcher).unwrap()), launcher_hash);
+            assert_eq!(fs::read(&sentinel).unwrap(), b"preserve portable data");
+        };
+
+        let target = root.join("versions").join(&manifest.version);
+        let mut changed_manifest = signed.bytes.clone();
+        changed_manifest.push(b'\n');
+        assert!(verify_manifest(&changed_manifest, &signed.signature).is_err());
+        assert!(!target.exists());
+        assert_preserved(&previous.manifest.version);
+        let update = UpdateLock::acquire(root).unwrap().unwrap();
+        let error = install_release(&update, &signed, digest, || {
+            let mut input = fs::File::open(&archive)?;
+            let mut first = [0];
+            input.read_exact(&mut first)?;
+            first[0] ^= 1;
+            Ok(io::Cursor::new(first).chain(input))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("SHA-256"));
+        assert!(!target.exists());
+        assert_preserved(&previous.manifest.version);
+        drop(update);
+
+        let run_install = |invalid_workdir: Option<&Path>| {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "self_update::tests::upgrades_a_signed_portable_release_locally",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(ROOT, root)
+                .env_remove(READY)
+                .env_remove("NO_PROXY")
+                .env("HTTPS_PROXY", "http://127.0.0.1:0");
+            if let Some(path) = invalid_workdir {
+                command.env(WORKDIR, path);
+            } else {
+                command.env_remove(WORKDIR);
+            }
+            assert!(command.status().unwrap().success());
+        };
+        run_install(Some(&sentinel));
+        assert_preserved(&previous.manifest.version);
+        run_install(None);
+        assert_preserved(&manifest.version);
+        assert!(root.join(".data").join("webview").is_dir());
+        check_attestation(&target, &manifest.version).unwrap();
     }
 
     #[test]
