@@ -1101,6 +1101,9 @@ async function testWebview() {
     const historyId = "a".repeat(32);
     const historyEntry = { action: "update", outcome: "applied", historyId,
       previousVersion: "1.0", selectedVersion: "2.0", time: backup.createdAt };
+    const laterHistoryEntry = { ...historyEntry, historyId: "b".repeat(32), selectedVersion: "3.0" };
+    const unmatchedHistoryEntry = { action: "restore", outcome: "restart_required", historyId: "c".repeat(32),
+      previousVersion: "9.1", selectedVersion: "8.0", time: backup.createdAt };
     const core = window.__TAURI__.core;
     const disallowed = ["verify_driver_backup", "restore_driver_backup", "rollback_driver_with_windows",
       "apply_driver_update", "preview_installation", "create_driver_backup", "search_updates", "open_catalog"];
@@ -1123,12 +1126,16 @@ async function testWebview() {
         return { outcome: "applied", historySaved: true, historyId };
       }
       if (name === "list_driver_changes" && args.instanceId === device.instanceId) {
-        return [{ ...historyEntry, historyId: "b".repeat(32), selectedVersion: "3.0" }, historyEntry];
+        if (window.reconcileRecentHistory) window.recentHistoryReconciled = true;
+        return [laterHistoryEntry, historyEntry];
       }
       if (name === "list_recent_driver_changes") {
         window.recentHistoryRequests.push(args);
-        return [{ ...historyEntry, instanceId: device.instanceId },
-          { action: "restore", outcome: "failed", previousVersion: "9.1", selectedVersion: "8.0", time: backup.createdAt }];
+        if (window.recentHistoryReadError) throw Error("Fixture journal read failed");
+        const entry = { ...historyEntry, instanceId: device.instanceId };
+        if (window.recentHistoryReconciled) return [{ ...laterHistoryEntry, instanceId: device.instanceId }, entry,
+          { ...unmatchedHistoryEntry, outcome: "failed" }];
+        return [entry, unmatchedHistoryEntry];
       }
       if (name === "list_driver_backups" && args.instanceId === null) return [];
       if (name === "list_driver_backups" && args.instanceId === device.instanceId) return [backup];
@@ -1200,7 +1207,8 @@ async function testWebview() {
     const readOnly = unmatched.textContent.includes("Устройство вне списка") && !unmatched.querySelector("button");
     const attention = byId("recent-change-attention");
     attention.click();
-    const needsAttention = list.childElementCount === 1 && list.textContent.includes("9.1 → 8.0");
+    const needsAttention = list.childElementCount === 1 && list.textContent.includes("9.1 → 8.0") &&
+      list.textContent.includes("Требуется перезагрузка Windows");
     attention.click();
     const filter = byId("recent-change-filter");
     filter.value = "2.0";
@@ -1208,6 +1216,36 @@ async function testWebview() {
     return { known, readOnly, needsAttention, filtered: list.childElementCount === 1 && !!list.querySelector(open) };
   })()`);
   assert.deepEqual(recent, { known: true, readOnly: true, needsAttention: true, filtered: true });
+  const recentRows = '[...byId("recent-change-list").children].map(row => row.textContent)';
+  const readHistoryFromQueue = async fixture => {
+    await first.evaluate(`byId("queue-tab").click(); window.${fixture} = true`);
+    await openHistory(queueRecovery, "device-history");
+    await backFromHistory(queueRecovery, "queue");
+    await first.evaluate('byId("backups-tab").click()');
+  };
+  await readHistoryFromQueue("reconcileRecentHistory");
+  await until("Returning to the operation journal did not read the new history",
+    () => first.evaluate('!busy && window.recentHistoryRequests.length === 2'), 5000);
+  assert.equal(await first.evaluate(`!byId("recent-driver-changes").hidden &&
+    byId("recent-change-filter").value === "2.0"`), true);
+  const filteredRows = await first.evaluate(recentRows);
+  assert.equal(filteredRows.length, 1);
+  assert.match(filteredRows[0], /1\.0 → 2\.0/);
+  await first.evaluate('byId("recent-change-filter").value = ""; byId("recent-change-filter").dispatchEvent(new Event("input"))');
+  const refreshedRows = await first.evaluate(recentRows);
+  assert.equal(refreshedRows.length, 3);
+  assert.match(refreshedRows[0], /1\.0 → 3\.0/);
+  assert.match(refreshedRows[1], /1\.0 → 2\.0/);
+  assert.match(refreshedRows[2], /Windows не подтвердила операцию.*9\.1 → 8\.0/s);
+
+  await readHistoryFromQueue("recentHistoryReadError");
+  await until("Failure to reread the operation journal did not show an error", () => first.evaluate(`!busy &&
+    !byId("recent-driver-changes").hidden && byId("library-status").textContent.includes("Fixture journal read failed")`), 5000);
+  assert.deepEqual(await first.evaluate(recentRows), refreshedRows);
+  await first.evaluate(`window.recentHistoryReadError = false; byId("queue-tab").click(); byId("backups-tab").click()`);
+  await until("Returning to the operation journal did not retry the failed read", () => first.evaluate(`!busy &&
+    window.recentHistoryRequests.length === 4 && !byId("library-status").textContent`), 5000);
+  await first.evaluate('byId("recent-change-filter").value = "2.0"; byId("recent-change-filter").dispatchEvent(new Event("input"))');
   const recentRecovery = 'byId("recent-change-list").querySelector("[data-recent-change-open]")';
   await openHistory(recentRecovery, "device-history");
   await backFromHistory(recentRecovery, "backups");

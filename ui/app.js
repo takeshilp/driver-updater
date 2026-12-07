@@ -51,6 +51,7 @@ const packageStale = "Результат проверки пакета изме�
 let appDownloadActive = false;
 let backupLibrary = null;
 let recentDriverChanges = null;
+let recentDriverChangesDirty = true;
 const driverResultStorage = "driver-last-result-v1";
 let lastDriverResult = null;
 let recoveryReturn = null;
@@ -620,10 +621,14 @@ function loadBackupLibrary() {
 
 function filterRecentDriverChanges() {
   const list = byId("recent-change-list");
-  const query = byId("recent-change-filter").value.trim().toLocaleLowerCase("ru");
+  const filter = byId("recent-change-filter");
+  const query = filter.value.trim().toLocaleLowerCase("ru");
   const attentionOnly = byId("recent-change-attention").checked;
   const attention = ["started", "restart_required", "partial", "failed", "unchanged", "no_backup"];
   const queueNames = new Map(driverQueue.map(item => [item.instanceId.toUpperCase(), item.device]));
+  const focused = list.contains(document.activeElement) && document.activeElement.dataset.recentChangeOpen;
+  const scrollTop = list.scrollTop;
+  let replacement;
   list.replaceChildren();
   for (const change of recentDriverChanges ?? []) {
     if (attentionOnly && !attention.includes(change.outcome)) continue;
@@ -644,12 +649,13 @@ function filterRecentDriverChanges() {
     if (change.instanceId && change.historyId) {
       const open = element("button", "button", "Открыть запись");
       open.type = "button";
-      open.dataset.recentChangeOpen = "";
-      open.disabled = busy;
+      open.dataset.recentChangeOpen = JSON.stringify([id, change.historyId]);
+      if (busy) open.setAttribute("aria-disabled", "true");
       open.setAttribute("aria-label", parts(" · ", "Открыть запись", name, backupDate(change.time)));
-      open.addEventListener("click", () => openDeviceRecovery(change.instanceId, open, {
-        history: true, historyId: change.historyId, name
-      }));
+      open.addEventListener("click", () => {
+        if (!busy) openDeviceRecovery(change.instanceId, open, { history: true, historyId: change.historyId, name });
+      });
+      if (open.dataset.recentChangeOpen === focused) replacement = open;
       row.append(open);
     }
     list.append(row);
@@ -657,17 +663,38 @@ function filterRecentDriverChanges() {
   const empty = byId("recent-change-empty");
   empty.hidden = !!list.childElementCount || !recentDriverChanges;
   empty.textContent = recentDriverChanges?.length ? "По заданным условиям записей нет." : "Операций пока нет.";
+  if (focused && recentDriverChangesVisible()) (replacement ?? filter).focus({ preventScroll: true });
+  list.scrollTop = scrollTop;
+}
+
+function recentDriverChangesVisible() {
+  return !byId("backups").hidden && !byId("recent-driver-changes").hidden;
+}
+
+function refreshRecentDriverChanges() {
+  if (recentDriverChangesDirty && recentDriverChangesVisible() && !busy) loadRecentDriverChanges();
+}
+
+async function readRecentDriverChanges() {
+  recentDriverChangesDirty = true;
+  setStatus("library-status", "Чтение журнала операций…", "busy");
+  const changes = await invoke("list_recent_driver_changes", {
+    knownInstanceIds: driverQueue.map(item => item.instanceId)
+  });
+  if (byId("recent-driver-changes").hidden) return;
+  setStatus("library-status", "");
+  if (!recentDriverChangesVisible()) return;
+  recentDriverChanges = changes;
+  recentDriverChangesDirty = false;
+  filterRecentDriverChanges();
 }
 
 function loadRecentDriverChanges() {
-  return operation(async () => {
-    setStatus("library-status", "Чтение журнала операций…", "busy");
-    recentDriverChanges = await invoke("list_recent_driver_changes", {
-      knownInstanceIds: driverQueue.map(item => item.instanceId)
-    });
-    filterRecentDriverChanges();
-    setStatus("library-status", "");
-  }, error => setStatus("library-status", parts(" ", "Не удалось прочитать журнал операций.", errorDetails(error)), "error"));
+  return operation(readRecentDriverChanges, error => {
+    if (!byId("recent-driver-changes").hidden) {
+      setStatus("library-status", parts(" ", "Не удалось прочитать журнал операций.", errorDetails(error)), "error");
+    }
+  });
 }
 
 function showRecoveryLibrary(showHistory) {
@@ -676,7 +703,7 @@ function showRecoveryLibrary(showHistory) {
   byId("show-backup-library").setAttribute("aria-pressed", String(!showHistory));
   byId("show-recent-changes").setAttribute("aria-pressed", String(showHistory));
   setStatus("library-status", "");
-  if (showHistory && !recentDriverChanges) loadRecentDriverChanges();
+  if (showHistory) refreshRecentDriverChanges();
   if (!showHistory && !backupLibrary) loadBackupLibrary();
 }
 
@@ -698,6 +725,7 @@ function appendDriverHistory(parent, instanceId, sectionId = "device-history") {
     const visit = recoveryReturn;
     setBackupStatus(status, "Чтение истории…", "busy");
     results.replaceChildren();
+    recentDriverChangesDirty = true;
     const history = await invoke("list_driver_changes", { instanceId });
     if (!section.isConnected) return;
     setBackupStatus(status, history.length ? "" : "Для этого устройства пока нет записей.");
@@ -1842,6 +1870,7 @@ async function prepareNextInQueue() {
   if (action === "history") {
     await operation(async () => {
       await refreshInventory();
+      recentDriverChangesDirty = true;
       const changes = await invoke("list_driver_changes", { instanceId: item.instanceId });
       const change = queueHistoryRecord(item, changes);
       const previousState = item.state;
@@ -2202,6 +2231,7 @@ function appendDriverChangeAction(parent, args, command, onNoBackup, selectedVer
         request = { ...args, selection: { ...args.selection, operationId } };
         queueOutcome = "unknown";
       }
+      recentDriverChangesDirty = true;
       const { outcome, historySaved: recorded, historyId } = await invoke(command, request);
       if (queued) {
         if (historyId !== queued.historyId) throw Error("Идентификатор результата установки не совпал с идентификатором попытки.");
@@ -2366,7 +2396,10 @@ function updateActions() {
   byId("refresh-backups").disabled = busy;
   byId("show-backup-library").disabled = busy;
   byId("show-recent-changes").disabled = busy;
-  for (const button of byId("recent-change-list").querySelectorAll("[data-recent-change-open]")) button.disabled = busy;
+  for (const button of byId("recent-change-list").querySelectorAll("[data-recent-change-open]")) {
+    if (busy) button.setAttribute("aria-disabled", "true");
+    else button.removeAttribute("aria-disabled");
+  }
   backupFilter.disabled = busy || !backupLibrary;
   byId("clear-update-device").disabled = busy;
   byId("driver-result-recovery").disabled = busy;
@@ -2401,6 +2434,9 @@ async function operation(work, onError) {
   } finally {
     busy = false;
     updateActions();
+    if (work !== readRecentDriverChanges && recentDriverChangesDirty && recentDriverChangesVisible()) {
+      requestAnimationFrame(refreshRecentDriverChanges);
+    }
   }
 }
 
@@ -2803,7 +2839,10 @@ function selectTab(tab, focus = false) {
     if (deviceListDirty) filterDevices();
     if (devicesWereHidden) devicePanes.forEach((pane, index) => { pane.scrollTop = deviceScroll[index]; });
   }
-  if (tab.id === "backups-tab" && byId("recent-driver-changes").hidden && !backupLibrary && !busy) loadBackupLibrary();
+  if (tab.id === "backups-tab") {
+    if (!byId("recent-driver-changes").hidden) refreshRecentDriverChanges();
+    else if (!backupLibrary && !busy) loadBackupLibrary();
+  }
 }
 
 function bindWindowControls() {
