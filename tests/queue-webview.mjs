@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 const args = process.argv.slice(2);
 const performanceOnly = args.includes("--inventory-performance");
 const queuePerformance = args.includes("--queue-performance");
+const windowsUpdatePerformance = args.includes("--windows-update-performance");
 const binary = resolve(args.find(arg => !arg.startsWith("--")) ?? ".local/rust-target/debug/driver-updater.exe");
 let profileRoot, profilePhase, profileVersion;
 if (args.includes("--profile-migration")) {
@@ -223,6 +224,110 @@ async function benchmarkInventory() {
     freshProfileReadyMs, devices: result.devices.length, samples: samples.length,
     inventoryMedianMs: (samples[14] + samples[15]) / 2, inventoryP95Ms: samples[28], fingerprint
   }));
+}
+
+async function benchmarkWindowsUpdate() {
+  const searchBudgetMs = 45000;
+  const packageBudgetMs = 60000;
+  const child = launch();
+  const app = await attach(undefined, child);
+  const version = await app.evaluate('invoke("app_update_info").then(info => info.version)', true);
+  const inventorySamplesMs = [];
+  let devices;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const sample = await app.evaluate(`(async () => {
+      const start = performance.now();
+      const snapshot = await invoke("scan_inventory");
+      return { devices: snapshot.devices.length, ms: Math.round(performance.now() - start) };
+    })()`, true);
+    devices = sample.devices;
+    inventorySamplesMs.push(sample.ms);
+  }
+
+  const finish = async (result, cancel, budgetMs) => {
+    const deadline = performance.now() + budgetMs;
+    while (performance.now() < deadline) {
+      const value = await app.evaluate(result);
+      if (value) return value;
+      await delay(250);
+    }
+    const accepted = await app.evaluate(`invoke(${JSON.stringify(cancel)})`, true);
+    const value = await until(`${cancel} did not settle the IPC request`, () => app.evaluate(result), 5000);
+    if (!accepted) return { ...value, cancellationAccepted: false };
+    const stoppedAt = performance.now();
+    let active = true;
+    while (active && performance.now() - stoppedAt < 10000) {
+      active = await app.evaluate(`invoke(${JSON.stringify(cancel)})`, true);
+      if (active) await delay(250);
+    }
+    return { ...value, cancellationAccepted: true, workerSettled: !active,
+      workerSettleMs: Math.round(performance.now() - stoppedAt) };
+  };
+
+  await app.evaluate(`void (async () => {
+    const start = performance.now();
+    try {
+      const result = await invoke("search_updates");
+      const candidates = result.candidates;
+      for (const kind of ["HardwareId", "CompatibleId"]) {
+        const candidate = candidates.find(item => item.source === "WindowsUpdate" && item.key &&
+          item.packages[0]?.packageKey && item.matches.some(match => match.kind === kind));
+        if (!candidate) continue;
+        window.windowsUpdateBenchmarkPackage = {
+          key: candidate.key, index: 0, packageKey: candidate.packages[0].packageKey,
+          instanceId: candidate.matches.find(match => match.kind === kind).instanceId
+        };
+        break;
+      }
+      window.windowsUpdateBenchmarkSearch = {
+        outcome: "completed", ms: Math.round(performance.now() - start),
+        candidates: candidates.length, packages: candidates.reduce((sum, item) => sum + item.packages.length, 0),
+        partial: result.isPartial, skippedEntries: result.skippedEntries,
+        warnings: result.warnings.map(item => item.code).filter(code => /^0x[0-9a-f]{8}$/i.test(code))
+      };
+    } catch (error) {
+      const message = String(error);
+      window.windowsUpdateBenchmarkSearch = {
+        outcome: message === "Поиск обновлений отменён." ? "cancelled" : "error",
+        ms: Math.round(performance.now() - start), hresult: message.match(/0x[0-9a-f]{8}/i)?.[0]
+      };
+    }
+  })()`);
+  const search = await finish("window.windowsUpdateBenchmarkSearch", "cancel_search", searchBudgetMs);
+  let packageInspection = { outcome: search.outcome === "completed" ? "no_eligible_package" : "no_search_result" };
+  if (await app.evaluate("!!window.windowsUpdateBenchmarkPackage")) {
+    await app.evaluate(`void (async () => {
+      const start = performance.now();
+      let firstDownloadMs, checkingMs, receivedBytes = 0;
+      let outcome = "error", drivers, verifiedDrivers;
+      try {
+        const requestId = 1;
+        const onProgress = new window.__TAURI__.core.Channel();
+        onProgress.onmessage = ({ phase, received, requestId: id }) => {
+          if (id !== requestId) return;
+          if (phase === "downloading") {
+            firstDownloadMs ??= Math.round(performance.now() - start);
+            receivedBytes = Math.max(receivedBytes, received);
+          } else if (phase === "checking") {
+            checkingMs ??= Math.round(performance.now() - start);
+          }
+        };
+        const report = await invoke("inspect_package", {
+          url: null, update: window.windowsUpdateBenchmarkPackage, requestId, onProgress
+        });
+        outcome = report ? "completed" : "cancelled";
+        drivers = report?.drivers.length;
+        verifiedDrivers = report?.drivers.filter(driver => driver.filesVerified).length;
+      } finally {
+        window.windowsUpdateBenchmarkInspection = {
+          outcome, ms: Math.round(performance.now() - start), firstDownloadMs, checkingMs,
+          receivedBytes, drivers, verifiedDrivers
+        };
+      }
+    })().catch(() => {})`);
+    packageInspection = await finish("window.windowsUpdateBenchmarkInspection", "cancel_package", packageBudgetMs);
+  }
+  console.log(JSON.stringify({ version, devices, inventorySamplesMs, searchBudgetMs, search, packageBudgetMs, packageInspection }));
 }
 
 function privateProcessBytes(pid) {
@@ -1572,6 +1677,7 @@ try {
   if (profileRoot) await testProfileMigration();
   else if (performanceOnly) await benchmarkInventory();
   else if (queuePerformance) await benchmarkQueue();
+  else if (windowsUpdatePerformance) await benchmarkWindowsUpdate();
   else await testWebview();
 } finally {
   for (const socket of sockets) socket.close();
