@@ -142,6 +142,9 @@ h3 { font-size: 15px; }
 .recent-change-list .detail-item { overflow-wrap: anywhere; }
 .offline-package-flow summary { width: fit-content; color: var(--muted); font-weight: 600; cursor: pointer; }
 .offline-package-flow ol { margin: 4px 0 0; padding-inline-start: 22px; }
+.offline-set-content { display: grid; gap: 6px; margin-block-start: 6px; }
+#offline-set-list { margin: 0; padding-inline-start: 22px; max-block-size: 4.5rem; overflow: auto; overflow-wrap: anywhere; }
+#offline-set-package { min-inline-size: 0; max-inline-size: 100%; }
 #device-history-view { flex: 1; }
 :is(#device-history, #missing-device-history) [aria-current="true"] { border-inline-start: 2px solid var(--accent); padding-inline-start: 8px; }
 #update-status { overflow-wrap: anywhere; }

@@ -45,6 +45,7 @@ let pendingPackage = null;
 let nextPackageRequestId = 0;
 let activePackageRequestId = null;
 let packageRetry = null;
+let stagedOfflineDrivers = [];
 const packageCancelled = "Проверка пакета отменена.";
 const packageFinishing = "Завершается предыдущая проверка пакета. Повторите попытку.";
 const packageStale = "Результат проверки пакета изменился. Проверьте пакет повторно.";
@@ -2359,13 +2360,20 @@ const packageResults = resultList("package", driver => ({
 
 function appendBundleExport(parent, report, driver) {
   const section = detailGroup(parent, "Перенос пакета");
+  const actions = element("div", "tools");
   const button = element("button", "button", "Сохранить ZIP для другого ПК");
   button.type = "button";
   button.dataset.bundleAction = "";
   button.disabled = busy;
   const status = element("p", "status");
   status.setAttribute("role", "status");
-  section.append(button, status);
+  const add = element("button", "button", "Добавить в офлайн-набор");
+  add.id = "stage-offline-driver";
+  add.type = "button";
+  add.setAttribute("aria-controls", "offline-set-list");
+  add.setAttribute("aria-disabled", String(busy));
+  actions.append(button, add);
+  section.append(actions, status);
   button.addEventListener("click", () => operation(async () => {
     setBackupStatus(status, "Подготовка ZIP…", "busy");
     const saved = await invoke("export_driver_bundle", {
@@ -2378,6 +2386,69 @@ function appendBundleExport(parent, report, driver) {
     if (handleStalePackage(error, report.inspectionId)) return;
     setBackupStatus(status, parts(" ", "Не удалось сохранить ZIP.", errorDetails(error)), "error");
   }));
+  add.addEventListener("click", () => operation(async () => {
+    setBackupStatus(status, "Добавление драйвера…", "busy");
+    renderStagedOfflineDrivers(await invoke("stage_offline_driver", {
+      inspectionId: report.inspectionId,
+      infPath: driver.infPath
+    }));
+    setBackupStatus(status, `Драйвер в офлайн-наборе. Добавлено: ${numberFormat.format(stagedOfflineDrivers.length)}.`, "ok");
+  }, error => {
+    if (handleStalePackage(error, report.inspectionId)) return;
+    setBackupStatus(status, parts(" ", "Не удалось добавить драйвер в набор.", errorDetails(error)), "error");
+  }));
+}
+
+function renderStagedOfflineDrivers(drivers) {
+  stagedOfflineDrivers = drivers;
+  const list = byId("offline-set-list");
+  list.replaceChildren(...drivers.map(name => element("li", "label", name)));
+  list.hidden = !drivers.length;
+  byId("offline-set-count").textContent = drivers.length ? ` (${numberFormat.format(drivers.length)})` : "";
+  byId("offline-set-hint").hidden = drivers.length >= 2;
+}
+
+async function openOfflineSet() {
+  const open = byId("open-offline-set");
+  const select = byId("offline-set-package");
+  let opened = false;
+  await operation(async () => {
+    const status = byId("offline-set-status");
+    const previousText = status.textContent;
+    const previousTone = status.dataset.tone;
+    setStatus("offline-set-status", "Открытие офлайн-набора…", "busy");
+    const names = await invoke("open_offline_set");
+    if (names == null) {
+      setStatus("offline-set-status", previousText, previousTone);
+      return;
+    }
+    if (packageSource?.offlineIndex != null || packageRetry?.offlineIndex != null) clearPackagePreview();
+    const prompt = element("option", "", "Выберите пакет");
+    prompt.value = "";
+    const repeatedNames = new Set(names.filter((name, index) => names.indexOf(name) !== index));
+    select.replaceChildren(prompt, ...names.map((name, index) => {
+      const option = element("option", "", repeatedNames.has(name) ? `${name} (пакет ${index + 1})` : name);
+      option.value = String(index);
+      return option;
+    }));
+    opened = names.length > 0;
+    byId("offline-set-picker").hidden = !opened;
+    setStatus("offline-set-status", opened ? "Набор открыт. Выберите пакет для проверки." : "В наборе нет пакетов.",
+      opened ? "ok" : "warning");
+  }, error => setStatus("offline-set-status",
+    parts(" ", "Не удалось открыть офлайн-набор.", errorDetails(error)), "error"));
+  if (opened && document.activeElement === open) select.focus();
+}
+
+function updateOfflineSetActions() {
+  byId("export-offline-set").disabled = stagedOfflineDrivers.length < 2;
+  byId("clear-offline-set").disabled = !stagedOfflineDrivers.length;
+  const select = byId("offline-set-package");
+  select.disabled = busy;
+  byId("inspect-offline-package").disabled = !inventory || select.value === "";
+  for (const id of ["open-offline-set", "export-offline-set", "clear-offline-set", "inspect-offline-package", "stage-offline-driver"]) {
+    byId(id)?.setAttribute("aria-disabled", String(busy));
+  }
 }
 
 function updatePlanActions() {
@@ -2421,6 +2492,7 @@ function updateActions() {
   for (const button of byId("package-details").querySelectorAll("[data-bundle-action]")) {
     button.disabled = busy;
   }
+  updateOfflineSetActions();
   updatePlanActions();
 }
 
@@ -2675,7 +2747,7 @@ function setPackageRetry(request) {
   byId("retry-package").hidden = !request;
 }
 
-async function inspectPackageWithProgress(url, update, statusId) {
+async function inspectPackageWithProgress(url, update, statusId, offlineIndex) {
   const requestId = ++nextPackageRequestId;
   activePackageRequestId = requestId;
   try {
@@ -2686,7 +2758,7 @@ async function inspectPackageWithProgress(url, update, statusId) {
     onProgress.onmessage = payload => {
       if (requestId === activePackageRequestId && payload.requestId === requestId) renderPackageProgress(payload);
     };
-    return await invoke("inspect_package", { url, update, requestId, onProgress });
+    return await invoke("inspect_package", { url, update, requestId, onProgress, offlineIndex });
   } finally {
     clearPackageProgress();
   }
@@ -2726,18 +2798,20 @@ function clearPackageProgress() {
   progress.removeAttribute("max");
 }
 
-async function inspectPackage(url, update, queueItem = null) {
+async function inspectPackage(url, update, queueItem = null, offlineIndex) {
   if (!inventory || busy) return;
-  const request = { url, update, started: false, cancelRequested: false };
+  const request = { url, update, offlineIndex, started: false, cancelRequested: false };
+  const offline = offlineIndex != null;
   const cancel = byId("cancel-package");
   const retry = byId("retry-package");
   const fromRetry = document.activeElement === retry;
-  if (fromRetry) byId("packages-tab").focus();
+  const fromOfflinePicker = offline && document.activeElement === byId("inspect-offline-package");
+  if (fromRetry || fromOfflinePicker) byId("packages-tab").focus();
   let restoreFocus = false;
   await operation(async () => {
-    if (queueItem) {
+    if (queueItem || offline) {
       clearPackagePreview("Ожидание проверки пакета");
-      byId("return-to-queue").hidden = false;
+      byId("return-to-queue").hidden = !queueItem;
     }
     pendingPackage = request;
     const status = byId("package-status");
@@ -2747,9 +2821,9 @@ async function inspectPackage(url, update, queueItem = null) {
     setPackageRetry(null);
     try {
       setStatus("package-status", url || update
-        ? "Подготовка загрузки…" : "Выберите файл в открывшемся окне…", "busy");
+        ? "Подготовка загрузки…" : offline ? "Проверка пакета из офлайн-набора…" : "Выберите файл в открывшемся окне…", "busy");
       if (!(await packageStartListener)) startPackageInspection(request);
-      const result = await inspectPackageWithProgress(url, update, "package-status");
+      const result = await inspectPackageWithProgress(url, update, "package-status", offlineIndex);
       if (!result) {
         if (request.cancelRequested) throw packageCancelled;
         setStatus("package-status", previousText, previousTone);
@@ -2757,7 +2831,7 @@ async function inspectPackage(url, update, queueItem = null) {
         return;
       }
       packageReport = result;
-      packageSource = url || update ? { url, update, queueItem } : null;
+      packageSource = url || update || offline ? { url, update, queueItem, offlineIndex } : null;
       preparedQueueItem = queueItem;
       byId("return-to-queue").hidden = !queueItem;
       const drivers = result.drivers ?? [];
@@ -2771,7 +2845,8 @@ async function inspectPackage(url, update, queueItem = null) {
         warning ? "warning" : "ok");
     } finally {
       pendingPackage = null;
-      restoreFocus = document.activeElement === cancel || (fromRetry && document.activeElement === byId("packages-tab"));
+      restoreFocus = document.activeElement === cancel ||
+        ((fromRetry || fromOfflinePicker) && document.activeElement === byId("packages-tab"));
       cancel.hidden = true;
     }
   }, error => {
@@ -2780,13 +2855,15 @@ async function inspectPackage(url, update, queueItem = null) {
       setStatus("package-status", detail === packageFinishing ? detail
         : queueItem ? `Подготовка пакета для «${queueItem.device}» отменена.` : detail,
         detail === packageFinishing ? "warning" : "");
-      if (update) setPackageRetry({ url, update, queueItem });
+      if (update || offline) setPackageRetry({ url, update, queueItem, offlineIndex });
     } else {
       setStatus("package-status", parts(" ", "Не удалось проверить пакет.", detail), "error");
+      if (offline) setPackageRetry({ url, update, queueItem, offlineIndex });
     }
   });
   if (restoreFocus && !byId("packages").hidden) {
-    const target = !retry.hidden ? retry : byId(url ? "download-package" : update ? "packages-tab" : "open-package");
+    const target = !retry.hidden ? retry : byId(offline ? "inspect-offline-package"
+      : url ? "download-package" : update ? "packages-tab" : "open-package");
     target.focus();
   }
 }
@@ -2946,9 +3023,31 @@ byId("open-device-profile").addEventListener("click", () => operation(
 ));
 byId("cancel-search").addEventListener("click", cancelSearch);
 byId("open-package").addEventListener("click", () => inspectPackage(null));
+byId("open-offline-set").addEventListener("click", openOfflineSet);
+byId("offline-set-package").addEventListener("change", () => {
+  if (packageSource?.offlineIndex != null || packageRetry?.offlineIndex != null) clearPackagePreview();
+  updateOfflineSetActions();
+});
+byId("inspect-offline-package").addEventListener("click", () => {
+  const index = byId("offline-set-package").value;
+  if (index !== "") inspectPackage(undefined, undefined, null, Number(index));
+});
+byId("clear-offline-set").addEventListener("click", () => operation(async () => {
+  await invoke("clear_offline_set");
+  if (document.activeElement === byId("clear-offline-set")) byId("open-offline-set").focus();
+  renderStagedOfflineDrivers([]);
+  setStatus("offline-set-status", "Список добавленных драйверов очищен.", "ok");
+}, error => setStatus("offline-set-status",
+  parts(" ", "Не удалось очистить список.", errorDetails(error)), "error")));
+byId("export-offline-set").addEventListener("click", () => operation(async () => {
+  const saved = await invoke("export_offline_set");
+  setStatus("offline-set-status", saved ? "Набор сохранён. На другом ПК выберите «Открыть набор»." : "Сохранение отменено.",
+    saved ? "ok" : "");
+}, error => setStatus("offline-set-status",
+  parts(" ", "Не удалось сохранить офлайн-набор.", errorDetails(error)), "error")));
 byId("cancel-package").addEventListener("click", cancelPackage);
 byId("retry-package").addEventListener("click", () => {
-  if (packageRetry) inspectPackage(packageRetry.url, packageRetry.update, packageRetry.queueItem);
+  if (packageRetry) inspectPackage(packageRetry.url, packageRetry.update, packageRetry.queueItem, packageRetry.offlineIndex);
 });
 byId("package-form").addEventListener("submit", event => {
   event.preventDefault();

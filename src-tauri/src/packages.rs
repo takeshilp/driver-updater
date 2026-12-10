@@ -1,6 +1,7 @@
 mod archive;
 mod bundle;
 mod download;
+pub(crate) mod offline;
 pub(crate) use download::resource_key as package_resource_key;
 mod inf;
 
@@ -37,6 +38,14 @@ pub struct PackageReport {
 }
 
 impl PackageReport {
+    pub(crate) fn require_portable_bundle(&self) -> Result<(), String> {
+        let manifest = self.staging.path().join("files").join(bundle::MANIFEST);
+        if !checked_metadata(&manifest)?.is_some_and(|metadata| metadata.is_file()) {
+            return Err("Пакет в наборе не содержит манифест переносимого драйвера.".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn export_driver(
         &self,
         driver: &DriverReport,

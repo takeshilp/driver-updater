@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-const MANIFEST: &str = ".driver-updater-bundle.json";
+pub(super) const MANIFEST: &str = ".driver-updater-bundle.json";
 const PAYLOAD: &str = "driver";
 const MANIFEST_LIMIT: u64 = 8 * 1024 * 1024;
 

@@ -1217,6 +1217,53 @@ async function testWebview() {
     requests: [packageDetails, packageDetails], localRequests: 2, forbiddenCalls: []
   });
   await first.evaluate(`(() => {
+    const core = window.__TAURI__.core;
+    const staged = [];
+    const calls = [];
+    let opened = false;
+    window.__TAURI__.core = { ...core, Channel: window.PackageTestChannel, invoke: async (name, args) => {
+      calls.push(name);
+      if (name === "inspect_package") {
+        if (opened && args.offlineIndex !== 1) throw Error("Wrong member selected");
+        const infPath = opened ? "second.inf" : staged.length ? "second.inf" : "first.inf";
+        return { name: infPath, sha256: "fixture", inspectionId: infPath, drivers: [
+          { infPath, filesVerified: true, issues: [], candidates: [] }
+        ] };
+      }
+      if (name === "stage_offline_driver") {
+        if (args.inspectionId !== args.infPath) throw Error("Wrong inspection ID");
+        staged.push(args.infPath); return [...staged];
+      }
+      if (name === "export_offline_set") return staged.length === 2;
+      if (name === "open_offline_set") { opened = true; return staged; }
+      throw Error("Unexpected offline IPC " + name);
+    } };
+    window.finishOfflineFixture = () => { window.__TAURI__.core = core; clearPackagePreview(); return calls; };
+    byId("offline-set").open = true;
+  })()`);
+  for (const [index, name] of ["first.inf", "second.inf"].entries()) {
+    await first.evaluate('byId("open-package").click()');
+    await until("Verified offline driver missing", () => first.evaluate(`!busy &&
+      packageReport?.inspectionId === ${JSON.stringify(name)} && Boolean(byId("stage-offline-driver"))`));
+    await first.evaluate('byId("stage-offline-driver").click()');
+    await until("Offline driver was not staged", () => first.evaluate(`!busy &&
+      byId("offline-set-list").children.length === ${index + 1}`));
+  }
+  await first.evaluate('byId("export-offline-set").click()');
+  await until("Export did not finish", () => first.evaluate('!busy'));
+  await first.evaluate('byId("open-offline-set").click()');
+  await until("Offline set could not be opened", () => first.evaluate('!busy && byId("offline-set-package").options.length === 3'));
+  await first.evaluate(`byId("offline-set-package").value = "1";
+    byId("offline-set-package").dispatchEvent(new Event("change"));
+    byId("inspect-offline-package").click();`);
+  await until("Selected offline member did not finish inspection", () => first.evaluate(
+    '!busy && packageSource?.offlineIndex === 1 && packageReport?.inspectionId === "second.inf"'));
+  assert.deepEqual(await first.evaluate("window.finishOfflineFixture()"), [
+    "inspect_package", "stage_offline_driver", "inspect_package", "stage_offline_driver",
+    "export_offline_set", "open_offline_set", "inspect_package"
+  ]);
+
+  await first.evaluate(`(() => {
     const device = devices.find(item => item.isPresent && item.driverInfPath && item.driverVersion);
     const recoveryInventory = inventory;
     const backup = {

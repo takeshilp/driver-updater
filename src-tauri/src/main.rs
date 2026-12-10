@@ -10,7 +10,7 @@ mod updates;
 
 use std::{
     num::NonZeroU64,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,7 +24,32 @@ struct AppState {
     portable_root: Option<PathBuf>,
     update_cancel: Mutex<Option<ActiveSearch>>,
     package_cancel: Mutex<Option<ActivePackage>>,
+    staged_offline_set: Arc<Mutex<Option<OfflineSet>>>,
+    opened_offline_set: Arc<Mutex<Option<OfflineSet>>>,
     change_in_progress: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct OfflineSet {
+    directory: Arc<tempfile::TempDir>,
+    entries: Vec<(String, PathBuf)>,
+}
+
+impl OfflineSet {
+    fn new(prefix: &str) -> AppResult<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir()
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            directory: Arc::new(directory),
+            entries: Vec::new(),
+        })
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.entries.iter().map(|(name, _)| name.clone()).collect()
+    }
 }
 
 type SearchResult = AppResult<Arc<updates::WindowsUpdateResult>>;
@@ -583,10 +608,16 @@ async fn inspect_package(
     on_progress: tauri::ipc::Channel<PackageProgress>,
     url: Option<String>,
     update: Option<UpdateDownload>,
+    offline_index: Option<usize>,
 ) -> PackageResult {
+    if (update.is_some() && url.is_some())
+        || (offline_index.is_some() && (update.is_some() || url.is_some()))
+    {
+        return Err("Выберите один источник пакета.".into());
+    }
     let token = Arc::new(AtomicBool::new(false));
     let (result, mut receive) = tauri::async_runtime::channel(1);
-    let (snapshot, linked) = {
+    let (snapshot, linked, offline) = {
         let mut active = state
             .package_cancel
             .lock()
@@ -600,10 +631,7 @@ async fn inspect_package(
             .clone()
             .ok_or("Сначала просканируйте устройства.")?;
         let linked = update
-            .map(|selection| {
-                if url.is_some() {
-                    return Err("Выберите один источник пакета.".to_owned());
-                }
+            .map(|selection| -> AppResult<_> {
                 let candidate = find_update(&view, &selection.key)?;
                 let package = candidate
                     .packages
@@ -619,17 +647,32 @@ async fn inspect_package(
                 Ok((package.url.clone(), targets, selection.key))
             })
             .transpose()?;
+        let offline = offline_index
+            .map(|index| -> AppResult<_> {
+                let opened = state
+                    .opened_offline_set
+                    .lock()
+                    .map_err(|error| error.to_string())?;
+                let set = opened.as_ref().ok_or("Сначала откройте офлайн-набор.")?;
+                let (_, path) = set
+                    .entries
+                    .get(index)
+                    .ok_or("Файл офлайн-набора недоступен. Выберите его повторно.")?;
+                Ok((path.clone(), set.directory.clone()))
+            })
+            .transpose()?;
         *active = Some(ActivePackage {
             token: token.clone(),
             result,
         });
-        (snapshot, linked)
+        (snapshot, linked, offline)
     };
     let work = state.work.join("packages");
     if linked.is_some() || url.is_some() {
         let _ = app.emit("package-inspection-started", ());
     }
     let checked_snapshot = snapshot.clone();
+    let checked_offline = offline.as_ref().map(|(_, directory)| directory.clone());
     let worker_app = app.clone();
     let worker = blocking(move || {
         if token.load(Ordering::Acquire) {
@@ -681,10 +724,14 @@ async fn inspect_package(
             .map(Some);
         }
 
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Пакеты драйверов", &["inf", "zip", "cab"])
-            .pick_file()
-        else {
+        let path = if let Some((path, _)) = &offline {
+            Some(path.clone())
+        } else {
+            rfd::FileDialog::new()
+                .add_filter("Пакеты драйверов", &["inf", "zip", "cab"])
+                .pick_file()
+        };
+        let Some(path) = path else {
             return Ok(None);
         };
         if token.load(Ordering::Acquire) {
@@ -692,7 +739,11 @@ async fn inspect_package(
         }
         let _ = worker_app.emit("package-inspection-started", ());
         progress(packages::InspectionProgress::CHECKING);
-        packages::inspect_cancellable(&path, &work, &snapshot, &token).map(Some)
+        let package = packages::inspect_cancellable(&path, &work, &snapshot, &token)?;
+        if offline.is_some() {
+            package.require_portable_bundle()?;
+        }
+        Ok(Some(package))
     });
     tauri::async_runtime::spawn(async move {
         let result = worker.await;
@@ -727,8 +778,24 @@ async fn inspect_package(
                 {
                     return Err("Список устройств изменился. Проверьте пакет повторно.".into());
                 }
+                let opened = if let Some(directory) = &checked_offline {
+                    let opened = state
+                        .opened_offline_set
+                        .lock()
+                        .map_err(|error| error.to_string())?;
+                    if !opened
+                        .as_ref()
+                        .is_some_and(|set| Arc::ptr_eq(&set.directory, directory))
+                    {
+                        return Err("Офлайн-набор изменился. Выберите пакет повторно.".into());
+                    }
+                    Some(opened)
+                } else {
+                    None
+                };
                 let package = Arc::new(package);
                 view.package = Some(package.clone());
+                drop(opened);
                 Ok(Some(package))
             });
             let _ = active.take().unwrap().result.try_send(result);
@@ -781,6 +848,18 @@ mod update_download_tests {
     }
 }
 
+fn exportable_driver<'a>(
+    package: &'a packages::PackageReport,
+    inf_path: &str,
+) -> AppResult<&'a packages::DriverReport> {
+    package
+        .drivers
+        .iter()
+        .find(|driver| driver.inf_path == inf_path)
+        .filter(|driver| driver.files_verified && driver.issues.is_empty())
+        .ok_or_else(|| "Выберите полностью проверенный INF.".into())
+}
+
 #[tauri::command]
 async fn export_driver_bundle(
     state: State<'_, AppState>,
@@ -793,12 +872,7 @@ async fn export_driver_bundle(
         .map_err(|error| error.to_string())?
         .inspected_package(&inspection_id)?;
     blocking(move || {
-        let driver = package
-            .drivers
-            .iter()
-            .find(|driver| driver.inf_path == inf_path)
-            .filter(|driver| driver.files_verified && driver.issues.is_empty())
-            .ok_or("Выберите полностью проверенный INF.")?;
+        let driver = exportable_driver(&package, &inf_path)?;
         let Some(destination) = rfd::FileDialog::new()
             .add_filter("Переносимый пакет ZIP", &["zip"])
             .set_file_name("driver-package.zip")
@@ -811,6 +885,124 @@ async fn export_driver_bundle(
             .require_current_inspection(&package)?;
         package.export_driver(driver, &destination)?;
         Ok(true)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn stage_offline_driver(
+    state: State<'_, AppState>,
+    inspection_id: String,
+    inf_path: String,
+) -> AppResult<Vec<String>> {
+    let view = state.view.clone();
+    let package = view
+        .lock()
+        .map_err(|error| error.to_string())?
+        .inspected_package(&inspection_id)?;
+    let staged = state.staged_offline_set.clone();
+    blocking(move || {
+        let driver = exportable_driver(&package, &inf_path)?;
+        let name = Path::new(&driver.inf_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("Некорректное имя INF.")?
+            .to_owned();
+        let mut staged = staged.lock().map_err(|error| error.to_string())?;
+        if staged.is_none() {
+            *staged = Some(OfflineSet::new("offline-stage-")?);
+        }
+        let set = staged.as_mut().unwrap();
+        if set.entries.len() >= packages::offline::MAX_ENTRIES {
+            return Err(format!(
+                "Офлайн-набор вмещает до {} пакетов.",
+                packages::offline::MAX_ENTRIES
+            ));
+        }
+        view.lock()
+            .map_err(|error| error.to_string())?
+            .require_current_inspection(&package)?;
+        let destination = tempfile::Builder::new()
+            .suffix(".zip")
+            .tempfile_in(set.directory.path())
+            .map_err(|error| error.to_string())?
+            .into_temp_path();
+        package.export_driver(driver, &destination)?;
+        let total_size = set
+            .entries
+            .iter()
+            .map(|(_, path)| path.as_path())
+            .chain(std::iter::once(destination.as_ref()))
+            .try_fold(0_u64, |total, path| {
+                path.metadata().map(|metadata| total + metadata.len())
+            })
+            .map_err(|error| error.to_string())?;
+        if total_size > packages::offline::MAX_TOTAL {
+            return Err("Общий размер пакетов в офлайн-наборе превышает 2 ГиБ.".into());
+        }
+        let view = view.lock().map_err(|error| error.to_string())?;
+        view.require_current_inspection(&package)?;
+        let path = destination.keep().map_err(|error| error.to_string())?;
+        set.entries.push((name, path));
+        Ok(set.names())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn clear_offline_set(state: State<'_, AppState>) -> AppResult<()> {
+    let staged = state.staged_offline_set.clone();
+    blocking(move || {
+        let previous = staged.lock().map_err(|error| error.to_string())?.take();
+        drop(previous);
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_offline_set(state: State<'_, AppState>) -> AppResult<bool> {
+    let staged = state.staged_offline_set.clone();
+    blocking(move || {
+        let set = staged
+            .lock()
+            .map_err(|error| error.to_string())?
+            .as_ref()
+            .filter(|set| set.entries.len() >= packages::offline::MIN_ENTRIES)
+            .cloned()
+            .ok_or("Добавьте не менее двух проверенных драйверов в офлайн-набор.")?;
+        let Some(destination) = rfd::FileDialog::new()
+            .add_filter("Офлайн-набор драйверов ZIP", &["zip"])
+            .set_file_name("driver-offline-set.zip")
+            .save_file()
+        else {
+            return Ok(false);
+        };
+        packages::offline::write(&destination, &set.entries)?;
+        Ok(true)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn open_offline_set(state: State<'_, AppState>) -> AppResult<Option<Vec<String>>> {
+    let opened = state.opened_offline_set.clone();
+    blocking(move || {
+        let Some(source) = rfd::FileDialog::new()
+            .add_filter("Офлайн-набор драйверов ZIP", &["zip"])
+            .pick_file()
+        else {
+            return Ok(None);
+        };
+        let mut set = OfflineSet::new("offline-import-")?;
+        set.entries = packages::offline::read(&source, set.directory.path())?;
+        let names = set.names();
+        let previous = opened
+            .lock()
+            .map_err(|error| error.to_string())?
+            .replace(set);
+        drop(previous);
+        Ok(Some(names))
     })
     .await
 }
@@ -1316,6 +1508,8 @@ fn main() {
                 portable_root: update_root.clone(),
                 update_cancel: Mutex::new(None),
                 package_cancel: Mutex::new(None),
+                staged_offline_set: Arc::new(Mutex::new(None)),
+                opened_offline_set: Arc::new(Mutex::new(None)),
                 change_in_progress,
             });
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
@@ -1353,6 +1547,10 @@ fn main() {
             clear_update_rule,
             inspect_package,
             export_driver_bundle,
+            stage_offline_driver,
+            clear_offline_set,
+            export_offline_set,
+            open_offline_set,
             cancel_package,
             preview_installation,
             begin_queue_plan,

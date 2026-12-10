@@ -153,6 +153,24 @@
           <li>Перенесите ZIP и откройте его кнопкой «Открыть INF, ZIP или CAB». Проверку, план установки и подготовку к откату можно выполнить без поиска в Windows Update.</li>
         </ol>
       </details>
+      <details id="offline-set" class="offline-package-flow">
+        <summary>Офлайн-набор драйверов<span id="offline-set-count"></span></summary>
+        <div class="offline-set-content">
+          <p id="offline-set-hint" class="hint">Добавьте в отчёте о проверке как минимум два INF, чтобы сохранить набор.</p>
+          <ul id="offline-set-list" aria-label="Добавленные драйверы" tabindex="0" hidden></ul>
+          <div class="tools">
+            <button id="export-offline-set" class="button" type="button" aria-describedby="offline-set-hint" disabled>Сохранить набор…</button>
+            <button id="clear-offline-set" class="button" type="button" disabled>Очистить список</button>
+            <button id="open-offline-set" class="button" type="button" aria-controls="offline-set-picker">Открыть набор…</button>
+          </div>
+          <div id="offline-set-picker" class="tools" hidden>
+            <label for="offline-set-package" class="label">Пакет из открытого набора</label>
+            <select id="offline-set-package" class="plan-device"></select>
+            <button id="inspect-offline-package" class="button" type="button" disabled>Проверить выбранный пакет</button>
+          </div>
+          <p id="offline-set-status" class="status" role="status"></p>
+        </div>
+      </details>
       <div class="tools">
         <p id="package-status" class="status" role="status">Ожидание списка устройств…</p>
         <button id="cancel-package" class="button" type="button" hidden>Отменить подготовку</button>
