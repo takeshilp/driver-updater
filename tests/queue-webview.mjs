@@ -1221,6 +1221,7 @@ async function testWebview() {
     const staged = [];
     const calls = [];
     let opened = false;
+    let rejectRemoval = true;
     window.__TAURI__.core = { ...core, Channel: window.PackageTestChannel, invoke: async (name, args) => {
       calls.push(name);
       if (name === "inspect_package") {
@@ -1234,8 +1235,17 @@ async function testWebview() {
         if (args.inspectionId !== args.infPath) throw Error("Wrong inspection ID");
         staged.push(args.infPath); return [...staged];
       }
+      if (name === "remove_offline_driver") {
+        if (args.index !== 1 || staged[args.index] !== "second.inf") throw Error("Wrong package removed");
+        if (rejectRemoval) {
+          rejectRemoval = false;
+          throw Error("Fixture removal failed");
+        }
+        staged.splice(args.index, 1);
+        return [...staged];
+      }
       if (name === "export_offline_set") return staged.length === 2;
-      if (name === "open_offline_set") { opened = true; return staged; }
+      if (name === "open_offline_set") { opened = true; return [...staged]; }
       throw Error("Unexpected offline IPC " + name);
     } };
     window.finishOfflineFixture = () => { window.__TAURI__.core = core; clearPackagePreview(); return calls; };
@@ -1258,9 +1268,37 @@ async function testWebview() {
     byId("inspect-offline-package").click();`);
   await until("Selected offline member did not finish inspection", () => first.evaluate(
     '!busy && packageSource?.offlineIndex === 1 && packageReport?.inspectionId === "second.inf"'));
+  const removeOfflineWithEnter = async () => {
+    const key = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 };
+    await first.command("Input.dispatchKeyEvent", { type: "keyDown", ...key, text: "\r", unmodifiedText: "\r" });
+    await first.command("Input.dispatchKeyEvent", { type: "keyUp", ...key });
+  };
+  await first.evaluate('byId("offline-set-list").lastElementChild.querySelector("button").focus()');
+  await removeOfflineWithEnter();
+  await until("Failed removal did not report an error", () => first.evaluate(`!busy &&
+    byId("offline-set-status").textContent.includes("Fixture removal failed")`));
+  assert.equal(await first.evaluate(`byId("offline-set-list").children.length === 2 &&
+    byId("offline-set-list").lastElementChild.contains(document.activeElement) &&
+    !byId("export-offline-set").disabled`), true);
+  await removeOfflineWithEnter();
+  await until("Offline driver was not removed", () => first.evaluate(`!busy &&
+    byId("offline-set-list").children.length === 1`));
+  assert.equal(await first.evaluate(`byId("offline-set-list").firstElementChild.querySelector("span").textContent === "first.inf" &&
+    byId("offline-set-list").firstElementChild.contains(document.activeElement) &&
+    byId("export-offline-set").disabled && !byId("offline-set-hint").hidden &&
+    byId("offline-set-package").value === "1" && byId("offline-set-package").options.length === 3 &&
+    packageReport?.inspectionId === "second.inf"`), true);
+  await first.evaluate('byId("stage-offline-driver").click()');
+  await until("Removed offline driver could not be staged again", () => first.evaluate(`!busy &&
+    byId("offline-set-list").lastElementChild.querySelector("span").textContent === "second.inf" &&
+    !byId("export-offline-set").disabled`));
+  await first.evaluate('byId("export-offline-set").click()');
+  await until("Refilled offline set did not export", () => first.evaluate(`!busy &&
+    byId("offline-set-status").textContent.includes("Набор сохранён")`));
   assert.deepEqual(await first.evaluate("window.finishOfflineFixture()"), [
     "inspect_package", "stage_offline_driver", "inspect_package", "stage_offline_driver",
-    "export_offline_set", "open_offline_set", "inspect_package"
+    "export_offline_set", "open_offline_set", "inspect_package", "remove_offline_driver",
+    "remove_offline_driver", "stage_offline_driver", "export_offline_set"
   ]);
 
   await first.evaluate(`(() => {

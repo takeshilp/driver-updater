@@ -2402,10 +2402,29 @@ function appendBundleExport(parent, report, driver) {
 function renderStagedOfflineDrivers(drivers) {
   stagedOfflineDrivers = drivers;
   const list = byId("offline-set-list");
-  list.replaceChildren(...drivers.map(name => element("li", "label", name)));
+  const active = document.activeElement;
+  const focusedIndex = list.contains(active) ? active.dataset.offlineRemove : undefined;
+  list.replaceChildren(...drivers.map((name, index) => {
+    const row = element("li", "label");
+    const remove = element("button", "button", "Убрать");
+    remove.type = "button";
+    remove.dataset.offlineRemove = String(index);
+    remove.setAttribute("aria-label", `Убрать ${name} из офлайн-набора`);
+    remove.addEventListener("click", () => operation(async () => {
+      renderStagedOfflineDrivers(await invoke("remove_offline_driver", { index }));
+      setStatus("offline-set-status", `Драйвер ${name} убран из списка.`, "ok");
+    }, error => setStatus("offline-set-status",
+      parts(" ", "Не удалось убрать драйвер из списка.", errorDetails(error)), "error")));
+    row.append(element("span", "", name), remove);
+    return row;
+  }));
   list.hidden = !drivers.length;
   byId("offline-set-count").textContent = drivers.length ? ` (${numberFormat.format(drivers.length)})` : "";
   byId("offline-set-hint").hidden = drivers.length >= 2;
+  if (focusedIndex !== undefined) {
+    const adjacent = list.children[Math.min(Number(focusedIndex), drivers.length - 1)];
+    (adjacent?.querySelector("button") ?? byId("open-offline-set")).focus();
+  }
 }
 
 async function openOfflineSet() {
@@ -2448,6 +2467,9 @@ function updateOfflineSetActions() {
   byId("inspect-offline-package").disabled = !inventory || select.value === "";
   for (const id of ["open-offline-set", "export-offline-set", "clear-offline-set", "inspect-offline-package", "stage-offline-driver"]) {
     byId(id)?.setAttribute("aria-disabled", String(busy));
+  }
+  for (const button of byId("offline-set-list").querySelectorAll("[data-offline-remove]")) {
+    button.setAttribute("aria-disabled", String(busy));
   }
 }
 

@@ -950,6 +950,26 @@ async fn stage_offline_driver(
 }
 
 #[tauri::command]
+async fn remove_offline_driver(state: State<'_, AppState>, index: usize) -> AppResult<Vec<String>> {
+    let staged = state.staged_offline_set.clone();
+    blocking(move || {
+        let mut staged = staged.lock().map_err(|error| error.to_string())?;
+        let set = staged.as_mut().ok_or("Офлайн-набор пуст.")?;
+        let (_, path) = set
+            .entries
+            .get(index)
+            .ok_or("Пакет больше не входит в набор.")?;
+        if Arc::strong_count(&set.directory) != 1 {
+            return Err("Дождитесь завершения сохранения офлайн-набора.".into());
+        }
+        std::fs::remove_file(path).map_err(|error| error.to_string())?;
+        set.entries.remove(index);
+        Ok(set.names())
+    })
+    .await
+}
+
+#[tauri::command]
 async fn clear_offline_set(state: State<'_, AppState>) -> AppResult<()> {
     let staged = state.staged_offline_set.clone();
     blocking(move || {
@@ -1548,6 +1568,7 @@ fn main() {
             inspect_package,
             export_driver_bundle,
             stage_offline_driver,
+            remove_offline_driver,
             clear_offline_set,
             export_offline_set,
             open_offline_set,

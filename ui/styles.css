@@ -143,7 +143,10 @@ h3 { font-size: 15px; }
 .offline-package-flow summary { width: fit-content; color: var(--muted); font-weight: 600; cursor: pointer; }
 .offline-package-flow ol { margin: 4px 0 0; padding-inline-start: 22px; }
 .offline-set-content { display: grid; gap: 6px; margin-block-start: 6px; }
-#offline-set-list { margin: 0; padding-inline-start: 22px; max-block-size: 4.5rem; overflow: auto; overflow-wrap: anywhere; }
+#offline-set-list { margin: 0; padding: 4px; max-block-size: 4.5rem; overflow: auto; overflow-wrap: anywhere; }
+#offline-set-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+#offline-set-list li + li { margin-block-start: 4px; }
+#offline-set-list .button { min-height: 28px; padding: 3px 8px; }
 #offline-set-package { min-inline-size: 0; max-inline-size: 100%; }
 #device-history-view { flex: 1; }
 :is(#device-history, #missing-device-history) [aria-current="true"] { border-inline-start: 2px solid var(--accent); padding-inline-start: 8px; }

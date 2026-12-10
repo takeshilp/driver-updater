@@ -1,9 +1,9 @@
 use super::recovery::{PreparedBinding, RecoveryScratch, install_driver, select_driver, stage};
-use crate::inventory;
+use crate::{inventory, packages};
 use std::collections::BTreeMap;
 use std::io;
 use std::mem::{size_of, size_of_val};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::thread::sleep;
 use std::time::Duration;
@@ -181,8 +181,25 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     } else {
         Path::new(r"C:\BindingTest\update.cab")
     };
-    if candidate.is_file() {
-        exercise_oem_update(candidate, work.path(), &backup, &fixture.id, &original);
+    let original_bundle = candidate.is_file().then(|| {
+        let snapshot = inventory::scan().unwrap();
+        let report = packages::inspect(inf, &work.path().join("packages"), &snapshot).unwrap();
+        let [driver] = report.drivers.as_slice() else {
+            panic!("expected one driver in the original OEM fixture");
+        };
+        let bundle = work.path().join("original.zip");
+        report.export_driver(driver, &bundle).unwrap();
+        (driver.inf_path.clone(), bundle)
+    });
+    if let Some(original_bundle) = &original_bundle {
+        exercise_oem_update(
+            candidate,
+            original_bundle,
+            work.path(),
+            &backup,
+            &fixture.id,
+            &original,
+        );
     }
 
     fixture.install(INBOX);
@@ -263,7 +280,7 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
         restored.1,
         before.len()
     );
-    if candidate.is_file() {
+    if let Some(original_bundle) = &original_bundle {
         fixture.install(INBOX);
         let inbox = wait_for_binding(&fixture.id, INBOX);
         let checkpoint = super::backup_current(work.path(), &fixture.id, INBOX, &inbox.1).unwrap();
@@ -289,7 +306,14 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
         assert!(super::verify_backup(work.path(), checkpoint_dir, None, &fixture.id).is_err());
         std::fs::write(manifest, manifest_original).unwrap();
         std::fs::write(checksum, checksum_original).unwrap();
-        exercise_oem_update(candidate, work.path(), &checkpoint, &fixture.id, &inbox);
+        exercise_oem_update(
+            candidate,
+            original_bundle,
+            work.path(),
+            &checkpoint,
+            &fixture.id,
+            &inbox,
+        );
         println!("Windows inbox driver restored: {}@{}.", inbox.0, inbox.1);
     }
     drop(fixture);
@@ -298,6 +322,7 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
 
 fn exercise_oem_update(
     package: &Path,
+    original_bundle: &(String, PathBuf),
     work: &Path,
     backup: &super::DriverBackup,
     instance_id: &str,
@@ -305,7 +330,7 @@ fn exercise_oem_update(
 ) {
     use super::restore_process::{DriverRequest, RestoreOutcome, RestoreRequest, UpdateSource};
     let snapshot = inventory::scan().unwrap();
-    let report = crate::packages::inspect(package, &work.join("packages"), &snapshot).unwrap();
+    let report = packages::inspect(package, &work.join("packages"), &snapshot).unwrap();
     let driver = report
         .drivers
         .iter()
@@ -316,11 +341,32 @@ fn exercise_oem_update(
         })
         .unwrap();
     let expected_fingerprint = super::package_fingerprint(driver).unwrap();
-    let bundle = work.join("transfer.zip");
+    let update_name = Path::new(&driver.inf_path)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let transfer = tempfile::tempdir_in(work).unwrap();
+    let bundle = transfer.path().join("transfer.zip");
     report.export_driver(driver, &bundle).unwrap();
     drop(report);
 
-    let report = crate::packages::inspect(&bundle, &work.join("packages"), &snapshot).unwrap();
+    assert_ne!(original_bundle.0, update_name);
+    let archive = transfer.path().join("offline-set.zip");
+    let entries = [
+        original_bundle.clone(),
+        (update_name.clone(), bundle.clone()),
+    ];
+    packages::offline::write(&archive, &entries).unwrap();
+    let extracted = packages::offline::read(&archive, transfer.path()).unwrap();
+    let [(original_name, _), (selected_name, selected)] = extracted.as_slice() else {
+        panic!("expected two drivers in the imported offline set");
+    };
+    assert_eq!(original_name, &original_bundle.0);
+    assert_eq!(selected_name, &update_name);
+    let report = packages::inspect(selected, &work.join("packages"), &snapshot).unwrap();
+    report.require_portable_bundle().unwrap();
     let [driver] = report.drivers.as_slice() else {
         panic!("expected one driver in the imported bundle");
     };
@@ -334,7 +380,7 @@ fn exercise_oem_update(
     assert!(driver.files_verified && driver.issues.is_empty());
     let fingerprint = super::package_fingerprint(driver).unwrap();
     assert_eq!(fingerprint, expected_fingerprint);
-    println!("Verified offline ZIP transfer and exact device match.");
+    println!("Verified two-driver offline set and exact device match for {selected_name}.");
     if package
         .extension()
         .is_some_and(|extension| extension == "cab")
