@@ -32,7 +32,14 @@ struct AppState {
 #[derive(Clone)]
 struct OfflineSet {
     directory: Arc<tempfile::TempDir>,
-    entries: Vec<(String, PathBuf)>,
+    entries: Vec<OfflineDriver>,
+}
+
+#[derive(Clone)]
+struct OfflineDriver {
+    name: String,
+    path: PathBuf,
+    fingerprint: Option<String>,
 }
 
 impl OfflineSet {
@@ -48,8 +55,92 @@ impl OfflineSet {
     }
 
     fn names(&self) -> Vec<String> {
-        self.entries.iter().map(|(name, _)| name.clone()).collect()
+        self.entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect()
     }
+
+    fn fingerprint_for_staging(&self, driver: &packages::DriverReport) -> AppResult<String> {
+        // The portable bundle's only INF is included in the fingerprint.
+        let fingerprint = installation::package_fingerprint(driver)?;
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.fingerprint.as_deref() == Some(fingerprint.as_str()))
+        {
+            return Err("Этот драйвер уже добавлен в офлайн-набор.".into());
+        }
+        Ok(fingerprint)
+    }
+
+    fn remove(&mut self, index: usize) -> AppResult<Vec<String>> {
+        let entry = self
+            .entries
+            .get(index)
+            .ok_or("Пакет больше не входит в набор.")?;
+        if Arc::strong_count(&self.directory) != 1 {
+            return Err("Дождитесь завершения сохранения офлайн-набора.".into());
+        }
+        std::fs::remove_file(&entry.path).map_err(|error| error.to_string())?;
+        self.entries.remove(index);
+        Ok(self.names())
+    }
+}
+
+#[test]
+fn offline_set_rejects_reinspected_driver_until_removed() {
+    let report = |inf_path: &str, catalog_hash: &str| packages::DriverReport {
+        inf_path: inf_path.into(),
+        catalog_name: Some("fixture.cat".into()),
+        driver_version: None,
+        driver_provider: None,
+        class_guid: None,
+        files_verified: true,
+        verified_files: 1,
+        file_count: 1,
+        issues: Vec::new(),
+        files: vec![
+            packages::FileEvidence {
+                path: inf_path.rsplit('/').next().unwrap().into(),
+                sha256: "ab".repeat(32),
+            },
+            packages::FileEvidence {
+                path: "fixture.cat".into(),
+                sha256: catalog_hash.repeat(32),
+            },
+        ],
+        candidates: Vec::new(),
+    };
+    let driver = report("fixture.inf", "cd");
+    let mut reinspected = report("driver/fixture.inf", "CD");
+    reinspected.files.reverse();
+
+    let mut set = OfflineSet::new("offline-stage-test-").unwrap();
+    let fingerprint = set.fingerprint_for_staging(&driver).unwrap();
+    let path = set.directory.path().join("fixture.zip");
+    std::fs::write(&path, b"staged driver").unwrap();
+    set.entries.push(OfflineDriver {
+        name: "fixture.inf".into(),
+        path: path.clone(),
+        fingerprint: Some(fingerprint.clone()),
+    });
+
+    for duplicate in [&driver, &reinspected] {
+        assert_eq!(
+            set.fingerprint_for_staging(duplicate).unwrap_err(),
+            "Этот драйвер уже добавлен в офлайн-набор."
+        );
+    }
+    for distinct in [report("fixture.inf", "ef"), report("another.inf", "cd")] {
+        assert_ne!(set.fingerprint_for_staging(&distinct).unwrap(), fingerprint);
+    }
+    assert!(set.remove(0).unwrap().is_empty());
+    assert!(!path.exists());
+    assert_eq!(
+        set.fingerprint_for_staging(&reinspected).unwrap(),
+        fingerprint
+    );
 }
 
 type SearchResult = AppResult<Arc<updates::WindowsUpdateResult>>;
@@ -654,11 +745,11 @@ async fn inspect_package(
                     .lock()
                     .map_err(|error| error.to_string())?;
                 let set = opened.as_ref().ok_or("Сначала откройте офлайн-набор.")?;
-                let (_, path) = set
+                let entry = set
                     .entries
                     .get(index)
                     .ok_or("Файл офлайн-набора недоступен. Выберите его повторно.")?;
-                Ok((path.clone(), set.directory.clone()))
+                Ok((entry.path.clone(), set.directory.clone()))
             })
             .transpose()?;
         *active = Some(ActivePackage {
@@ -913,15 +1004,16 @@ async fn stage_offline_driver(
             *staged = Some(OfflineSet::new("offline-stage-")?);
         }
         let set = staged.as_mut().unwrap();
+        view.lock()
+            .map_err(|error| error.to_string())?
+            .require_current_inspection(&package)?;
+        let fingerprint = set.fingerprint_for_staging(driver)?;
         if set.entries.len() >= packages::offline::MAX_ENTRIES {
             return Err(format!(
                 "Офлайн-набор вмещает до {} пакетов.",
                 packages::offline::MAX_ENTRIES
             ));
         }
-        view.lock()
-            .map_err(|error| error.to_string())?
-            .require_current_inspection(&package)?;
         let destination = tempfile::Builder::new()
             .suffix(".zip")
             .tempfile_in(set.directory.path())
@@ -931,7 +1023,7 @@ async fn stage_offline_driver(
         let total_size = set
             .entries
             .iter()
-            .map(|(_, path)| path.as_path())
+            .map(|entry| entry.path.as_path())
             .chain(std::iter::once(destination.as_ref()))
             .try_fold(0_u64, |total, path| {
                 path.metadata().map(|metadata| total + metadata.len())
@@ -943,7 +1035,11 @@ async fn stage_offline_driver(
         let view = view.lock().map_err(|error| error.to_string())?;
         view.require_current_inspection(&package)?;
         let path = destination.keep().map_err(|error| error.to_string())?;
-        set.entries.push((name, path));
+        set.entries.push(OfflineDriver {
+            name,
+            path,
+            fingerprint: Some(fingerprint),
+        });
         Ok(set.names())
     })
     .await
@@ -955,16 +1051,7 @@ async fn remove_offline_driver(state: State<'_, AppState>, index: usize) -> AppR
     blocking(move || {
         let mut staged = staged.lock().map_err(|error| error.to_string())?;
         let set = staged.as_mut().ok_or("Офлайн-набор пуст.")?;
-        let (_, path) = set
-            .entries
-            .get(index)
-            .ok_or("Пакет больше не входит в набор.")?;
-        if Arc::strong_count(&set.directory) != 1 {
-            return Err("Дождитесь завершения сохранения офлайн-набора.".into());
-        }
-        std::fs::remove_file(path).map_err(|error| error.to_string())?;
-        set.entries.remove(index);
-        Ok(set.names())
+        set.remove(index)
     })
     .await
 }
@@ -998,7 +1085,12 @@ async fn export_offline_set(state: State<'_, AppState>) -> AppResult<bool> {
         else {
             return Ok(false);
         };
-        packages::offline::write(&destination, &set.entries)?;
+        let entries = set
+            .entries
+            .into_iter()
+            .map(|entry| (entry.name, entry.path))
+            .collect::<Vec<_>>();
+        packages::offline::write(&destination, &entries)?;
         Ok(true)
     })
     .await
@@ -1015,7 +1107,14 @@ async fn open_offline_set(state: State<'_, AppState>) -> AppResult<Option<Vec<St
             return Ok(None);
         };
         let mut set = OfflineSet::new("offline-import-")?;
-        set.entries = packages::offline::read(&source, set.directory.path())?;
+        set.entries = packages::offline::read(&source, set.directory.path())?
+            .into_iter()
+            .map(|(name, path)| OfflineDriver {
+                name,
+                path,
+                fingerprint: None,
+            })
+            .collect();
         let names = set.names();
         let previous = opened
             .lock()
