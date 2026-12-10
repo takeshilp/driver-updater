@@ -997,8 +997,12 @@ async fn stage_offline_driver(
         let name = Path::new(&driver.inf_path)
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or("Некорректное имя INF.")?
-            .to_owned();
+            .ok_or("Некорректное имя INF.")?;
+        let name = packages::offline::display_name(
+            name,
+            driver.driver_version.as_deref(),
+            driver.driver_provider.as_deref(),
+        );
         let mut staged = staged.lock().map_err(|error| error.to_string())?;
         if staged.is_none() {
             *staged = Some(OfflineSet::new("offline-stage-")?);

@@ -33,6 +33,20 @@ struct Driver {
     sha256: String,
 }
 
+pub(crate) fn display_name(inf: &str, version: Option<&str>, provider: Option<&str>) -> String {
+    let mut name = inf.to_owned();
+    for metadata in [version, provider].into_iter().flatten().map(str::trim) {
+        if metadata.is_empty() {
+            continue;
+        }
+        let candidate = format!("{name} — {metadata}");
+        if check_name(&candidate).is_ok() {
+            name = candidate;
+        }
+    }
+    name
+}
+
 pub(crate) fn write(destination: &Path, entries: &[(String, PathBuf)]) -> Result<(), String> {
     check_count(entries.len())?;
     for (name, _) in entries {
@@ -293,6 +307,25 @@ mod tests {
             .unwrap();
         archive.write_all(text.as_bytes()).unwrap();
         archive.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn offline_display_names_distinguish_drivers_and_skip_unusable_metadata() {
+        let inf = "driver.inf";
+        let name = display_name(inf, Some("1.2.3.4"), Some(" Поставщик "));
+        assert_eq!(name, "driver.inf — 1.2.3.4 — Поставщик");
+        assert_ne!(name, display_name(inf, Some("2.0.0.0"), Some("Поставщик")));
+        assert_ne!(name, display_name(inf, Some("1.2.3.4"), Some("Другой")));
+        assert_eq!(
+            display_name(inf, None, Some("Поставщик")),
+            "driver.inf — Поставщик"
+        );
+        assert_eq!(display_name(inf, Some(" \t"), Some("first\nsecond")), inf);
+
+        let oversized = "я".repeat(NAME_LIMIT / 2);
+        let name = display_name(inf, Some("1.2.3.4"), Some(&oversized));
+        assert_eq!(name, "driver.inf — 1.2.3.4");
+        assert!(check_name(&name).is_ok());
     }
 
     #[test]
