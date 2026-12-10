@@ -330,6 +330,7 @@ async function testQueueIntakeAndPackageSelection(app) {
     const previousQueue = driverQueue;
     const previousCandidates = windowsCandidates;
     const previousDevicesById = devicesById;
+    const previousUpdateDevice = updateDevice;
     const existing = { key: "old", instanceId: "BATCH-OLD", device: "Previous driver", title: "Already installed",
       packageName: "old.cab", packageIndex: 0, state: "installed" };
     driverQueue = [existing];
@@ -340,7 +341,7 @@ async function testQueueIntakeAndPackageSelection(app) {
       matches: [match("BATCH-A"), match("BATCH-B"), match("BATCH-COMPATIBLE", "CompatibleId"), match("BATCH-OFF")],
       packages: [{ name: "same.cab", packageKey: "fixture-a" }, { name: "same.cab", packageKey: "fixture-b" }] };
     devicesById = new Map(candidate.matches.map(({ instanceId }) => [instanceId, {
-      instanceId, isPresent: instanceId !== "BATCH-OFF", driverVersion: "1.0.0.0"
+      instanceId, name: instanceId, isPresent: instanceId !== "BATCH-OFF", driverVersion: "1.0.0.0"
     }]));
     windowsCandidates = [candidate];
     const state = window.queueIntakeTest = { candidate, calls: [], writes: [], baseline };
@@ -365,6 +366,7 @@ async function testQueueIntakeAndPackageSelection(app) {
       driverQueue = previousQueue;
       windowsCandidates = previousCandidates;
       devicesById = previousDevicesById;
+      updateDevice = previousUpdateDevice;
       displayUpdateResults();
       renderQueue();
     };
@@ -401,6 +403,17 @@ async function testQueueIntakeAndPackageSelection(app) {
         localStorage.getItem(queueStorage) === state.baseline && JSON.stringify(driverQueue) === state.baseline &&
         !state.writes.length && !state.calls.length;
     })()`), true, "Cancelling the batch changed the queue");
+    assert.deepEqual(await app.evaluate(choosePairs), selection);
+    assert.equal(await app.evaluate(`(() => {
+      const state = window.queueIntakeTest;
+      windowsCandidates = [...windowsCandidates];
+      displayUpdateResults(state.candidate.key);
+      byId("confirm-queue-batch").click();
+      return !byId("queue-batch-dialog").open && !queueBatch && !byId("start-queue-batch").hidden &&
+        byId("queue-batch-status").textContent.includes("Результаты изменились") &&
+        localStorage.getItem(queueStorage) === state.baseline && JSON.stringify(driverQueue) === state.baseline &&
+        !state.writes.length && !state.calls.length;
+    })()`), true, "Refreshing the results left a stale batch available to confirm");
     assert.deepEqual(await app.evaluate(choosePairs), selection);
     assert.equal(await app.evaluate(`(() => {
       const state = window.queueIntakeTest;
@@ -445,6 +458,11 @@ async function testQueueIntakeAndPackageSelection(app) {
           inspections: calls.length };
       };
       windowsCandidates = [{ ...candidate, packages: [candidate.packages[0], { name: "same.cab", packageKey: "fixture-c" }] }];
+      selectTab(byId("updates-tab"), true);
+      displayUpdateResults(candidate.key);
+      const target = byId("queue-target");
+      target.value = "1";
+      target.dispatchEvent(new Event("change"));
       const missingKey = checkSelection();
       const { packageKey, ...legacy } = queued;
       const file = byId("update-package");
@@ -452,7 +470,7 @@ async function testQueueIntakeAndPackageSelection(app) {
       file.dispatchEvent(new Event("change"));
       [...byId("update-actions").querySelectorAll("button")]
         .find(button => button.textContent === "Заменить файл в очереди")?.click();
-      const replaced = driverQueue.length === 3 && loadDriverQueue(false)[1]?.packageKey === "fixture-c";
+      const replaced = loadDriverQueue(false).map(({ instanceId, packageKey }) => [instanceId, packageKey]);
       driverQueue = [legacy];
       windowsCandidates = [candidate];
       const ambiguousLegacy = checkSelection();
@@ -461,7 +479,9 @@ async function testQueueIntakeAndPackageSelection(app) {
       return { missingKey, replaced, ambiguousLegacy, uniqueLegacy };
     })()`);
     const choosesFile = { action: "Выбрать файл", opensUpdate: true, inspections: 1 };
-    assert.deepEqual(sameNameTests, { missingKey: choosesFile, replaced: true, ambiguousLegacy: choosesFile,
+    assert.deepEqual(sameNameTests, { missingKey: choosesFile,
+      replaced: [["BATCH-OLD", null], ["BATCH-A", "fixture-c"], ["BATCH-B", "fixture-a"]],
+      ambiguousLegacy: choosesFile,
       uniqueLegacy: "Подготовить следующий" });
     await until("Unique legacy file was not inspected", () => app.evaluate("!busy && window.queueIntakeTest.calls.length === 2"));
     assert.deepEqual(await app.evaluate("window.queueIntakeTest.calls"), [

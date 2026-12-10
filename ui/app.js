@@ -1852,7 +1852,8 @@ async function prepareNextInQueue() {
   }
   if (action === "hidden" || action === "choose-package") {
     showHiddenUpdates = action === "hidden";
-    updateDevice = null;
+    updateDevice = showHiddenUpdates ? null
+      : devicesById.get(item.instanceId.toUpperCase()) ?? { instanceId: item.instanceId, name: item.device };
     updateFilter.value = "";
     displayUpdateResults(item.key);
     selectTab(byId("updates-tab"), true);
