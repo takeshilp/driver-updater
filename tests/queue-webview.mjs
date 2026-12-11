@@ -72,7 +72,9 @@ async function launchDiagnostics() {
   try {
     lines.push(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `
       Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'driver-updater|msedgewebview2' } |
-        ForEach-Object { "$($_.ProcessId) <- $($_.ParentProcessId) $($_.Name) $($_.CommandLine)".Substring(0, [Math]::Min(400, "$($_.ProcessId) <- $($_.ParentProcessId) $($_.Name) $($_.CommandLine)".Length)) }
+        Where-Object { $_.CommandLine -notmatch '--type=' } |
+        ForEach-Object { "$($_.ProcessId) <- $($_.ParentProcessId) $($_.CommandLine)" }
+      netstat -ano -p tcp | Select-String LISTENING | Select-String '127.0.0.1|0.0.0.0' | ForEach-Object { $_.Line.Trim() } | Select-Object -First 40
       foreach ($key in 'HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}',
                        'HKCU:\\Software\\Microsoft\\EdgeUpdate\\Clients\\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}') {
         "WebView2 runtime at $key : $((Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue).pv)"
