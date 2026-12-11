@@ -35,6 +35,9 @@ let windowsCandidates = null;
 // Last saved Windows Update result: display only, never used for the queue, packages or update rules.
 let cachedUpdates = null;
 const cachedCandidates = new WeakSet();
+// Microsoft Update Catalog results by device instance id: successful searches only, cleared on every rescan.
+const catalogResults = new Map();
+const catalogComparison = { newer: "Новее установленной", same: "Установлена", older: "Старее установленной" };
 const relativeTime = new Intl.RelativeTimeFormat("ru", { numeric: "auto" });
 let windowsSearchPartial = false;
 let updateRules = new Map();
@@ -484,17 +487,22 @@ const deviceResults = resultList("device", device => ({
   const catalog = byId("open-catalog");
   const hardwareId = device?.hardwareIds?.find(id => id?.trim());
   catalog.hidden = !hardwareId;
-  catalog.title = hardwareId ? "Открыть браузер и найти ИД оборудования " + hardwareId : "";
+  catalog.title = hardwareId ? "Найти драйверы в каталоге Microsoft по ИД оборудования " + hardwareId +
+    ". ИД оборудования отправляется на сайт Microsoft." : "";
   updateDeviceAction();
   if (!device) {
     details.append(element("p", "empty", "Выберите устройство в списке"));
     return;
   }
   details.append(element("h3", "detail-title", deviceName(device.name)));
-  appendFields(detailGroup(details, "Драйвер"), [
+  const driverGroup = detailGroup(details, "Драйвер");
+  appendFields(driverGroup, [
     ["Поставщик", device.driverProvider], ["Версия", device.driverVersion],
     ["Дата", dateOnly(device.driverDate)], ["Файл INF", device.driverInfPath]
   ]);
+  if (catalogResults.has(device.instanceId)) {
+    driverGroup.after(renderCatalogResults(device, { search: catalogResults.get(device.instanceId) }));
+  }
   appendFields(detailGroup(details, "Устройство"), [
     ["Состояние", deviceStatus(device) || (device.problemCode === 0 ? "Подключено" : "Подключено, код состояния недоступен")],
     ["Производитель", device.manufacturer], ["Класс", device.className],
@@ -2578,7 +2586,7 @@ function updateActions() {
   }
   packageAddress.readOnly = busy;
   for (const button of document.querySelectorAll("#devices [data-driver-action], #backup-details [data-driver-action]")) {
-    button.disabled = busy;
+    button.disabled = busy || button.hasAttribute("data-too-large");
   }
   for (const control of document.querySelectorAll("#update-details [data-update-action], #update-actions [data-update-action]")) {
     control.disabled = busy || (control.hasAttribute("data-queue-write") && !queueWritable);
@@ -2656,6 +2664,8 @@ async function refreshInventory(message = "Сканирование заверш
   setStatus("inventory-status", "Сканирование устройств…", "busy");
   if (!inventory) byId("device-empty").textContent = "Чтение списка устройств Windows…";
   inventory = await invoke("scan_inventory");
+  catalogResults.clear();
+  byId("device-details").querySelector("[data-catalog-results]")?.remove();
   devices = [...inventory.devices].sort((a, b) =>
     Number(b.isPresent) - Number(a.isPresent) || ru.compare(a.name, b.name) || ru.compare(a.instanceId, b.instanceId));
   devicesById = new Map(devices.map(device => [device.instanceId.toUpperCase(), device]));
@@ -2769,7 +2779,7 @@ async function loadCachedUpdates() {
 }
 
 function searchSummary(result) {
-  const policy = result.policyNote ? result.policyNote + " Ищите драйверы в каталоге Microsoft." : "";
+  const policy = result.policyNote ? result.policyNote + " Выберите устройство и нажмите «Найти в каталоге Microsoft»." : "";
   if (!result.isPartial) {
     const count = result.candidates?.length ?? 0;
     return parts(" ", count ? "Найдено обновлений: " + numberFormat.format(count) + "." : "Windows Update не нашёл обновлений.", policy);
@@ -2862,11 +2872,123 @@ async function cancelSearch() {
   }
 }
 
-function openCatalog() {
-  if (!selectedDeviceId) return;
-  const instanceId = selectedDeviceId;
-  operation(() => invoke("open_catalog", { instanceId }), error => setStatus("inventory-status",
-    parts(" ", "Не удалось открыть каталог Microsoft.", errorDetails(error)), "error"));
+function formatSize(bytes) {
+  const [scale, unit] = bytes >= 1024 ** 2 ? [1024 ** 2, "МиБ"] : bytes >= 1024 ? [1024, "КиБ"] : [1, "Б"];
+  return packageSizeFormat.format(bytes / scale) + " " + unit;
+}
+
+function catalogButton(label, onClick, disabled = busy) {
+  const button = element("button", "button", label);
+  button.type = "button";
+  button.dataset.driverAction = "";
+  button.disabled = disabled;
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+// One self-contained group for the details panel: callers decide where it goes. All text from the catalog is set with textContent.
+function renderCatalogResults(device, state) {
+  const { search, error } = state;
+  const section = element("section", "detail-group catalog-results");
+  section.dataset.catalogResults = "";
+  section.append(element("h3", "", "Каталог Microsoft"));
+  const entries = search?.entries ?? [];
+  // The browser opens the id that found rows, otherwise the broadest id tried.
+  const browserQuery = search?.query ?? search?.queries?.at(-1);
+  if (error) {
+    section.append(element("p", "catalog-note", parts(" ", "Не удалось выполнить поиск в каталоге Microsoft.", error)));
+  } else if (!entries.length) {
+    section.append(element("p", "catalog-note", "Каталог Microsoft не нашёл драйверов для этого устройства."));
+  } else {
+    section.append(element("p", "catalog-note", "Найдено по ИД " + search.query + "."));
+    if (search.query !== search.queries.at(-1)) section.append(element("p", "catalog-note", "Более общие ИД не проверялись."));
+    const total = search.total >= 1000 ? "1000+" : search.total;
+    if (search.total > search.rows) {
+      section.append(element("p", "catalog-note",
+        `Показаны ${search.rows} последних записей из ${total}. Остальные — в каталоге в браузере.`));
+    }
+    section.append(element("p", "catalog-note",
+      "Совпадение ИД в каталоге не гарантирует, что драйвер подходит: это покажет проверка пакета."));
+    for (const entry of entries) {
+      const item = element("article", "catalog-entry");
+      const heading = element("h4", "", entry.title);
+      if (entry.size != null) heading.append(" • " + formatSize(entry.size));
+      item.append(heading);
+      if (catalogComparison[entry.comparison]) item.append(element("span", "badge", catalogComparison[entry.comparison]));
+      appendFields(item, [
+        ["Версия", entry.version ?? "Не указана"], ["Дата", dateOnly(entry.lastUpdated)],
+        ["Классификация", entry.classification], ["Продукты", entry.products]
+      ]);
+      const tooLarge = entry.size > search.maxPackage;
+      const download = catalogButton("Скачать и проверить", () => inspectCatalogEntry(device, entry), busy || tooLarge);
+      if (tooLarge) {
+        download.dataset.tooLarge = "";
+        download.title = "Пакет больше 512 МиБ, откройте каталог в браузере.";
+        item.append(download, element("p", "catalog-note", download.title));
+      } else {
+        item.append(download);
+      }
+      section.append(item);
+    }
+  }
+  section.append(catalogButton("Открыть каталог в браузере", () => openCatalogInBrowser(device, browserQuery)));
+  return section;
+}
+
+function placeCatalogResults(section) {
+  const details = byId("device-details");
+  const old = details.querySelector("[data-catalog-results]");
+  if (old) old.replaceWith(section);
+  else if (details.querySelector(".detail-group")) details.querySelector(".detail-group").after(section);
+  else details.append(section);
+}
+
+function openCatalogInBrowser(device, query) {
+  return operation(() => invoke("open_catalog", { instanceId: device.instanceId, query: query ?? null }),
+    error => setStatus("inventory-status", parts(" ", "Не удалось открыть каталог Microsoft.", errorDetails(error)), "error"));
+}
+
+async function searchCatalog(device) {
+  let state = null;
+  await operation(async () => {
+    setStatus("inventory-status", "Поиск в каталоге Microsoft…", "busy");
+    const search = await invoke("search_catalog", { instanceId: device.instanceId });
+    if (!search.queries?.length) {
+      // No id with a vendor and a device: the app does not search, the browser does.
+      await invoke("open_catalog", { instanceId: device.instanceId, query: null });
+      setStatus("inventory-status", "Каталог Microsoft открыт в браузере.", "ok");
+      return;
+    }
+    catalogResults.set(device.instanceId, search);
+    state = { search };
+    setStatus("inventory-status", search.entries.length ? `Каталог Microsoft: найдено ${search.entries.length}.`
+      : "Каталог Microsoft не нашёл драйверов для этого устройства.", search.entries.length ? "ok" : "warning");
+  }, error => {
+    const message = errorDetails(error);
+    state = { error: message };
+    setStatus("inventory-status", parts(" ", "Не удалось выполнить поиск в каталоге Microsoft.", message), "error");
+  });
+  if (state && selectedDeviceId === device.instanceId) placeCatalogResults(renderCatalogResults(device, state));
+}
+
+async function inspectCatalogEntry(device, entry) {
+  let url = null;
+  await operation(async () => {
+    setStatus("inventory-status", "Получение ссылки на пакет из каталога…", "busy");
+    url = await invoke("catalog_download_url", { updateId: entry.updateId });
+    setStatus("inventory-status", "Ссылка на пакет получена. Проверка пакета идёт на вкладке «Пакеты».", "ok");
+  }, error => setStatus("inventory-status", parts(" ", "Не удалось получить ссылку на пакет из каталога.",
+    errorDetails(error), "Откройте каталог в браузере."), "error"));
+  // inspectPackage returns silently while busy, so it starts only after the operation above has finished.
+  if (!url) return;
+  const before = packageReport;
+  packageAddress.value = url;
+  selectTab(byId("packages-tab"), true);
+  await inspectPackage(url);
+  if (packageReport !== before && !packageReport.drivers?.some(driver => driver.candidates?.some(candidate =>
+    candidate.instanceId?.toLowerCase() === device.instanceId.toLowerCase()))) {
+    setStatus("package-status", `В пакете нет INF, совпавшего с «${deviceName(device.name)}». Для этого устройства он не подходит.`, "warning");
+  }
 }
 
 function setPackageRetry(request) {
@@ -3086,7 +3208,10 @@ for (const [index, tab] of tabs.entries()) {
 byId("scan").addEventListener("click", () => scan());
 byId("check-app-update").addEventListener("click", checkAppUpdate);
 byId("export-report").addEventListener("click", saveReport);
-byId("open-catalog").addEventListener("click", openCatalog);
+byId("open-catalog").addEventListener("click", () => {
+  const device = selectedDeviceId && devicesById.get(selectedDeviceId.toUpperCase());
+  if (device) searchCatalog(device);
+});
 byId("open-device-updates").addEventListener("click", openDeviceUpdates);
 byId("clear-update-device").addEventListener("click", () => {
   updateDevice = null;

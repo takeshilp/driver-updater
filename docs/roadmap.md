@@ -53,6 +53,11 @@ un-migrated 0.1.0 answered "Да" showed its update error and stayed intact (`ve
    (regex over the stable table ids), with fixtures from real pages (`.local/update-oem-fixture/search-*.html` exists).
    Risk: the site is not an API and may change; failure must fall back to "Открыть каталог в браузере". Owner approved (2026-12-11).
    This is the feature that finds newer drivers than Windows Update offers.
+   **Done 2026-12-12** (`catalog.rs`, device details "Каталог Microsoft"; the fallback button opens the catalog in the browser with the id that
+   found rows). Left out (each a `// shortcut:`): only the first results page (25 newest rows, 3 distinct packages for a typical NIC); rows for
+   other Windows releases collapse to the first update id; an update with several files is refused; no cancel (20 s budget); version badges only
+   against `oem<N>.inf` drivers; ids without a vendor and device token are not searched in-app; "n/a" versions are not read from the title. Packages
+   over 512 MiB get a disabled button and a hint. The dialog's SHA-256 is not compared (TLS plus the catalog signature checks gate the package).
 
 4. **Background refresh with a non-blocking search** (dev; concurrency). Run the WUA search without `operation()` busy and without the rescan that
    resets the checked package and queue plan. Define what may run beside it (scan, inspection, queue). Then start it on its own when a cached list is

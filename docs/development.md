@@ -13,7 +13,7 @@
 ## Tests
 | What | Command | Notes |
 |---|---|---|
-| Unit | `.\dev.ps1 Test` | ~1 min cold; 68 pass, 6 ignored (2026-12-11) |
+| Unit | `.\dev.ps1 Test` | ~1 min cold; 77 pass, 7 ignored (2026-12-12) |
 | Lint | `.\dev.ps1 Clippy` | `-D warnings`, also in CI |
 | UI | build with `--features tauri/custom-protocol`, then `node tests/queue-webview.mjs` | Launches the debug exe hidden with a CDP port, fakes Tauri calls for destructive paths, ~5 s. Leaves `.local/queue-webview-*` |
 | Driver install/rollback | `.\dev.ps1 TestBinding [-OemFixture <dir> -UpdateFixture <cab/zip>]` | Windows Sandbox only, synthetic device; leaves `.local/sandbox-binding-*`. With `-OemFixture` it also makes a real restore point (`docs/restore-point.md`); host timeout 300 s |
@@ -22,6 +22,11 @@
 | Performance | `node tests/queue-webview.mjs --inventory-performance`, `--queue-performance`, `--windows-update-performance` | Live, read-only |
 
 The ignored unit tests are the sandbox, portable-upgrade and live GitHub release tests; run them only through `dev.ps1`.
+One more ignored test, `catalog::tests::live_catalog_search`, is a read-only live request to catalog.update.microsoft.com (a search and one download
+dialog): `cargo test --manifest-path src-tauri/Cargo.toml live_catalog -- --ignored` with the `dev.ps1` env. The other catalog tests use pages saved in
+`src-tauri/fixtures/catalog/` (`search-results.html`, `search-empty.html`, `download-dialog.html`, captured 2026-12-11 with
+`curl -A DriverUpdater "https://www.catalog.update.microsoft.com/Search.aspx?q=<id>"`; the dialog with
+`--data-urlencode 'updateIDs=[{"updateID":"<guid>"}]'` to `DownloadDialog.aspx`). Recapture them when the live test fails with "page changed".
 
 ## Release
 1. Bump the version in `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`.

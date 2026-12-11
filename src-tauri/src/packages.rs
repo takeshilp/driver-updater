@@ -15,7 +15,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 const MAX_INF: u64 = 8 * 1024 * 1024;
 const MAX_EXTRACTED: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_DIRECT_PAYLOAD: u64 = 1024 * 1024 * 1024;

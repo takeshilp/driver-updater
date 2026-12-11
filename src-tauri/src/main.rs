@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod catalog;
 mod device_profile;
 mod installation;
 mod inventory;
@@ -508,25 +509,49 @@ fn open_catalog(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     instance_id: String,
+    query: Option<String>,
 ) -> AppResult<()> {
     use tauri_plugin_opener::OpenerExt;
     let snapshot = state.snapshot()?;
-    let id = snapshot
+    let device = snapshot
         .devices
         .iter()
         .find(|device| device.instance_id.eq_ignore_ascii_case(&instance_id))
-        .and_then(|device| device.hardware_ids.first())
-        .ok_or("У устройства нет аппаратного идентификатора.")?;
+        .ok_or("Устройство не найдено. Просканируйте устройства повторно.")?;
+    let id = match query {
+        Some(query) => catalog::checked_query(device, &query)?,
+        // The most specific id with a vendor and a device, else today's first hardware id (a device the app does not search itself).
+        None => catalog::queries(device)
+            .into_iter()
+            .next()
+            .or_else(|| device.hardware_ids.first().cloned())
+            .ok_or("У устройства нет аппаратного идентификатора.")?,
+    };
     app.opener()
-        .open_url(catalog_search_url(id)?, None::<&str>)
+        .open_url(catalog::search_url(&id)?, None::<&str>)
         .map_err(|error| error.to_string())
 }
 
-fn catalog_search_url(id: &str) -> AppResult<String> {
-    let mut url = reqwest::Url::parse("https://www.catalog.update.microsoft.com/Search.aspx")
-        .map_err(|error| error.to_string())?;
-    url.query_pairs_mut().append_pair("q", id);
-    Ok(url.to_string())
+#[tauri::command]
+async fn search_catalog(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> AppResult<catalog::CatalogSearch> {
+    let snapshot = state.snapshot()?;
+    blocking(move || {
+        let device = snapshot
+            .devices
+            .iter()
+            .find(|device| device.instance_id.eq_ignore_ascii_case(&instance_id))
+            .ok_or("Устройство не найдено. Просканируйте устройства повторно.")?;
+        catalog::search(device)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn catalog_download_url(update_id: String) -> AppResult<String> {
+    blocking(move || catalog::download_url(&update_id)).await
 }
 
 #[tauri::command]
@@ -561,7 +586,7 @@ async fn open_device_profile_catalog(app: tauri::AppHandle) -> AppResult<()> {
     .await?;
     if let Some(id) = id {
         app.opener()
-            .open_url(catalog_search_url(&id)?, None::<&str>)
+            .open_url(catalog::search_url(&id)?, None::<&str>)
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -1638,6 +1663,8 @@ fn main() {
             cancel_search,
             cached_updates,
             open_catalog,
+            search_catalog,
+            catalog_download_url,
             export_device_profile,
             open_device_profile_catalog,
             open_update_catalog,

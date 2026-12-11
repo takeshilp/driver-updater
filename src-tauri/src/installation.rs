@@ -158,7 +158,7 @@ fn present_class_guid(value: &str) -> bool {
     !value.is_empty() && value.trim_matches(['{', '}']) != "00000000-0000-0000-0000-000000000000"
 }
 
-fn parse_version(value: &str) -> Option<[u16; 4]> {
+pub(crate) fn parse_version(value: &str) -> Option<[u16; 4]> {
     let fields: Vec<_> = value
         .split('.')
         .map(str::parse)
@@ -182,11 +182,7 @@ fn rollback_state(
     {
         return "source_unavailable";
     }
-    let is_oem = name
-        .strip_prefix("oem")
-        .and_then(|tail| tail.strip_suffix(".inf"))
-        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()));
-    if !is_oem {
+    if !is_oem_inf(&name) {
         return "inbox_package";
     }
     if source_readable(inf) {
@@ -194,6 +190,14 @@ fn rollback_state(
     } else {
         "source_unavailable"
     }
+}
+
+/// True for a driver-store published name such as `oem13.inf` (case-insensitive).
+pub(crate) fn is_oem_inf(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .strip_prefix("oem")
+        .and_then(|tail| tail.strip_suffix(".inf"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn oem_source_is_readable(published_name: &str) -> bool {

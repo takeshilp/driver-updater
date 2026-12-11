@@ -6,7 +6,12 @@
 - `updates.rs`: Windows Update Agent COM search for driver updates, cancellable; `UpdateWarning`, partial results.
 - `update_rules.rs`: hidden updates (`.data/update-rules`).
 - `update_cache.rs`: last complete Windows Update result, shown at start (`.data/updates-cache.json`); display only, never used for downloads.
-- `device_profile.rs`: device profile export and Microsoft Update Catalog search by hardware id.
+- `device_profile.rs`: device profile export and reading the catalog id from a profile (opens the catalog in the browser).
+- `catalog.rs`: Microsoft Update Catalog search inside the app. `search_catalog(instance_id)` queries `Search.aspx` by the device's ids (up to 4,
+  most specific first, stops at the first with rows), parses the first page (25 rows, one linear pass, `MAX_ROWS` 100), merges the per-Windows-release
+  duplicates and adds a display-only version comparison (OEM drivers only). `catalog_download_url(update_id)` POSTs `DownloadDialog.aspx` and returns
+  one URL that passes `packages::windows_update_package`. The UI puts that URL into the pasted-link path (`inspect_package`), so download, signature
+  checks and binding are unchanged. HTML is untrusted text; fixtures of real pages are in `src-tauri/fixtures/catalog/`.
 - `packages.rs` + `packages/`: `inf.rs` (INF parse, catalog check with `WinVerifyTrust`/`CryptCATAdmin`), `archive.rs` (CAB/ZIP extraction, path safety),
   `download.rs` (resumable downloads with limits and cancel), `bundle.rs` (portable single-driver ZIP), `offline.rs` (offline sets: 2+ drivers, size limits).
 - `installation.rs`: plan (`InstallationPreview`, `allows_update`), current binding check, package fingerprint, backup of the current driver.

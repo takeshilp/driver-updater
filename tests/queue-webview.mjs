@@ -743,6 +743,195 @@ async function testCachedUpdates(app) {
     "cached_updates", "list_update_rules", "scan_inventory", "search_updates", "list_update_rules"
   ]);
 }
+async function testCatalogSearch(app) {
+  await until("Catalog search test needs an idle app", () => app.evaluate("!busy"));
+  const result = await app.evaluate(`(async () => {
+    const core = window.__TAURI__.core;
+    const saved = { windowsCandidates, driverQueue, selectedDeviceId, queueBatch };
+    const calls = [];
+    const handlers = {};
+    const hostile = '<img src=x onerror="window.catalogXss=1">';
+    const maxPackage = 512 * 1024 * 1024;
+    const forbidden = ["apply_driver_update", "preview_installation", "create_driver_backup", "restore_driver_backup",
+      "rollback_driver_with_windows"];
+    window.catalogXss = undefined;
+    window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      calls.push({ name, args });
+      if (forbidden.includes(name)) throw Error("Unexpected call " + name);
+      if (handlers[name]) return handlers[name](args);
+      if (name.includes("catalog") || name === "inspect_package") throw Error("Unmocked call " + name);
+      if (name === "scan_inventory") return inventory;
+      return core.invoke(name, args);
+    } };
+    const text = id => byId(id).textContent;
+    const idle = async () => {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      while (busy) await new Promise(resolve => setTimeout(resolve, 20));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    };
+    const group = () => byId("device-details").querySelector("[data-catalog-results]");
+    const count = name => calls.filter(call => call.name === name).length;
+    const buttons = () => [...group().querySelectorAll("button")];
+    const entry = (n, extra = {}) => ({ updateId: "00000000-0000-0000-0000-00000000000" + n, title: "Fixture driver " + n,
+      products: "Windows 11", classification: "Drivers (Networking)", lastUpdated: "2026-03-23", version: "2.1.5." + n,
+      size: 389173, comparison: "older", ...extra });
+    const found = {
+      queries: [hostile, "PCI_FIXTURE_BROAD"], query: hostile, rows: 25, total: 1000, maxPackage,
+      entries: [
+        entry(1, { title: hostile, products: hostile, classification: hostile, version: hostile, comparison: "newer" }),
+        entry(2, { version: null, comparison: "unknown" }),
+        entry(3, { size: maxPackage + 1, comparison: "unknown" })
+      ]
+    };
+    const out = {};
+    try {
+      selectTab(byId("devices-tab"), true);
+      let device = null;
+      for (const row of byId("device-list").querySelectorAll(".row")) {
+        row.click();
+        if (!byId("open-catalog").hidden) { device = devicesById.get(selectedDeviceId.toUpperCase()); break; }
+      }
+      if (!device) throw Error("The fixture inventory has no device with a hardware id");
+      out.title = byId("open-catalog").title;
+
+      handlers.search_catalog = () => found;
+      handlers.open_catalog = () => null;
+      byId("open-catalog").click();
+      await idle();
+      let shown = group();
+      const largeButton = () => buttons()[2];
+      out.found = {
+        entries: shown.querySelectorAll(".catalog-entry").length, text: shown.textContent,
+        images: byId("device-details").querySelectorAll("img").length, xss: window.catalogXss,
+        status: text("inventory-status"), after: shown.previousElementSibling.firstElementChild.textContent,
+        searchArgs: calls.find(call => call.name === "search_catalog").args,
+        labels: buttons().map(button => button.textContent), disabled: buttons().map(button => button.disabled),
+        largeTitle: largeButton().title
+      };
+      updateActions();
+      out.found.largeStillDisabled = largeButton().disabled;
+      out.found.firstEnabled = !buttons()[0].disabled;
+      buttons().at(-1).click();
+      await idle();
+      out.browserCall = calls.filter(call => call.name === "open_catalog").at(-1).args;
+
+      handlers.catalog_download_url = args => {
+        if (args.updateId !== found.entries[0].updateId) throw Error("Wrong update id " + args.updateId);
+        return "https://catalog.s.download.windowsupdate.com/d/fixture.cab";
+      };
+      handlers.inspect_package = () => ({ name: "fixture.cab", sha256: "catalog-sha", inspectionId: "catalog-1",
+        drivers: [{ infPath: "other.inf", filesVerified: true, issues: [],
+          candidates: [{ instanceId: "OTHER\\\\DEVICE", name: "Other device", matchKind: "hardware" }] }] });
+      buttons()[0].click();
+      await idle();
+      out.inspected = {
+        tab: !byId("packages").hidden, url: packageAddress.value, status: text("package-status"),
+        tone: byId("package-status").dataset.tone, args: calls.find(call => call.name === "inspect_package").args.url,
+        downloadArgs: calls.find(call => call.name === "catalog_download_url").args
+      };
+
+      selectTab(byId("devices-tab"), true);
+      byId("open-catalog").click();
+      await idle();
+      const inspections = count("inspect_package");
+      handlers.catalog_download_url = () => { throw "Каталог Microsoft не дал ссылку на пакет CAB."; };
+      buttons()[0].click();
+      await idle();
+      out.noLink = { status: text("inventory-status"), tone: byId("inventory-status").dataset.tone,
+        inspections: count("inspect_package") - inspections };
+
+      handlers.search_catalog = () => { throw "Страница каталога Microsoft изменилась, приложение не может её прочитать."; };
+      const searches = count("search_catalog");
+      byId("open-catalog").click();
+      await idle();
+      out.failed = { status: text("inventory-status"), tone: byId("inventory-status").dataset.tone,
+        entries: group().querySelectorAll(".catalog-entry").length, labels: buttons().map(button => button.textContent) };
+      buttons().at(-1).click();
+      await idle();
+      out.failed.browserCall = calls.filter(call => call.name === "open_catalog").at(-1).args;
+      byId("open-catalog").click();
+      await idle();
+      out.failed.searches = count("search_catalog") - searches;
+
+      handlers.search_catalog = () => ({ queries: ["PCI_FIXTURE_BROAD"], query: null, rows: 0, total: null, maxPackage, entries: [] });
+      byId("open-catalog").click();
+      await idle();
+      out.empty = { status: text("inventory-status"), group: group().textContent, labels: buttons().map(button => button.textContent) };
+      buttons().at(-1).click();
+      await idle();
+      out.empty.browserCall = calls.filter(call => call.name === "open_catalog").at(-1).args;
+
+      handlers.search_catalog = () => ({ queries: [], query: null, rows: 0, total: null, maxPackage, entries: [] });
+      const opened = count("open_catalog");
+      group().remove();
+      byId("open-catalog").click();
+      await idle();
+      out.unsearchable = { group: !!group(), opened: count("open_catalog") - opened,
+        args: calls.filter(call => call.name === "open_catalog").at(-1).args };
+
+      handlers.search_catalog = () => found;
+      byId("open-catalog").click();
+      await idle();
+      out.beforeRescan = !!group() && catalogResults.has(device.instanceId);
+      await refreshInventory();
+      out.rescan = { group: !!group(), cached: catalogResults.size };
+      out.calls = calls.map(call => call.name);
+      return out;
+    } finally {
+      window.__TAURI__.core = core;
+      ({ windowsCandidates, driverQueue, selectedDeviceId, queueBatch } = saved);
+      cachedUpdates = null;
+      catalogResults.clear();
+      packageAddress.value = "";
+      displayUpdateResults();
+      renderQueue();
+    }
+  })()`, true);
+  const hostile = '<img src=x onerror="window.catalogXss=1">';
+  assert.match(result.title, /каталоге Microsoft по ИД оборудования .*отправляется на сайт Microsoft/);
+  const { found } = result;
+  assert.equal(found.entries, 3);
+  assert.equal(found.images, 0);
+  assert.equal(found.xss, undefined);
+  assert.ok(found.text.includes(hostile), "Hostile catalog text was not shown as plain text");
+  assert.match(found.text, /Новее установленной/);
+  assert.match(found.text, /Не указана/);
+  assert.match(found.text, /из 1000\+/);
+  assert.match(found.text, /Более общие ИД не проверялись\./);
+  assert.match(found.text, /Совпадение ИД в каталоге не гарантирует/);
+  assert.match(found.text, /23\.03\.2026/);
+  assert.equal(found.status, "Каталог Microsoft: найдено 3.");
+  assert.equal(found.after, "Драйвер");
+  assert.equal(typeof found.searchArgs.instanceId, "string");
+  assert.deepEqual(found.labels, Array(3).fill("Скачать и проверить").concat("Открыть каталог в браузере"));
+  assert.deepEqual(found.disabled, [false, false, true, false]);
+  assert.match(found.largeTitle, /больше 512 МиБ/);
+  assert.equal(found.largeStillDisabled, true);
+  assert.equal(found.firstEnabled, true);
+  assert.deepEqual(result.browserCall, { instanceId: found.searchArgs.instanceId, query: hostile });
+  assert.equal(result.inspected.tab, true);
+  assert.equal(result.inspected.url, "https://catalog.s.download.windowsupdate.com/d/fixture.cab");
+  assert.equal(result.inspected.args, result.inspected.url);
+  assert.deepEqual(result.inspected.downloadArgs, { updateId: "00000000-0000-0000-0000-000000000001" });
+  assert.match(result.inspected.status, /В пакете нет INF, совпавшего с/);
+  assert.equal(result.inspected.tone, "warning");
+  assert.match(result.noLink.status, /Не удалось получить ссылку на пакет из каталога\. .*не дал ссылку на пакет CAB\. Откройте каталог в браузере\./);
+  assert.equal(result.noLink.tone, "error");
+  assert.equal(result.noLink.inspections, 0);
+  assert.match(result.failed.status, /^Не удалось выполнить поиск в каталоге Microsoft\. Страница каталога Microsoft изменилась/);
+  assert.equal(result.failed.tone, "error");
+  assert.equal(result.failed.entries, 0);
+  assert.deepEqual(result.failed.labels, ["Открыть каталог в браузере"]);
+  assert.deepEqual(result.failed.browserCall, { instanceId: found.searchArgs.instanceId, query: null });
+  assert.equal(result.failed.searches, 2, "An error was cached instead of retried");
+  assert.equal(result.empty.status, "Каталог Microsoft не нашёл драйверов для этого устройства.");
+  assert.match(result.empty.group, /не нашёл драйверов/);
+  assert.deepEqual(result.empty.labels, ["Открыть каталог в браузере"]);
+  assert.deepEqual(result.empty.browserCall, { instanceId: found.searchArgs.instanceId, query: "PCI_FIXTURE_BROAD" });
+  assert.deepEqual(result.unsearchable, { group: false, opened: 1, args: { instanceId: found.searchArgs.instanceId, query: null } });
+  assert.equal(result.beforeRescan, true);
+  assert.deepEqual(result.rescan, { group: false, cached: 0 });
+}
 async function testWebview() {
   const writer = launch();
   const first = await attach();
@@ -1175,6 +1364,7 @@ async function testWebview() {
   assert.equal(finishedProgress.barVisible, false);
   assert.equal(finishedProgress.detail, "");
   await testCachedUpdates(first);
+  await testCatalogSearch(first);
   await testQueueIntakeAndPackageSelection(first);
   await first.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: false });
   try {
@@ -1462,7 +1652,8 @@ async function testWebview() {
       previousVersion: "9.1", selectedVersion: "8.0", time: backup.createdAt };
     const core = window.__TAURI__.core;
     const disallowed = ["verify_driver_backup", "restore_driver_backup", "rollback_driver_with_windows",
-      "apply_driver_update", "preview_installation", "create_driver_backup", "search_updates", "open_catalog"];
+      "apply_driver_update", "preview_installation", "create_driver_backup", "search_updates", "open_catalog",
+      "search_catalog", "catalog_download_url"];
     window.recoveryScans = 0;
     window.unavailableRecoveryActions = [];
     window.__TAURI__.core = { ...core, invoke: async (name, args) => {
