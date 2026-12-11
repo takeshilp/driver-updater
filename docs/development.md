@@ -35,14 +35,14 @@ The ignored unit tests are the sandbox, portable-upgrade and live GitHub release
    `gh release create v<v> --target main --title "Driver Updater <v>" --notes-file <notes> --latest <zip> <manifest.json> <manifest.sig>`
    (`--target` needs a branch or a full SHA). Notes in Russian, style of the previous release. Check afterwards that the downloaded zip's SHA-256
    equals the manifest's and that `releases/latest` is the new tag: the self-updater reads it.
-   After `gh release create`: `TestUpgrade` from 0.2.0, 0.7.0, 0.8.1 and the previous public version; on a failure
-   `gh release edit v<previous> --latest`.
-- History: 0.8.1 (2026-12-03) was the last public release until 1.2.4 (2026-12-11); 0.8.2 to 1.2.3 were built locally only.
+   After `gh release create`: `TestUpgrade` from 0.2.0, 0.7.0, 0.8.1 and the previous public version (it clicks the real update dialog,
+   so run it on an unlocked desktop and leave the mouse alone for a minute); on a failure `gh release edit v<previous> --latest`.
+- History: 0.8.1 (2026-12-03) was the last public release until 1.2.4 (2026-12-11); 0.8.2 to 1.2.3 were built locally only. 1.2.5 (2026-12-11)
+  is the first release without the .NET bridge.
 
 ## CI
 `.github/workflows/windows.yml`: `node --check ui/app.js`, `dev.ps1 Test`, `dev.ps1 Clippy`, custom-protocol build, `node tests/queue-webview.mjs`.
-Known failure: the UI test fails on GitHub's `windows-latest` with `Error: No application WebView` (runs of 2026-12-10 and 2026-12-11); it passes
-locally. Cause not diagnosed yet; unit tests and clippy pass in CI.
+Then `cargo fmt --check`. Every step passes since run 48834639423 (the UI test's WebView fix is in `bugs.md`).
 
 ## Conventions
 - One feature per commit, Codex style: "<What changed> in X.Y.Z" when the version is bumped.

@@ -14,6 +14,9 @@ Every release: `.\dev.ps1 Test`, `Clippy`, UI test, `Publish`, `TestPortable`, `
 | Backups | no size display, no deletion, no retention | a GPU driver backup is ~1 GB |
 
 ## 1.2.5 — maintenance: green CI, smaller download
+Released 2026-12-11 with all five items. After publication `TestUpgrade` passed from the public 0.2.0, 0.7.0, 0.8.1 and 1.2.4; an
+un-migrated 0.1.0 answered "Да" showed its update error and stayed intact (`versions/` held only `.update.lock`).
+
 1. **CI UI test** (small). Make `tests/queue-webview.mjs` keep the app's stderr in the work folder and, on `No application WebView`, print the
    child's exit code, the last stderr lines and `/json/list`; raise the attach timeout on CI (`process.env.CI`) to 90 s. Push to a `claude/*`
    branch, read the log, fix the cause (expected: WebView2 cold start on the runner, or the debug exe failing early). Also make the

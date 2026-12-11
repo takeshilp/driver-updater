@@ -39,3 +39,11 @@ Verified ones only: symptom -> cause -> fix -> how it was verified. Codex-era fi
 - Fix: debug builds pass that variable explicitly through `additional_browser_args`, after wry's default arguments (`main.rs`).
   Release builds are unchanged.
 - Verified: CI run 48834639423 on `claude/updater-dev` passed every step, the UI test included.
+
+## TestUpgrade never clicked the update dialog under Windows PowerShell 5.1 (2026-12-11)
+- Symptom: `.\dev.ps1 TestUpgrade` first failed to parse (`Missing ')' in method call` on the Cyrillic line), then reported
+  "did not offer", then `GetCurrentPattern ... Unsupported Pattern`, although the dialog was on screen within 5 s.
+- Causes: the script was UTF-8 without a BOM, which Windows PowerShell 5.1 reads as ANSI (Codex ran it under pwsh 7); the dialog title is the
+  window's own UIA name, not a descendant, on Windows 11 26300; the .NET Framework UIA client offers no InvokePattern on Win32 dialog buttons.
+- Fix: a UTF-8 BOM, the title checked on the window, and the "Да" button pressed with `BM_CLICK` sent to its window handle.
+- Verified: `TestUpgrade` from the public 0.2.0, 0.7.0, 0.8.1 and 1.2.4 to the public 1.2.5 passed. Any new `.ps1` with non-ASCII text needs a BOM.

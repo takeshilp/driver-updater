@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][string]$LocalState,
     [Parameter(Mandatory)][ValidatePattern('\A\d+\.\d+\.\d+\z')][string]$FromVersion,
     [Parameter(Mandatory)][ValidatePattern('\A\d+\.\d+\.\d+\z')][string]$ToVersion
@@ -37,6 +37,7 @@ function Get-TestProcess($Path) {
 }
 
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -Namespace Smoke -Name Native -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);'
 Expand-Archive -LiteralPath $archive -DestinationPath $portable
 $env:DRIVERUPDATER_RUST_WORKDIR = Join-Path $work 'app-data'
 try {
@@ -47,14 +48,16 @@ try {
         $windows = $desktop.FindAll([System.Windows.Automation.TreeScope]::Children, $any) |
             Where-Object { $_.Current.ProcessId -eq $old.Id -and $_.Current.ClassName -eq '#32770' }
         foreach ($window in $windows) {
+            # The title is the dialog's own name; Windows 11 26300 exposes no title bar descendant carrying it.
+            if ($window.Current.Name -ne 'Обновление Driver Updater') { continue }
             $items = @($window.FindAll([System.Windows.Automation.TreeScope]::Descendants, $any))
-            if (!($items | Where-Object { $_.Current.Name -eq 'Обновление Driver Updater' })) { continue }
             if (!($items | Where-Object { $_.Current.Name.Contains("Доступна версия $ToVersion.") })) { continue }
             return $items | Where-Object { $_.Current.ClassName -eq 'Button' -and $_.Current.AutomationId -eq '6' } |
                 Select-Object -First 1
         }
     } 60 "v$FromVersion did not offer v$ToVersion"
-    $yes.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    # Windows PowerShell's managed UIA exposes no InvokePattern on Win32 dialog buttons, so click through the button's own window.
+    $clicked = [Smoke.Native]::SendMessage([IntPtr]$yes.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
     $new = Wait-For {
         if ((Test-Path -LiteralPath $marker -PathType Leaf) -and (Get-Content -LiteralPath $marker -Raw) -eq $ToVersion) {
             $processes = @(Get-TestProcess $newExe)
