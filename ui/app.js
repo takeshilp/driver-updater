@@ -58,6 +58,9 @@ const packageFinishing = "Завершается предыдущая прове
 const packageStale = "Результат проверки пакета изменился. Проверьте пакет повторно.";
 let appDownloadActive = false;
 let backupLibrary = null;
+let backupAllRunning = false;
+let backupAllCancelRequested = false;
+let backupAllReport = null;
 let recentDriverChanges = null;
 let recentDriverChangesDirty = true;
 const driverResultStorage = "driver-last-result-v1";
@@ -89,6 +92,7 @@ const packageStartListener = window.__TAURI__?.event?.listen("package-inspection
 
 window.__TAURI__?.event?.listen("operation-in-progress", () => {
   setStatus("inventory-status", "Дождитесь завершения текущей операции.", "warning");
+  if (backupAllRunning) setStatus("library-status", "Дождитесь завершения копирования или остановите его.", "warning");
 }).catch(() => {});
 
 window.__TAURI__?.event?.listen("app-update-downloading", () => {
@@ -666,6 +670,112 @@ function loadBackupLibrary() {
   }, error => setStatus("library-status", parts(" ", "Не удалось прочитать список копий.", errorDetails(error)), "error"));
 }
 
+// "Save all drivers": one backend call copies every third-party driver, one row per device. Self-contained: own state, container and render.
+const backupAllOutcomes = {
+  saved: ["Сохранено", "ok"],
+  already_saved: ["Копия уже есть", "ok"],
+  too_large: ["Слишком большой пакет", "warning"],
+  no_space: ["Недостаточно места на диске", "warning"],
+  failed: ["Не сохранено", "error"]
+};
+
+function renderBackupAllReport(report) {
+  const list = byId("backup-all-list");
+  list.replaceChildren();
+  for (const item of report.items) {
+    const [label, tone] = backupAllOutcomes[item.outcome] ?? ["Результат неизвестен", "warning"];
+    const row = element("li", "detail-item");
+    const header = element("div", "tools");
+    const status = element("span", "status", label);
+    status.dataset.tone = tone;
+    header.append(element("strong", "", deviceName(item.deviceName)), status);
+    row.append(header, element("p", "label", parts(" • ", item.provider, item.publishedInf, item.driverVersion)));
+    if (item.detail) row.append(element("p", "label", item.detail));
+    list.append(row);
+  }
+  byId("backup-all-count").textContent = numberFormat.format(report.items.length);
+  byId("backup-all-result").hidden = false;
+}
+
+function backupAllSummary(report) {
+  const count = outcome => report.items.filter(item => item.outcome === outcome).length;
+  const already = count("already_saved");
+  const saved = count("saved") + already;
+  const bad = count("failed") + count("too_large") + count("no_space");
+  if (!report.items.length && !report.cancelled) {
+    return [parts(" ", "Сторонних драйверов у подключённых устройств нет.",
+      report.skippedInbox ? "Встроенные драйверы Windows не копируются (" + report.skippedInbox + ")." : ""), "ok"];
+  }
+  return [parts(" ",
+    report.cancelled ? "Копирование остановлено." : "",
+    "Сохранено " + saved + " из " + report.total + ".",
+    already ? "Из них уже были: " + already + "." : "",
+    bad ? "Не сохранено: " + bad + "." : "",
+    ...report.items.filter(item => item.outcome === "too_large")
+      .map(item => "«" + deviceName(item.deviceName) + "»: " + item.detail),
+    report.skippedInbox ? "Встроенные драйверы Windows не копируются (" + report.skippedInbox + ")." : ""),
+  bad || report.cancelled ? "warning" : "ok"];
+}
+
+function setBackupAllRunning(running) {
+  backupAllRunning = running;
+  byId("cancel-backup-all").hidden = !running;
+  byId("cancel-backup-all").removeAttribute("aria-disabled");
+  byId("backup-all-progress").hidden = !running;
+  byId("backup-all-progress").removeAttribute("value");
+}
+
+function backupAllDrivers() {
+  return operation(async () => {
+    const Channel = window.__TAURI__?.core?.Channel;
+    if (!Channel) throw new Error("Запустите приложение в Tauri.");
+    setRecoveryView(false);
+    backupAllReport = null;
+    byId("backup-all-result").hidden = true;
+    backupAllCancelRequested = false;
+    setBackupAllRunning(true);
+    setStatus("library-status", "Подготовка списка драйверов…", "busy");
+    try {
+      const onProgress = new Channel();
+      onProgress.onmessage = ({ done, total, current }) => {
+        if (backupAllCancelRequested) return;
+        const progress = byId("backup-all-progress");
+        progress.max = total;
+        progress.value = done;
+        setStatus("library-status", "Копирование " + (done + 1) + " из " + total + ": " + deviceName(current), "busy");
+      };
+      const report = await invoke("backup_all_drivers", { onProgress });
+      backupAllReport = report;
+      renderBackupAllReport(report);
+      let [text, tone] = backupAllSummary(report);
+      try {
+        backupLibrary = await invoke("list_driver_backups", { instanceId: null });
+        filterBackupLibrary();
+      } catch (error) {
+        text = parts(" ", text, "Не удалось обновить список копий.", errorDetails(error));
+        tone = "warning";
+      }
+      setStatus("library-status", text, tone);
+    } finally {
+      setBackupAllRunning(false);
+    }
+  }, error => setStatus("library-status", parts(" ", "Не удалось сохранить драйверы.", errorDetails(error)), "error"));
+}
+
+async function cancelBackupAll() {
+  if (!backupAllRunning || backupAllCancelRequested) return;
+  backupAllCancelRequested = true;
+  byId("cancel-backup-all").setAttribute("aria-disabled", "true");
+  setStatus("library-status", "Остановка копирования…", "busy");
+  try {
+    await invoke("cancel_backup_all");
+  } catch (error) {
+    backupAllCancelRequested = false;
+    byId("cancel-backup-all").removeAttribute("aria-disabled");
+    setStatus("library-status", parts(" ", "Не удалось остановить копирование.", errorDetails(error)), "error");
+  }
+}
+
 function filterRecentDriverChanges() {
   const list = byId("recent-change-list");
   const filter = byId("recent-change-filter");
@@ -744,11 +854,16 @@ function loadRecentDriverChanges() {
   });
 }
 
-function showRecoveryLibrary(showHistory) {
+function setRecoveryView(showHistory) {
   byId("backup-library").hidden = showHistory;
+  byId("backup-all-result").hidden = showHistory || !backupAllReport;
   byId("recent-driver-changes").hidden = !showHistory;
   byId("show-backup-library").setAttribute("aria-pressed", String(!showHistory));
   byId("show-recent-changes").setAttribute("aria-pressed", String(showHistory));
+}
+
+function showRecoveryLibrary(showHistory) {
+  setRecoveryView(showHistory);
   setStatus("library-status", "");
   if (showHistory) refreshRecentDriverChanges();
   if (!showHistory && !backupLibrary) loadBackupLibrary();
@@ -2568,6 +2683,7 @@ function updateActions() {
   byId("check-app-update").disabled = busy || appDownloadActive;
   byId("open-device-profile").disabled = busy;
   byId("refresh-backups").disabled = busy;
+  byId("backup-all").disabled = busy;
   byId("show-backup-library").disabled = busy;
   byId("show-recent-changes").disabled = busy;
   for (const button of byId("recent-change-list").querySelectorAll("[data-recent-change-open]")) {
@@ -3237,6 +3353,8 @@ byId("recent-change-filter").addEventListener("input", filterRecentDriverChanges
 byId("recent-change-attention").addEventListener("change", filterRecentDriverChanges);
 byId("refresh-backups").addEventListener("click", () =>
   byId("recent-driver-changes").hidden ? loadBackupLibrary() : loadRecentDriverChanges());
+byId("backup-all").addEventListener("click", backupAllDrivers);
+byId("cancel-backup-all").addEventListener("click", cancelBackupAll);
 backupFilter.addEventListener("input", filterBackupLibrary);
 byId("queue-cancel-search").addEventListener("click", cancelSearch);
 byId("return-to-queue").addEventListener("click", () => selectTab(byId("queue-tab"), true));

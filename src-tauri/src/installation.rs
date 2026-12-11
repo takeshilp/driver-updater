@@ -6,6 +6,7 @@ use std::io::Read;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::SetupGetInfDriverStoreLocationW;
 
@@ -247,6 +248,99 @@ pub fn backup_current(
     expected_inf: &str,
     expected_version: &str,
 ) -> Result<DriverBackup, String> {
+    backup_current_cancellable(
+        work,
+        instance_id,
+        expected_inf,
+        expected_version,
+        &AtomicBool::new(false),
+    )
+}
+
+/// Free space kept on top of the two copies of a package that a backup needs.
+const BACKUP_RESERVE: u64 = 1024 * 1024 * 1024;
+
+/// Refuses a backup before any copying: the driver-store folder of the package must fit the payload limit and the disk must hold
+/// two copies of it (inspection stages one, the backup is the other) plus a reserve. Returns a code for the batch report and a message.
+pub(crate) fn backup_preflight(
+    work: &Path,
+    source_folder: &Path,
+) -> Result<(), (&'static str, String)> {
+    let bytes = folder_bytes(source_folder).map_err(|error| {
+        (
+            "failed",
+            format!("Не удалось определить размер пакета драйвера ({error}). Копия не сохранена."),
+        )
+    })?;
+    space_rule(bytes, free_bytes(work))
+}
+
+fn space_rule(bytes: u64, free: Option<u64>) -> Result<(), (&'static str, String)> {
+    const MIB: u64 = 1024 * 1024;
+    if bytes > crate::packages::MAX_DIRECT_PAYLOAD {
+        return Err((
+            "too_large",
+            format!(
+                "Пакет драйвера занимает {} МБ; копии больше {} МБ не поддерживаются. Копия не сохранена.",
+                bytes.div_ceil(MIB),
+                crate::packages::MAX_DIRECT_PAYLOAD / MIB
+            ),
+        ));
+    }
+    match free {
+        Some(free) if free < bytes.saturating_mul(2).saturating_add(BACKUP_RESERVE) => Err((
+            "no_space",
+            format!(
+                "Недостаточно места на диске: нужно около {} МБ, свободно {} МБ. Копия не сохранена.",
+                bytes
+                    .saturating_mul(2)
+                    .saturating_add(BACKUP_RESERVE)
+                    .div_ceil(MIB),
+                free / MIB
+            ),
+        )),
+        // shortcut: an unreadable free-space figure does not block the copy, which then fails cleanly by itself; add a hard refusal if that is ever seen
+        _ => Ok(()),
+    }
+}
+
+// shortcut: the driver-store folder size is an upper bound of the INF payload (it also holds the PNF), so a payload just under 1 GiB can
+// be refused as too large; measure the payload if that happens
+fn folder_bytes(folder: &Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).map_err(backup_read_error)? {
+            let path = entry.map_err(backup_read_error)?.path();
+            let metadata = crate::packages::checked_metadata(&path)?
+                .ok_or("Файл пакета исчез во время подсчёта размера.")?;
+            if metadata.is_dir() {
+                pending.push(path);
+            } else {
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn free_bytes(work: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let path: Vec<u16> = work.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: `path` is NUL-terminated and `free` outlives the call; the two optional outputs are null.
+    let ok = unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, null_mut(), null_mut()) };
+    (ok != 0).then_some(free)
+}
+
+pub(crate) fn backup_current_cancellable(
+    work: &Path,
+    instance_id: &str,
+    expected_inf: &str,
+    expected_version: &str,
+    cancel: &AtomicBool,
+) -> Result<DriverBackup, String> {
     use sha2::{Digest, Sha256};
     use std::io::Write;
 
@@ -265,6 +359,9 @@ pub fn backup_current(
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or("Не удалось определить имя INF.")?;
+    if !inbox {
+        backup_preflight(work, source_folder).map_err(|(_, message)| message)?;
+    }
     let root = crate::packages::work_directory(&work.join("backups"))?;
     let staging = tempfile::Builder::new()
         .prefix(".pending-")
@@ -278,7 +375,12 @@ pub fn backup_current(
         let files = staging.path().join("package");
         std::fs::create_dir(&files).map_err(backup_io)?;
 
-        let mut report = crate::packages::inspect(&source, &work.join("packages"), &inventory)?;
+        let mut report = crate::packages::inspect_cancellable(
+            &source,
+            &work.join("packages"),
+            &inventory,
+            cancel,
+        )?;
         let driver = report
             .drivers
             .pop()
@@ -300,7 +402,7 @@ pub fn backup_current(
             return Err("Пакет текущего драйвера не прошёл проверку файлов, класса, аппаратного ID или версии. Копия не сохранена.".into());
         }
 
-        crate::packages::copy_backup_files(source_folder, &files, &driver)?;
+        crate::packages::copy_backup_files(source_folder, &files, &driver, cancel)?;
         let catalog = driver
             .catalog_name
             .ok_or("В текущем пакете отсутствует CAT.")?;
@@ -344,6 +446,10 @@ pub fn backup_current(
     checksum.sync_all().map_err(backup_io)?;
     drop(checksum);
 
+    // After the rename the copy is saved and must be reported as saved, so this is the last place a cancel is honoured.
+    if cancel.load(Ordering::Acquire) {
+        return Err("Операция отменена.".into());
+    }
     let id = staging
         .path()
         .file_name()
@@ -759,6 +865,8 @@ fn backup_hashes(
 #[cfg(test)]
 mod binding_sandbox;
 
+pub(crate) mod backup_all;
+pub use backup_all::{BackupAllProgress, BackupAllReport};
 pub(crate) mod history;
 mod recovery;
 pub(crate) mod restore_point;
@@ -773,6 +881,42 @@ mod tests {
         assert!(parse_version("1.10.0.0") > parse_version("1.9.0.0"));
         assert_eq!(parse_version("1.1.0"), None);
         assert_eq!(parse_version("1.1.0.65536"), None);
+    }
+
+    #[test]
+    fn backup_space_rule_table() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert!(space_rule(GIB, None).is_ok());
+        assert_eq!(space_rule(GIB + 1, None).unwrap_err().0, "too_large");
+        assert!(space_rule(GIB, Some(2 * GIB + BACKUP_RESERVE)).is_ok());
+        assert_eq!(
+            space_rule(GIB, Some(2 * GIB + BACKUP_RESERVE - 1))
+                .unwrap_err()
+                .0,
+            "no_space"
+        );
+        assert_eq!(
+            space_rule(0, Some(BACKUP_RESERVE - 1)).unwrap_err().0,
+            "no_space"
+        );
+        assert!(space_rule(0, Some(BACKUP_RESERVE)).is_ok());
+        // Over the limit wins over the free-space check, and a huge size does not overflow.
+        assert_eq!(
+            space_rule(u64::MAX, Some(u64::MAX)).unwrap_err().0,
+            "too_large"
+        );
+        assert!(space_rule(1, Some(u64::MAX)).is_ok());
+    }
+
+    #[test]
+    fn folder_size_sums_nested_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("a.bin"), [0u8; 10]).unwrap();
+        std::fs::write(dir.path().join("sub").join("b.bin"), [0u8; 5]).unwrap();
+        assert_eq!(folder_bytes(dir.path()).unwrap(), 15);
+        assert!(folder_bytes(&dir.path().join("missing")).is_err());
+        assert!(free_bytes(dir.path()).is_some_and(|free| free > 0));
     }
 
     #[test]

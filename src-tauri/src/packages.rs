@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub(crate) const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 const MAX_INF: u64 = 8 * 1024 * 1024;
 const MAX_EXTRACTED: u64 = 4 * 1024 * 1024 * 1024;
-const MAX_DIRECT_PAYLOAD: u64 = 1024 * 1024 * 1024;
+pub(crate) const MAX_DIRECT_PAYLOAD: u64 = 1024 * 1024 * 1024;
 const MAX_ENTRIES: usize = 20_000;
 const REPARSE_POINT: u32 = 0x400;
 
@@ -525,6 +525,7 @@ pub fn copy_backup_files(
     source: &Path,
     target: &Path,
     driver: &DriverReport,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     if !driver.files_verified
         || !driver.issues.is_empty()
@@ -533,7 +534,6 @@ pub fn copy_backup_files(
         return Err("Состав пакета не подтверждён каталогом.".into());
     }
     let mut remaining = MAX_DIRECT_PAYLOAD;
-    let cancel = AtomicBool::new(false);
     for evidence in &driver.files {
         let relative = checked_relative(&evidence.path)?;
         if !regular_file_within(source, &relative)? {
@@ -542,8 +542,8 @@ pub fn copy_backup_files(
         let destination = target.join(&relative);
         fs::create_dir_all(destination.parent().ok_or("Некорректный путь копии.")?)
             .map_err(error)?;
-        let (hash, length) = copy_file(&source.join(&relative), &destination, remaining, &cancel)?;
-        if hash != evidence.sha256 || digest_file(&destination, &cancel)? != evidence.sha256 {
+        let (hash, length) = copy_file(&source.join(&relative), &destination, remaining, cancel)?;
+        if hash != evidence.sha256 || digest_file(&destination, cancel)? != evidence.sha256 {
             return Err("Файл пакета изменился во время создания копии.".into());
         }
 
@@ -558,7 +558,7 @@ pub fn copy_backup_files(
     Ok(())
 }
 
-fn digest_file(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
+pub(crate) fn digest_file(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
     let (sha256, _) = read_digest(
         &mut File::open(path).map_err(error)?,
         None,

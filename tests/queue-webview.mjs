@@ -932,6 +932,133 @@ async function testCatalogSearch(app) {
   assert.equal(result.beforeRescan, true);
   assert.deepEqual(result.rescan, { group: false, cached: 0 });
 }
+async function testBackupAll(app) {
+  await until("Backup-all test needs an idle app", () => app.evaluate("!busy"));
+  const result = await app.evaluate(`(async () => {
+    const core = window.__TAURI__.core;
+    const saved = { backupLibrary };
+    const calls = [];
+    const hostile = '<img src=x onerror="window.backupXss=1">';
+    const forbidden = ["apply_driver_update", "preview_installation", "create_driver_backup", "restore_driver_backup",
+      "rollback_driver_with_windows"];
+    let run = null;
+    window.backupXss = undefined;
+    window.__TAURI__.core = { ...core, Channel: class { onmessage = null; }, invoke: async (name, args) => {
+      calls.push(name);
+      if (forbidden.includes(name)) throw Error("Unexpected call " + name);
+      if (name === "backup_all_drivers") {
+        const channel = args.onProgress;
+        channel.onmessage({ done: 0, total: 3, current: "Device A" });
+        channel.onmessage({ done: 1, total: 3, current: "Device B" });
+        return new Promise((resolve, reject) => { run = { channel, resolve, reject }; });
+      }
+      if (name === "cancel_backup_all") return true;
+      if (name === "list_driver_backups") return [];
+      return core.invoke(name, args);
+    } };
+    const text = id => byId(id).textContent;
+    const idle = async () => {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      while (busy) await new Promise(resolve => setTimeout(resolve, 20));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    };
+    const started = async () => {
+      while (!run) await new Promise(resolve => setTimeout(resolve, 10));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    };
+    const item = (name, outcome, extra = {}) => ({ instanceId: "ROOT\\\\" + name, deviceName: name, publishedInf: "oem1.inf",
+      driverVersion: "1.2.3.4", provider: "Vendor", outcome, detail: null, directory: null, ...extra });
+    const out = {};
+    try {
+      selectTab(byId("backups-tab"), true);
+      await idle();
+      byId("backup-all").click();
+      await started();
+      out.during = { busy, disabled: byId("backup-all").disabled, cancelHidden: byId("cancel-backup-all").hidden,
+        cancelDisabled: byId("cancel-backup-all").disabled, progressHidden: byId("backup-all-progress").hidden,
+        progress: [byId("backup-all-progress").value, byId("backup-all-progress").max], status: text("library-status") };
+      byId("cancel-backup-all").click();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      run.channel.onmessage({ done: 2, total: 3, current: "Device C" });
+      out.cancel = { status: text("library-status"), calls: calls.filter(name => name === "cancel_backup_all").length };
+      run.resolve({ total: 6, cancelled: false, skippedInbox: 2, items: [
+        item(hostile, "saved", { provider: hostile, directory: hostile }),
+        item("Second", "saved"), item("Big GPU", "too_large", { detail: "Пакет драйвера занимает 3000 МБ." }),
+        item("Full disk", "no_space", { detail: hostile }), item("Broken", "failed", { detail: "Не удалось." }),
+        item("Old", "already_saved")
+      ] });
+      await idle();
+      out.report = { rows: byId("backup-all-list").children.length, text: text("backup-all-list"),
+        images: byId("backups").querySelectorAll("img").length, xss: window.backupXss, count: text("backup-all-count"),
+        shown: !byId("backup-all-result").hidden, status: text("library-status"), tone: byId("library-status").dataset.tone,
+        cancelHidden: byId("cancel-backup-all").hidden, progressHidden: byId("backup-all-progress").hidden, busy,
+        enabled: !byId("backup-all").disabled, listed: calls.filter(name => name === "list_driver_backups").length };
+
+      run = null;
+      byId("backup-all").click();
+      await started();
+      run.reject("Диск недоступен.");
+      await idle();
+      out.rejected = { status: text("library-status"), tone: byId("library-status").dataset.tone,
+        cancelHidden: byId("cancel-backup-all").hidden, progressHidden: byId("backup-all-progress").hidden, busy };
+
+      run = null;
+      byId("backup-all").click();
+      await started();
+      run.resolve({ total: 5, cancelled: true, skippedInbox: 2, items: [item("First", "saved")] });
+      await idle();
+      out.cancelled = { status: text("library-status"), tone: byId("library-status").dataset.tone };
+
+      run = null;
+      byId("backup-all").click();
+      await started();
+      run.resolve({ total: 0, cancelled: false, skippedInbox: 0, items: [] });
+      await idle();
+      out.none = { status: text("library-status"), tone: byId("library-status").dataset.tone };
+      return out;
+    } finally {
+      window.__TAURI__.core = core;
+      backupLibrary = saved.backupLibrary;
+      backupAllReport = null;
+      byId("backup-all-result").hidden = true;
+    }
+  })()`, true);
+  assert.equal(result.during.busy, true);
+  assert.equal(result.during.disabled, true);
+  assert.equal(result.during.cancelHidden, false);
+  assert.equal(result.during.cancelDisabled, false);
+  assert.equal(result.during.progressHidden, false);
+  assert.deepEqual(result.during.progress, [1, 3]);
+  assert.equal(result.during.status, "Копирование 2 из 3: Device B");
+  assert.equal(result.cancel.status, "Остановка копирования…", "A late progress message replaced the stop status");
+  assert.equal(result.cancel.calls, 1);
+  const { report } = result;
+  assert.equal(report.rows, 6);
+  assert.equal(report.images, 0);
+  assert.equal(report.xss, undefined);
+  assert.ok(report.text.includes('<img src=x onerror="window.backupXss=1">'), "Hostile text was not shown as plain text");
+  for (const label of ["Сохранено", "Копия уже есть", "Слишком большой пакет", "Недостаточно места на диске", "Не сохранено"]) {
+    assert.ok(report.text.includes(label), "Missing label " + label);
+  }
+  assert.equal(report.count, "6");
+  assert.equal(report.shown, true);
+  assert.match(report.status, /Сохранено 3 из 6\./);
+  assert.match(report.status, /Из них уже были: 1\./);
+  assert.match(report.status, /Не сохранено: 3\./);
+  assert.match(report.status, /«Big GPU»: Пакет драйвера занимает 3000 МБ\./);
+  assert.match(report.status, /Встроенные драйверы Windows не копируются \(2\)\./);
+  assert.equal(report.tone, "warning");
+  assert.equal(report.cancelHidden, true);
+  assert.equal(report.progressHidden, true);
+  assert.equal(report.busy, false);
+  assert.equal(report.enabled, true);
+  assert.ok(report.listed >= 1, "The backup library was not refreshed after the run");
+  assert.deepEqual(result.rejected, { status: "Не удалось сохранить драйверы. Диск недоступен.", tone: "error",
+    cancelHidden: true, progressHidden: true, busy: false });
+  assert.match(result.cancelled.status, /^Копирование остановлено\. Сохранено 1 из 5\. .*\(2\)\.$/);
+  assert.equal(result.cancelled.tone, "warning");
+  assert.deepEqual(result.none, { status: "Сторонних драйверов у подключённых устройств нет.", tone: "ok" });
+}
 async function testWebview() {
   const writer = launch();
   const first = await attach();
@@ -1365,6 +1492,7 @@ async function testWebview() {
   assert.equal(finishedProgress.detail, "");
   await testCachedUpdates(first);
   await testCatalogSearch(first);
+  await testBackupAll(first);
   await testQueueIntakeAndPackageSelection(first);
   await first.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: false });
   try {

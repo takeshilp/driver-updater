@@ -221,6 +221,9 @@
         <button id="show-backup-library" class="button" type="button" aria-pressed="true" aria-controls="backup-library">Резервные копии</button>
         <button id="show-recent-changes" class="button" type="button" aria-pressed="false" aria-controls="recent-driver-changes">Журнал операций</button>
         <button id="refresh-backups" class="button" type="button">Обновить список</button>
+        <button id="backup-all" class="button" type="button">Сохранить все драйверы</button>
+        <button id="cancel-backup-all" class="button" type="button" hidden>Остановить</button>
+        <progress id="backup-all-progress" aria-label="Сохранение драйверов" hidden></progress>
         <p id="library-status" class="status" role="status"></p>
       </div>
       <section id="recent-driver-changes" class="card list-card" aria-labelledby="recent-changes-title" hidden>
@@ -234,6 +237,10 @@
         </div>
         <ul id="recent-change-list" class="result-list recent-change-list"></ul>
         <p id="recent-change-empty" class="empty" role="status"></p>
+      </section>
+      <section id="backup-all-result" class="card list-card" aria-labelledby="backup-all-title" hidden>
+        <div class="card-header"><h2 id="backup-all-title">Сохранение всех драйверов</h2><span id="backup-all-count" class="label"></span></div>
+        <ul id="backup-all-list" class="result-list recent-change-list"></ul>
       </section>
       <div id="backup-library" class="split">
         <section class="card list-card" aria-labelledby="backup-title">

@@ -26,6 +26,7 @@ struct AppState {
     portable_root: Option<PathBuf>,
     update_cancel: Mutex<Option<ActiveSearch>>,
     package_cancel: Mutex<Option<ActivePackage>>,
+    backup_cancel: Mutex<Option<Arc<AtomicBool>>>,
     staged_offline_set: Arc<Mutex<Option<OfflineSet>>>,
     opened_offline_set: Arc<Mutex<Option<OfflineSet>>>,
     change_in_progress: Arc<AtomicBool>,
@@ -1282,6 +1283,43 @@ async fn create_driver_backup(
 }
 
 #[tauri::command]
+async fn backup_all_drivers(
+    state: State<'_, AppState>,
+    on_progress: tauri::ipc::Channel<installation::BackupAllProgress>,
+) -> AppResult<installation::BackupAllReport> {
+    // Held for the whole batch: blocks closing the window, the self-update restart, and applying or restoring a driver.
+    let guard = ChangeGuard::acquire(&state.change_in_progress)
+        .ok_or("Дождитесь завершения текущей операции.")?;
+    let token = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = lock(&state.backup_cancel)?;
+        if active.is_some() {
+            return Err("Резервное копирование уже выполняется.".into());
+        }
+        *active = Some(token.clone());
+    }
+    let work = state.work.clone();
+    let result = blocking(move || {
+        let _guard = guard;
+        installation::backup_all::run(&work, &token, |progress| {
+            let _ = on_progress.send(progress);
+        })
+    })
+    .await;
+    *lock(&state.backup_cancel)? = None;
+    result
+}
+
+#[tauri::command]
+fn cancel_backup_all(state: State<'_, AppState>) -> AppResult<bool> {
+    if let Some(token) = lock(&state.backup_cancel)?.as_ref() {
+        token.store(true, Ordering::Release);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
 async fn list_driver_backups(
     state: State<'_, AppState>,
     instance_id: Option<String>,
@@ -1621,6 +1659,7 @@ fn main() {
                 portable_root: update_root.clone(),
                 update_cancel: Mutex::new(None),
                 package_cancel: Mutex::new(None),
+                backup_cancel: Mutex::new(None),
                 staged_offline_set: Arc::new(Mutex::new(None)),
                 opened_offline_set: Arc::new(Mutex::new(None)),
                 change_in_progress,
@@ -1684,6 +1723,8 @@ fn main() {
             preview_queue_installation,
             end_queue_plan,
             create_driver_backup,
+            backup_all_drivers,
+            cancel_backup_all,
             list_driver_backups,
             verify_driver_backup,
             restore_driver_backup,

@@ -47,3 +47,25 @@ Verified ones only: symptom -> cause -> fix -> how it was verified. Codex-era fi
   window's own UIA name, not a descendant, on Windows 11 26300; the .NET Framework UIA client offers no InvokePattern on Win32 dialog buttons.
 - Fix: a UTF-8 BOM, the title checked on the window, and the "Да" button pressed with `BM_CLICK` sent to its window handle.
 - Verified: `TestUpgrade` from the public 0.2.0, 0.7.0, 0.8.1 and 1.2.4 to the public 1.2.5 passed. Any new `.ps1` with non-ASCII text needs a BOM.
+
+## A package over 1 GiB (NVIDIA) could not be backed up, with a misleading message (2026-12-12)
+- Symptom: for the NVIDIA display driver (`oem127.inf`, `nv_dispi.inf`, 2.94 GB in the driver store, 218 files) every backup attempt copied about
+  1 GB first and then showed "Пакет текущего драйвера не прошёл проверку файлов, класса, аппаратного ID или версии. Копия не сохранена."
+- Cause: `backup_current` inspects the driver-store INF, which copies payload files into `packages/inspect-*` until `MAX_DIRECT_PAYLOAD` (1 GiB) is
+  used up; the size error becomes an `unsupported_layout` issue and the backup check reports it as a failed verification. A backup is required before an
+  update, so a device whose package is over 1 GiB cannot be updated through the app at all.
+- Fix: `backup_preflight` (`installation.rs`) sums the package folder first and refuses a folder over 1 GiB (`too_large`: "Пакет драйвера занимает N МБ;
+  копии больше 1024 МБ не поддерживаются.") or a disk with less than two copies plus 1 GiB free (`no_space`), before any copy; the single-device path and
+  the batch share it. The limit itself is unchanged (raising it is a roadmap item, see `docs/roadmap.md` 1.4.0).
+- Verified: unit test `backup_space_rule_table` for the limit and the space rule; the folder size and free-space readers by `folder_size_sums_nested_files`.
+  The measurement (50 devices, 45 packages, 2.94 GB NVIDIA) was read-only on 2026-12-11. The host run of the batch needs the owner's consent (see `development.md`).
+
+## Most third-party drivers cannot be backed up, so they cannot be updated either (2026-12-12, open)
+- Symptom: the host test of "Сохранить все драйверы" (owner-approved, a tempdir copy) saved 19 of 50 devices on the owner's PC; 30 failed
+  with "Пакет текущего драйвера не прошёл проверку файлов, класса, аппаратного ID или версии", 1 was over 1 GiB (NVIDIA). A backup is required
+  before an update, so these devices cannot be updated through the app at all.
+- Causes (temporary diagnostic print in `backup_current`, not committed): 26 devices get `unsupported_layout` from `inf::Inf::layout`, which
+  rejects any INF with `Include`/`Needs`/`CopyINF`/`CopyFilesOnly`, an empty copy section, or a copied file missing from `SourceDisksFiles`
+  (common: HID drivers include `input.inf`, audio drivers `ks.inf`/`wdmaudio.inf`); 4 AMD devices are bound through a compatible id while the
+  backup check requires a hardware-id candidate.
+- Fix: roadmap 1.4.0 item 4 (dev cycle with a Fable critic: package verification and binding are touched).

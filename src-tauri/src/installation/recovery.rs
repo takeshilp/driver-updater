@@ -70,7 +70,12 @@ impl<'a> PreparedBinding<'a> {
             (2, None, Some(driver)) => {
                 let copy = private.0.join("package");
                 std::fs::create_dir(&copy).map_err(|error| error.to_string())?;
-                crate::packages::copy_backup_files(&directory.join("package"), &copy, &driver)?;
+                crate::packages::copy_backup_files(
+                    &directory.join("package"),
+                    &copy,
+                    &driver,
+                    &std::sync::atomic::AtomicBool::new(false),
+                )?;
                 BindingTarget::Oem(package_fingerprint(&driver)?)
             }
             _ => {
@@ -141,6 +146,7 @@ impl<'a> PreparedBinding<'a> {
             source.parent().ok_or("Папка INF недоступна.")?,
             &copy,
             driver,
+            &std::sync::atomic::AtomicBool::new(false),
         )?;
         Ok(Self {
             private,

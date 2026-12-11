@@ -138,6 +138,8 @@ h3 { font-size: 15px; }
 .driver-result .button, #return-from-recovery { min-height: 32px; padding: 4px 10px; }
 #return-from-recovery { align-self: flex-start; }
 #recent-driver-changes { flex: 1; }
+#backup-all-result { flex: 0 1 auto; max-block-size: 45%; }
+#backup-all-progress { inline-size: 10rem; accent-color: var(--accent); }
 .recent-change-list { list-style: none; margin: 0; padding: 0; }
 .recent-change-list .detail-item { overflow-wrap: anywhere; }
 .offline-package-flow summary { width: fit-content; color: var(--muted); font-weight: 600; cursor: pointer; }

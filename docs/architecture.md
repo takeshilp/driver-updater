@@ -15,6 +15,11 @@
 - `packages.rs` + `packages/`: `inf.rs` (INF parse, catalog check with `WinVerifyTrust`/`CryptCATAdmin`), `archive.rs` (CAB/ZIP extraction, path safety),
   `download.rs` (resumable downloads with limits and cancel), `bundle.rs` (portable single-driver ZIP), `offline.rs` (offline sets: 2+ drivers, size limits).
 - `installation.rs`: plan (`InstallationPreview`, `allows_update`), current binding check, package fingerprint, backup of the current driver.
+- `installation/backup_all.rs`: "Save all drivers" (`backup_all_drivers` / `cancel_backup_all`, progress over a `Channel`, `ChangeGuard` for the whole
+  batch). One ordinary backup per present device on an `oemN.inf` driver, made by the unchanged `backup_current` path (`backup_current_cancellable`
+  adds a cancel token); a device that already has a copy of the same package, confirmed by the manifest hash plus the INF and CAT hashes against the
+  driver store, is reported "already saved" and not copied again. `backup_preflight` (also run by the single-device path) refuses a package folder
+  over 1 GiB (`too_large`) or too little free disk space (`no_space`) before anything is copied. The report is not stored.
 - `installation/history.rs`: operation journal under `.data/history`, `launch` of the elevated child, reconciliation after a crash or restart.
 - `installation/restore_process.rs`: the elevated child (`--restore-driver <request>`, `ShellExecuteEx` runas), request validation, exit codes.
 - `installation/recovery.rs`: the change itself in the child: `SetupCopyOEMInfW`, `DiInstallDevice`, `DiRollbackDriver`, backup restore.

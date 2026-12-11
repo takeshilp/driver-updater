@@ -13,7 +13,7 @@
 ## Tests
 | What | Command | Notes |
 |---|---|---|
-| Unit | `.\dev.ps1 Test` | ~1 min cold; 77 pass, 7 ignored (2026-12-12) |
+| Unit | `.\dev.ps1 Test` | ~1 min cold; 82 pass, 8 ignored (2026-12-12) |
 | Lint | `.\dev.ps1 Clippy` | `-D warnings`, also in CI |
 | UI | build with `--features tauri/custom-protocol`, then `node tests/queue-webview.mjs` | Launches the debug exe hidden with a CDP port, fakes Tauri calls for destructive paths, ~5 s. Leaves `.local/queue-webview-*` |
 | Driver install/rollback | `.\dev.ps1 TestBinding [-OemFixture <dir> -UpdateFixture <cab/zip>]` | Windows Sandbox only, synthetic device; leaves `.local/sandbox-binding-*`. With `-OemFixture` it also makes a real restore point (`docs/restore-point.md`); host timeout 300 s |
@@ -22,6 +22,11 @@
 | Performance | `node tests/queue-webview.mjs --inventory-performance`, `--queue-performance`, `--windows-update-performance` | Live, read-only |
 
 The ignored unit tests are the sandbox, portable-upgrade and live GitHub release tests; run them only through `dev.ps1`.
+One ignored test, `installation::backup_all::tests::backs_up_every_oem_device_without_touching_existing_copies`, needs the owner's consent: it
+copies every installed OEM driver package (about 130 MB here, the 2.9 GB NVIDIA package is refused) into a tempdir under `.local/tmp` through the real
+`backup_all::run`, verifies each copy, runs the batch again (nothing is copied twice), cancels one run midway and checks that a `backup-SENTINEL1` and a
+`.pending-old` folder planted beforehand stay byte-identical. It changes no driver and writes nothing outside the tempdir. Run it with
+`cargo test --manifest-path src-tauri/Cargo.toml backs_up_every_oem -- --ignored --nocapture` and the `dev.ps1` env; it prints the device counts and the time of run 1.
 One more ignored test, `catalog::tests::live_catalog_search`, is a read-only live request to catalog.update.microsoft.com (a search and one download
 dialog): `cargo test --manifest-path src-tauri/Cargo.toml live_catalog -- --ignored` with the `dev.ps1` env. The other catalog tests use pages saved in
 `src-tauri/fixtures/catalog/` (`search-results.html`, `search-empty.html`, `download-dialog.html`, captured 2026-12-11 with

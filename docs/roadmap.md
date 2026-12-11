@@ -65,13 +65,29 @@ un-migrated 0.1.0 answered "Да" showed its update error and stayed intact (`ve
 
 ## 1.4.0 — backups
 1. **Back up all third-party drivers** (dev). One action: for each present device on an OEM driver (`oem*.inf`), call the existing unelevated
-   `backup_current` once per driver package (dedupe by package fingerprint), with progress and cancel; skip in-box drivers; report what was
+   `backup_current` once per device (a copy is bound to one instance id, so a shared package is copied once per device it serves; here 5 packages,
+   ~3 MB), skipping devices that already have a confirmed copy of the same package, with progress and cancel; skip in-box drivers; report what was
    saved and what failed. Optionally save the result as an offline set (existing format) for reinstalling Windows.
-2. **Backup library: sizes and deletion** (dev; dataLoss). Show each backup's size and total; delete a chosen backup after a check that no
+   **Done 2026-12-12** (`installation/backup_all.rs`, button "Сохранить все драйверы" on "Восстановление"). Measured on this PC: 50 present devices on
+   `oemN.inf` in 45 packages, 3.06 GB in the driver store, of which `nv_dispi.inf` (NVIDIA display, 218 files) is 2.94 GB. `MAX_DIRECT_PAYLOAD` is
+   1 GiB, so that package cannot be backed up and **NVIDIA cannot be updated through the app** (an update needs a backup first); the batch lists it as
+   "Слишком большой пакет" and the single-device path now says so up front instead of copying 1 GB and failing with a misleading message. Raising the
+   limit is a separate item: it must also raise the inspection of copies, `verify_backup` and the elevated restore, and the disk budget (inspection
+   stages one copy, the backup is the second). Not done: saving the result as an offline set (sets hold 2..16 bundles up to 2 GiB); a shared scan
+   snapshot (each device scans twice, ~0.17 s each).
+2. **Backup library: sizes and deletion** (dev; dataLoss). Also sweep the leftovers of a killed backup: `backups/.pending-*` and
+   `packages/inspect-*` (ignored by `list_backups`, never removed today); the sweep must not touch any `backup-*` folder. Show each backup's size and total; delete a chosen backup after a check that no
    journal record still needs it (pending update or restart confirmation); never delete the newest backup of a device without a confirmation.
    Uniinstaller's `docs/backups.md` has the order and checks to reuse.
 3. **Devices without a driver first** (small, UI). Problem code 28 devices sorted to the top of the device list with "Найти драйвер" that
    starts the catalog search from 1.3.0.
+
+4. **Back up and update drivers whose INF includes system INFs** (dev; security; first in line after item 2). On the owner's PC 26 of 50
+   third-party drivers fail inspection with `unsupported_layout` (`Include`/`Needs` of in-box INFs such as `input.inf` or `ks.inf`,
+   `CopyINF`, empty copy sections, files supplied by an included INF) and 4 AMD devices are bound through a compatible id, which the backup
+   check refuses. Both block backups and therefore updates (see `bugs.md`, 2026-12-12). Plan which layouts can be verified safely (included
+   INFs only from `%windir%\INF`, signed by Windows) and whether a compatible-id binding may be backed up when Windows itself chose it, without
+   weakening the binding chain; Fable critic.
 
 ## 1.5.0 — redesign (owner's spec, 2026-12-12)
 Spec: `docs/design/redesign.md`; mockups `docs/design/light.png`, `dark.png`, `transparent.png`, `appearance.png` (the Driver Updater part of
