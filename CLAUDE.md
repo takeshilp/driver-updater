@@ -23,10 +23,14 @@ Written by Codex up to 1.2.3 (2026-12-10, then in `D:\codex\updater`); continued
    GitHub releases after every check in `docs/development.md` "Release" passes; never force-push. Release commits bump the version in
    `src-tauri/Cargo.toml`, `Cargo.lock` and `tauri.conf.json` together ("... in X.Y.Z").
 7. Uniinstaller (`D:\5Claude\uniinstaller`) is developed at the same time by another session: Windows Sandbox runs one instance at a time,
-   so check that no `WindowsSandbox*` process runs before a sandbox test, and never touch that repo or `~/.claude/skills/dev/settings.json`.
+   so check that no `WindowsSandbox`, `WindowsSandboxClient` or `WindowsSandboxRemoteSession` process runs before a sandbox test
+   (`WindowsSandboxServer` stays up with no sandbox open; `tests/Invoke-SandboxBinding.ps1` refuses on its own), and never touch that repo
+   or `~/.claude/skills/dev/settings.json`.
+8. Roadmap items follow `docs/dev-cycle.md`: planner, critic and coder agents, up to three at once in a pipeline, one coder at a time.
 
 ## Docs
 - `docs/development.md`: setup, env, tests (unit, UI, sandbox, upgrade), release and signing, CI.
+- `docs/dev-cycle.md`: how roadmap items are built: roles and models, one item's steps, the three-stage pipeline, rules for agent prompts.
 - `docs/architecture.md`: code map, data folder layout, the binding chain from scan to installation, self-update.
 - `docs/restore-point.md`: the optional Windows restore point made by the elevated child before a driver change.
 - `docs/roadmap.md`: the plan after 1.2.4: releases 1.2.5 to 1.4.0 item by item, measurements, rejected ideas.

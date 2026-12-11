@@ -75,6 +75,11 @@ $config = Join-Path $session 'binding.wsb'
 
 $exitFile = Join-Path $outputDir 'exit.txt'
 $logFile = Join-Path $outputDir $(if ($Restart) { 'after.log' } else { 'test.log' })
+# Windows Sandbox runs one instance and Uniinstaller's lab shares it. WindowsSandboxServer stays up with no sandbox open, so it is not listed.
+$running = @(Get-Process -Name WindowsSandbox, WindowsSandboxClient, WindowsSandboxRemoteSession -ErrorAction SilentlyContinue)
+if ($running.Count) {
+    throw "Windows Sandbox is already running ($(($running | ForEach-Object Name | Sort-Object -Unique) -join ', ')): wait until it closes."
+}
 try {
     Start-Process -FilePath (Join-Path $env:windir 'System32/WindowsSandbox.exe') -ArgumentList ('"' + $config + '"') -WindowStyle Hidden
     $timeout = if ($Restart) { 120 } elseif ($OemFixture) { 300 } else { 90 }
