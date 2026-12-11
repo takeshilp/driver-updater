@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { openSync, readFileSync } from "node:fs";
 import { access, mkdtemp, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -54,9 +55,27 @@ function launch() {
   } else {
     env.DRIVERUPDATER_RUST_WORKDIR = work;
   }
-  const child = spawn(binary, { cwd: profileRoot, windowsHide: true, stdio: "ignore", env });
+  // The profile migration check must not add files to the portable profile, so only test work folders keep the app's output.
+  const log = profileRoot ? null : join(work, `app-${children.length}.log`);
+  const output = log ? openSync(log, "a") : "ignore";
+  const child = spawn(binary, { cwd: profileRoot, windowsHide: true, stdio: ["ignore", output, output], env });
+  child.log = log;
   children.push(child);
   return child;
+}
+
+async function launchDiagnostics() {
+  const lines = children.map(child => {
+    const tail = child.log ? readFileSync(child.log, "utf8").slice(-2000) : "(output not kept)";
+    return `pid ${child.pid}, exit ${child.exitCode ?? "running"}, signal ${child.signalCode ?? "none"}\n${tail}`;
+  });
+  try {
+    const list = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000) });
+    lines.push(`/json/list: ${await list.text()}`);
+  } catch (error) {
+    lines.push(`/json/list unreachable: ${error.message}`);
+  }
+  return lines.join("\n");
 }
 
 async function until(description, check, timeoutMs = 30000) {
@@ -92,6 +111,7 @@ function ownsDebugPort(child) {
 }
 
 async function attach(exclude, child) {
+  // GitHub runners start WebView2 cold; 30 s is enough locally.
   const tab = await until("No application WebView", async () => {
     if (child && !ownsDebugPort(child)) return null;
     try {
@@ -102,6 +122,8 @@ async function attach(exclude, child) {
         new URL(tab.url).hostname === "tauri.localhost" && tab.webSocketDebuggerUrl &&
         (!child || tab.webSocketDebuggerUrl.startsWith(`ws://127.0.0.1:${port}/`)));
     } catch { return null; }
+  }, process.env.CI ? 90000 : 30000).catch(async error => {
+    throw Error(`${error.message}\n${await launchDiagnostics()}`);
   });
   const socket = new WebSocket(tab.webSocketDebuggerUrl);
   sockets.push(socket);

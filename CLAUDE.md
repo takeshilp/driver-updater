@@ -19,7 +19,8 @@ Written by Codex up to 1.2.3 (2026-12-10, then in `D:\codex\updater`); continued
 3. Do not weaken a safety check, a binding check (inspection id, snapshot, plan id) or a test to make something pass.
 4. Every known limit gets a comment `// shortcut: <the limit>, <when to upgrade>`.
 5. UI strings and user-facing errors are Russian; code comments and docs are English.
-6. Commit on a `claude/<name>` branch; no push, tag, GitHub release or merge into `main` without the owner. Release commits bump the version in
+6. Commit on a `claude/<name>` branch. For the roadmap the owner allows (2026-12-11) pushing `claude/*`, fast-forwarding `main` and publishing
+   GitHub releases after every check in `docs/development.md` "Release" passes; never force-push. Release commits bump the version in
    `src-tauri/Cargo.toml`, `Cargo.lock` and `tauri.conf.json` together ("... in X.Y.Z").
 7. Uniinstaller (`D:\5Claude\uniinstaller`) is developed at the same time by another session: Windows Sandbox runs one instance at a time,
    so check that no `WindowsSandbox*` process runs before a sandbox test, and never touch that repo or `~/.claude/skills/dev/settings.json`.

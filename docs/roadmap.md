@@ -23,8 +23,10 @@ Every release: `.\dev.ps1 Test`, `Clippy`, UI test, `Publish`, `TestPortable`, `
 3. **Trim the .NET bridge payload** (small). It only exists so 0.1.0 (.NET, 7 downloads) can update. Drop diagnostic files from the publish
    (`mscordaccore*`, `mscordbi`, `Microsoft.DiaSymReader.Native.amd64.dll`, ~6 MB) via `-p:...` / a post-publish whitelist, keep the four files
    `New-LegacyCompatiblePayload.ps1` checks. Verify by downloading the public 0.1.0 zip into `.local/release/public-0.1.0` and running
-   `TestUpgrade` from it (the bridge is only exercised by 0.1.0). Owner decision: keep 0.1.0 support at all? Dropping it removes ~20 MB
-   unpacked, ~8 MB zip, and the `migration/` folder.
+   `TestUpgrade` from it (the bridge is only exercised by 0.1.0).
+   **Owner decision (2026-12-11): drop 0.1.0 support** — remove the bridge from the payload and the `migration/` folder (~20 MB unpacked,
+   ~8 MB zip, no .NET in the build). Check first what 0.1.0's updater does with a bridge-less release: refusing to update is acceptable,
+   a broken 0.1.0 install is not. Verify every Rust public version (0.2.0 .. 0.8.1, 1.2.4) still upgrades.
 4. **Lock helper** (small). 55 copies of `.lock().map_err(|error| error.to_string())?` -> one `fn locked<T>(&Mutex<T>) -> AppResult<MutexGuard<T>>`.
    Pure refactor, no behavior change; tests must stay identical.
 5. **Restore point "off" in the sandbox** (small, sandbox). `Disable-ComputerRestore C:` in the guest, expect `off` and the Yes/No dialog
@@ -44,7 +46,7 @@ Every release: `.\dev.ps1 Test`, `Clippy`, UI test, `Publish`, `TestPortable`, `
    existing `download_and_inspect` path, which already verifies catalogs and signatures and binds the result to the device. Only
    `catalog.update.microsoft.com` and its download hosts; size limits as today; HTML parsing without a new dependency if possible
    (regex over the stable table ids), with fixtures from real pages (`.local/update-oem-fixture/search-*.html` exists).
-   Risk: the site is not an API and may change; failure must fall back to "Открыть каталог в браузере".
+   Risk: the site is not an API and may change; failure must fall back to "Открыть каталог в браузере". Owner approved (2026-12-11).
    This is the feature that finds newer drivers than Windows Update offers.
 
 ## 1.4.0 — backups
