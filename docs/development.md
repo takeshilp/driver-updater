@@ -25,15 +25,18 @@ The ignored unit tests are the sandbox, portable-upgrade and live GitHub release
 
 ## Release
 1. Bump the version in `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`.
-2. `.\dev.ps1 Publish`: release build, `migration/New-LegacyCompatiblePayload.ps1` (a .NET launcher so pre-Rust portable builds can update),
-   ZIP, manifest with archive and payload SHA-256, ECDSA P-256 signature by OpenSSL with `.local/signing/update-key.pem`.
+2. `.\dev.ps1 Publish`: release build, payload `driver-updater.exe` + `portable-release.flag`, ZIP, manifest with archive and payload SHA-256, ECDSA P-256 signature by OpenSSL with `.local/signing/update-key.pem`.
    The public key is `KEY` in `src-tauri/src/self_update.rs`.
 3. Before publishing: `.\dev.ps1 TestPortable` and `.\dev.ps1 TestLocalUpgrade -FromVersion <last public>` (uses `.local/release/public-<v>`).
    The `panicked ... os error 183` line in the upgrade log is the test's intended failed-start case.
+   Never run `Publish` while the version equals a public release: it overwrites `.local/release/<v>`; public fixtures live in
+   `.local/release/public-<v>`.
 4. Only on the owner's explicit request: fast-forward `main`, then
    `gh release create v<v> --target main --title "Driver Updater <v>" --notes-file <notes> --latest <zip> <manifest.json> <manifest.sig>`
    (`--target` needs a branch or a full SHA). Notes in Russian, style of the previous release. Check afterwards that the downloaded zip's SHA-256
    equals the manifest's and that `releases/latest` is the new tag: the self-updater reads it.
+   After `gh release create`: `TestUpgrade` from 0.2.0, 0.7.0, 0.8.1 and the previous public version; on a failure
+   `gh release edit v<previous> --latest`.
 - History: 0.8.1 (2026-12-03) was the last public release until 1.2.4 (2026-12-11); 0.8.2 to 1.2.3 were built locally only.
 
 ## CI
@@ -45,5 +48,4 @@ locally. Cause not diagnosed yet; unit tests and clippy pass in CI.
 - One feature per commit, Codex style: "<What changed> in X.Y.Z" when the version is bumped.
 - `.local/` (ignored) holds caches, test leftovers and the signing key. It had grown to 33 GB (26 GB `rust-target`); cleaned to 2.7 GB on 2026-12-11.
   Test leftovers (`queue-webview-*`, `sandbox-*`, `*-smoke*`, `vm-*`) and `rust-target` can go any time. Keep `signing/` (the key), `release/`
-  (signed releases for upgrade tests), `update-oem-fixture/` (the OEM package for `TestBinding`), `cargo/`, `dotnet/`, `nuget/` (offline builds, `Publish`).
-- `migration/` is still used by `Publish`; its `.local` cache is re-downloaded on demand.
+  (signed releases for upgrade tests), `update-oem-fixture/` (the OEM package for `TestBinding`), `cargo/` (offline builds).

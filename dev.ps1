@@ -13,14 +13,6 @@ $settings = @{
     CARGO_HOME = (Join-Path $local 'cargo')
     CARGO_TARGET_DIR = (Join-Path $local 'rust-target')
     DRIVERUPDATER_RUST_WORKDIR = (Join-Path $local 'rust-data')
-    DOTNET_CLI_HOME = $local
-    DOTNET_CLI_TELEMETRY_OPTOUT = '1'
-    DOTNET_GENERATE_ASPNET_CERTIFICATE = 'false'
-    DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE = 'true'
-    NUGET_PACKAGES = (Join-Path $local 'nuget/packages')
-    NUGET_HTTP_CACHE_PATH = (Join-Path $local 'nuget/http')
-    NUGET_PLUGINS_CACHE_PATH = (Join-Path $local 'nuget/plugins')
-    NUGET_SCRATCH = (Join-Path $local 'nuget/scratch')
     TEMP = (Join-Path $local 'tmp')
     TMP = (Join-Path $local 'tmp')
 }

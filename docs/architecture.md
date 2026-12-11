@@ -16,6 +16,9 @@
 - `installation/binding_sandbox.rs`: ignored test that installs and rolls back on a synthetic device inside Windows Sandbox.
 - `self_update.rs`: portable layout (`portable-release.flag`, `versions/<v>/`, `rust-active-version.txt`), launcher forwarding, GitHub latest release,
   signed manifest check, payload digest, activation only after the new version signals ready.
+  Release payload: `driver-updater.exe` + `portable-release.flag` (since 1.2.5). Every Rust updater since 0.2.0 needs only these two
+  (0.8.1+ also check the signed manifest the installer writes). 0.1.0 (.NET) needs `DriverUpdater.App.*` and rejects such a release before
+  activation (before `versions/<v>` and `active-version.txt`) with an update error. `root()` still accepts a 0.1.0 root.
 
 UI: `ui/index.html`, `ui/styles.css`, `ui/app.js` (one file, ~3100 lines; Russian strings inline). Tests: `tests/queue-webview.mjs`, sandbox scripts.
 

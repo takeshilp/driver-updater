@@ -32,8 +32,10 @@ $partialManifest = "$manifest.tmp"
 $partialSignature = "$signature.tmp"
 
 try {
-    & (Join-Path $PSScriptRoot 'migration/New-LegacyCompatiblePayload.ps1') `
-        -RustExecutable $RustBinary -OutputDirectory $staging -Version $Version
+    $rust = Get-Item -LiteralPath $RustBinary
+    if ($rust.PSIsContainer -or $rust.Attributes.HasFlag([IO.FileAttributes]::ReparsePoint)) { throw 'Expected a regular Rust executable.' }
+    Copy-Item -LiteralPath $rust.FullName -Destination (Join-Path $staging 'driver-updater.exe')
+    [IO.File]::WriteAllText((Join-Path $staging 'portable-release.flag'), "$Version`n")
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $files = [Collections.Generic.SortedDictionary[string,string]]::new([StringComparer]::Ordinal)
     foreach ($file in (Get-ChildItem -LiteralPath $staging -Recurse -File -Force)) {

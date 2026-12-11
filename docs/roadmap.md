@@ -20,13 +20,10 @@ Every release: `.\dev.ps1 Test`, `Clippy`, UI test, `Publish`, `TestPortable`, `
    benchmark modes kill their child before exit so `.local/queue-webview-*` is removable.
 2. **Release profile** (small). `[profile.release]` `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`; keep `panic = "unwind"`
    (the restore point thread relies on catching a panic). Measure exe size and start time before/after; run `TestPortable`.
-3. **Trim the .NET bridge payload** (small). It only exists so 0.1.0 (.NET, 7 downloads) can update. Drop diagnostic files from the publish
-   (`mscordaccore*`, `mscordbi`, `Microsoft.DiaSymReader.Native.amd64.dll`, ~6 MB) via `-p:...` / a post-publish whitelist, keep the four files
-   `New-LegacyCompatiblePayload.ps1` checks. Verify by downloading the public 0.1.0 zip into `.local/release/public-0.1.0` and running
-   `TestUpgrade` from it (the bridge is only exercised by 0.1.0).
-   **Owner decision (2026-12-11): drop 0.1.0 support** — remove the bridge from the payload and the `migration/` folder (~20 MB unpacked,
-   ~8 MB zip, no .NET in the build). Check first what 0.1.0's updater does with a bridge-less release: refusing to update is acceptable,
-   a broken 0.1.0 install is not. Verify every Rust public version (0.2.0 .. 0.8.1, 1.2.4) still upgrades.
+3. **Drop the .NET bridge from the payload** (owner decision 2026-12-11: no more 0.1.0 support). Done 2026-12-11: the bridge and the `migration/`
+   folder are gone, the build needs no .NET; zip 3.9 MB / unpacked 11.3 MB (was 15.0 / 37.4 MB, 2 files instead of 36). 0.1.0 offers the update,
+   then shows an update error and stays intact. Old Rust launchers 0.2.0 .. 1.2.4 forward to the new payload (checked locally); the real old
+   installers are checked after publication with `TestUpgrade`.
 4. **Lock helper** (small). 55 copies of `.lock().map_err(|error| error.to_string())?` -> one `fn locked<T>(&Mutex<T>) -> AppResult<MutexGuard<T>>`.
    Pure refactor, no behavior change; tests must stay identical.
 5. **Restore point "off" in the sandbox** (small, sandbox). `Disable-ComputerRestore C:` in the guest, expect `off` and the Yes/No dialog

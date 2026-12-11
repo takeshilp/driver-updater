@@ -96,6 +96,7 @@ pub fn root() -> Option<PathBuf> {
         .filter(|dir| dir.file_name() == Some(OsStr::new("versions")));
     if let Some(versions) = ancestor {
         let root = versions.parent()?;
+        // A 0.1.0 (.NET) root that already moved to Rust keeps its launcher; releases no longer ship it, but these installs still exist.
         (safe(versions, true)
             && (portable_directory(root)
                 || (safe(root, true)

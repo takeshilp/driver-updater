@@ -8,7 +8,9 @@ $ErrorActionPreference = 'Stop'
 if ([version]$FromVersion -ge [version]$ToVersion) {
     throw 'The target release must be newer than the source release.'
 }
-$archive = Join-Path $LocalState "release/$FromVersion/DriverUpdater-$FromVersion-win-x64.zip"
+$source = Join-Path $LocalState "release/public-$FromVersion"
+if (!(Test-Path -LiteralPath $source -PathType Container)) { $source = Join-Path $LocalState "release/$FromVersion" }
+$archive = Join-Path $source "DriverUpdater-$FromVersion-win-x64.zip"
 if (!(Test-Path -LiteralPath $archive -PathType Leaf)) {
     throw "Source release archive missing at $archive."
 }
