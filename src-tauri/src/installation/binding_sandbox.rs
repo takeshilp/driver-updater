@@ -293,6 +293,37 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
         "Remove unused fixture package before the restore with a point",
     );
     assert!(super::oem_source(&published).is_none());
+    // System protection off: the child must record `Off`, ask whether to go on without a point and, answered "Нет", change nothing.
+    set_system_protection(false);
+    let mut without_protection = RestoreRequest {
+        history_id: None,
+        restore_point: true,
+        work: work.path().to_owned(),
+        instance_id: fixture.id.clone(),
+        current_inf: INBOX.to_owned(),
+        current_version: inbox_binding.1.clone(),
+        action: DriverRequest::Backup {
+            directory: directory.to_owned(),
+            sha256: expected_sha256.to_owned(),
+            update: None,
+        },
+    };
+    let event = history::begin_test_event(&mut without_protection, DriverAction::Restore);
+    let child = without_protection.spawn(executable).unwrap().unwrap();
+    let watch = approve_with_point_watch(child.id());
+    assert!(matches!(child.wait().unwrap(), RestoreOutcome::Cancelled));
+    drop(watch);
+    let off_point = history::test_event_point(&event);
+    println!("Restore point when protection is off: {off_point:?}");
+    assert_eq!(
+        off_point
+            .expect("the child recorded no restore point")
+            .outcome,
+        PointOutcome::Off
+    );
+    assert_eq!(wait_for_binding(&fixture.id, INBOX), inbox_binding);
+    set_system_protection(true);
+
     let mut with_point = RestoreRequest {
         history_id: None,
         restore_point: true,
@@ -358,6 +389,24 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     }
     drop(fixture);
     assert_eq!(&bindings(), before, "Virtual OEM fixture was not removed");
+}
+
+fn set_system_protection(on: bool) {
+    let command = if on {
+        "Enable-ComputerRestore"
+    } else {
+        "Disable-ComputerRestore"
+    };
+    let status = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("{command} -Drive 'C:\\' -ErrorAction Stop"),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "{command} failed in the guest");
 }
 
 fn exercise_oem_update(

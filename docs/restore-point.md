@@ -82,3 +82,8 @@ Result of the run on 2026-12-11 (`-OemFixture` and `-UpdateFixture release.cab`,
 `Restore point before restore: Some(RestorePoint { outcome: Created, sequence: Some(2), code: None, com_code: None })` and
 `Restore point before update: Some(RestorePoint { outcome: Skipped, sequence: Some(2), code: None, com_code: None })`; `point.log` listed one
 point, sequence 2, type 10, description `Driver Updater: <device name>`. The point leaves a `STORAGE\VOLUMESNAPSHOT\...` device behind (see `docs/bugs.md`).
+
+Protection off (added 2026-12-11): before that cycle the test runs `Disable-ComputerRestore`, makes a restore with a point and expects
+`Restore point when protection is off: Some(RestorePoint { outcome: Off, ... })`, the "go on without a point?" prompt answered No, `Cancelled`
+and the driver unchanged; then `Enable-ComputerRestore`. Measured run: `Off` (sequence None), then `Created` (2), then `Skipped` (2), 33 s in the guest.
+`Failed` and `TimedOut` remain covered by unit tests only.

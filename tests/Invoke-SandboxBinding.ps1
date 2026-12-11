@@ -111,6 +111,9 @@ try {
         Write-Host 'Restore points in the guest (point.log):'
         Get-Content -LiteralPath $pointLog -Encoding UTF8 | Write-Host
     }
+    if ($OemFixture -and $log -notmatch 'Restore point when protection is off: Some\(RestorePoint \{ outcome: Off') {
+        throw "Sandbox restore with protection off did not report Off. Session: $session"
+    }
     if ($OemFixture -and $log -notmatch 'Restore point before restore: Some\(RestorePoint \{ outcome: Created') {
         throw "Sandbox restore point was not created. Session: $session"
     }

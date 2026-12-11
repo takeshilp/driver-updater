@@ -26,7 +26,7 @@ Every release: `.\dev.ps1 Test`, `Clippy`, UI test, `Publish`, `TestPortable`, `
    installers are checked after publication with `TestUpgrade`.
 4. **Lock helper** (small). 55 copies of `.lock().map_err(|error| error.to_string())?` -> one `fn locked<T>(&Mutex<T>) -> AppResult<MutexGuard<T>>`.
    Pure refactor, no behavior change; tests must stay identical.
-5. **Restore point "off" in the sandbox** (small, sandbox). `Disable-ComputerRestore C:` in the guest, expect `off` and the Yes/No dialog
+5. **Done 2026-12-11.** **Restore point "off" in the sandbox** (small, sandbox). `Disable-ComputerRestore C:` in the guest, expect `off` and the Yes/No dialog
    answered "Нет" -> `cancelled`, driver unchanged. Closes the main unverified branch of 1.2.4.
 
 ## 1.3.0 — finding drivers
