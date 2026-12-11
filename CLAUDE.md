@@ -28,4 +28,5 @@ Written by Codex up to 1.2.3 (2026-12-10, then in `D:\codex\updater`); continued
 - `docs/development.md`: setup, env, tests (unit, UI, sandbox, upgrade), release and signing, CI.
 - `docs/architecture.md`: code map, data folder layout, the binding chain from scan to installation, self-update.
 - `docs/restore-point.md`: the optional Windows restore point made by the elevated child before a driver change.
+- `docs/roadmap.md`: the plan after 1.2.4: releases 1.2.5 to 1.4.0 item by item, measurements, rejected ideas.
 - `docs/bugs.md`: verified pitfalls and fixed bugs.
