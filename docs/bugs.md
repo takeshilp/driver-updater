@@ -38,3 +38,4 @@ Verified ones only: symptom -> cause -> fix -> how it was verified. Codex-era fi
   `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` was ignored there, only wry's own arguments were used.
 - Fix: debug builds pass that variable explicitly through `additional_browser_args`, after wry's default arguments (`main.rs`).
   Release builds are unchanged.
+- Verified: CI run 48834639423 on `claude/updater-dev` passed every step, the UI test included.
