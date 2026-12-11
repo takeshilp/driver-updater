@@ -35,6 +35,7 @@ The ignored unit tests are the sandbox, portable-upgrade and live GitHub release
 
 ## Conventions
 - One feature per commit, Codex style: "<What changed> in X.Y.Z" when the version is bumped.
-- `.local/` (ignored) holds caches, test leftovers and the signing key: 33 GB on 2026-12-11. Test leftovers (`queue-webview-*`, `sandbox-*`,
-  `*-smoke*`, `vm-*`) can go; keep `signing/`, `release/`.
-- `src/DriverUpdater.*` hold only `bin/obj` of the old .NET app (ignored); `migration/` is still used by `Publish`.
+- `.local/` (ignored) holds caches, test leftovers and the signing key. It had grown to 33 GB (26 GB `rust-target`); cleaned to 2.7 GB on 2026-12-11.
+  Test leftovers (`queue-webview-*`, `sandbox-*`, `*-smoke*`, `vm-*`) and `rust-target` can go any time. Keep `signing/` (the key), `release/`
+  (signed releases for upgrade tests), `update-oem-fixture/` (the OEM package for `TestBinding`), `cargo/`, `dotnet/`, `nuget/` (offline builds, `Publish`).
+- `migration/` is still used by `Publish`; its `.local` cache is re-downloaded on demand.
