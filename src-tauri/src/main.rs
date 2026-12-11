@@ -1583,15 +1583,25 @@ fn main() {
                 opened_offline_set: Arc::new(Mutex::new(None)),
                 change_in_progress,
             });
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("Драйверы Windows")
-                .inner_size(1180.0, 800.0)
-                .min_inner_size(780.0, 560.0)
-                .background_color(tauri::window::Color(17, 22, 25, 255))
-                .decorations(false)
-                .data_directory(webview_data)
-                .center()
-                .build()?;
+            let window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("Драйверы Windows")
+                    .inner_size(1180.0, 800.0)
+                    .min_inner_size(780.0, 560.0)
+                    .background_color(tauri::window::Color(17, 22, 25, 255))
+                    .decorations(false)
+                    .data_directory(webview_data)
+                    .center();
+            // Debug builds only: the WebView2 runtime on GitHub runners ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS,
+            // so the UI test's debugging port is passed explicitly next to wry's default arguments.
+            #[cfg(debug_assertions)]
+            let window = match std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+                Ok(extra) if !extra.trim().is_empty() => window.additional_browser_args(&format!(
+                    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required {extra}"
+                )),
+                _ => window,
+            };
+            window.build()?;
 
             if update_root.is_some() {
                 let handle = app.handle().clone();
