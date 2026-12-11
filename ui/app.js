@@ -54,6 +54,7 @@ let backupLibrary = null;
 let recentDriverChanges = null;
 let recentDriverChangesDirty = true;
 const driverResultStorage = "driver-last-result-v1";
+const restorePointStorage = "driver-restore-point";
 let lastDriverResult = null;
 let recoveryReturn = null;
 const recoveryReaders = new WeakMap();
@@ -233,6 +234,37 @@ function setStatus(id, text, tone = "") {
   node.dataset.tone = tone;
 }
 
+// The restore point the elevated child recorded (display only): [text, tone], or null when it is not a known record.
+function restorePointText(point) {
+  if (!point || typeof point !== "object") return null;
+  const number = Number.isSafeInteger(point.sequence) ? point.sequence : null;
+  const code = Number.isSafeInteger(point.code) ? point.code : null;
+  switch (point.outcome) {
+    case "created":
+      return [number == null ? "Точка восстановления Windows создана." : `Точка восстановления Windows создана (№ ${number}).`, "ok"];
+    case "skipped":
+      return ["Windows не создала новую точку (по умолчанию не чаще одной за 24 часа)" +
+        (number == null ? "." : `; последняя — № ${number}.`), ""];
+    case "unconfirmed":
+      return [number == null ? "Windows вернула точку восстановления, но проверить, новая ли она, не удалось."
+        : `Windows вернула точку восстановления № ${number}, но проверить, новая ли она, не удалось.`, "warning"];
+    case "off":
+      return ["Точка восстановления не создана: защита системы Windows отключена.", "warning"];
+    case "failed":
+      return [code == null ? "Точка восстановления не создана." : `Точка восстановления не создана (код Windows ${code}).`, "warning"];
+    case "timed_out":
+      return ["Windows не успела создать точку восстановления за 10 минут. Изменение отменено.", "warning"];
+    default:
+      return ["Результат точки восстановления неизвестен.", "warning"];
+  }
+}
+
+// What to say about the point of a finished change: its record, or that there is none although one was asked for.
+function restorePointNote(asked, outcome, point) {
+  return restorePointText(point) ??
+    (asked && outcome !== "cancelled" ? ["Сведений о точке восстановления нет.", "warning"] : null);
+}
+
 function renderDriverResult() {
   const { action, outcome, device, previousVersion, selectedVersion, historySaved } = lastDriverResult;
   const [message, tone] = driverOutcomeLabels[outcome] ?? ["Результат неизвестен", "warning"];
@@ -242,7 +274,8 @@ function renderDriverResult() {
       selectedVersion && "Выбрана версия " + selectedVersion);
   setStatus("driver-result-message", parts(" · ", driverActionLabels[action], message), tone);
   byId("driver-result-details").textContent = parts(" · ", device, versions,
-    historySaved === false ? "Историю записать не удалось." : "");
+    historySaved === false ? "Историю записать не удалось." : "",
+    restorePointNote(lastDriverResult.restorePointAsked, outcome, lastDriverResult.restorePoint)?.[0]);
   byId("driver-result").hidden = false;
 }
 
@@ -280,7 +313,8 @@ function updateDriverResultFromHistory(instanceId, entry) {
   Object.assign(result, {
     outcome: entry.outcome, historySaved: true,
     previousVersion: entry.previousVersion || result.previousVersion,
-    selectedVersion: entry.selectedVersion || result.selectedVersion
+    selectedVersion: entry.selectedVersion || result.selectedVersion,
+    restorePoint: entry.restorePoint ?? result.restorePoint
   });
   saveDriverResult(result);
 }
@@ -740,7 +774,8 @@ function appendDriverHistory(parent, instanceId, sectionId = "device-history") {
       appendFields(item, [
         [driverActionLabels[entry.action] ?? "Изменение драйвера", parts(" → ", entry.previousVersion, entry.selectedVersion)],
         ["Когда", backupDate(entry.time)],
-        ...(entry.confirmedAt ? [["Подтверждено", backupDate(entry.confirmedAt)]] : [])
+        ...(entry.confirmedAt ? [["Подтверждено", backupDate(entry.confirmedAt)]] : []),
+        ...(restorePointText(entry.restorePoint) ? [["Точка восстановления", restorePointText(entry.restorePoint)[0]]] : [])
       ]);
       item.append(badge);
       results.append(item);
@@ -2199,10 +2234,31 @@ function appendDriverChangeAction(parent, args, command, onNoBackup, selectedVer
   button.disabled = busy;
   const status = element("p", "status");
   status.setAttribute("role", "status");
-  parent.append(button, status);
+  const pointLabel = element("label", "label");
+  pointLabel.title = "Windows может удалить старые точки восстановления и предыдущие версии файлов, чтобы освободить место. " +
+    "Создание точки может занять несколько минут.";
+  const pointBox = element("input");
+  pointBox.type = "checkbox";
+  pointBox.dataset.driverAction = "";
+  pointBox.disabled = busy;
+  try {
+    pointBox.checked = localStorage.getItem(restorePointStorage) === "1";
+  } catch {
+    // The choice only lasts for this page when local storage is disabled.
+  }
+  pointBox.addEventListener("change", () => {
+    try {
+      localStorage.setItem(restorePointStorage, pointBox.checked ? "1" : "0");
+    } catch {
+      // Not saved; the box still applies to the next change from this page.
+    }
+  });
+  pointLabel.append(pointBox, " Создать точку восстановления Windows");
+  parent.append(pointLabel, button, status);
 
   button.addEventListener("click", async () => {
     if (!button.isConnected) return;
+    const restorePoint = pointBox.checked;
     let refreshMessage = "";
     let refreshTone = "ok";
     let historySaved = true;
@@ -2213,8 +2269,9 @@ function appendDriverChangeAction(parent, args, command, onNoBackup, selectedVer
       && packageReport?.inspectionId === args.selection.inspectionId
       && preparedQueueItem.instanceId.toUpperCase() === args.selection.instanceId.toUpperCase() ? preparedQueueItem : null;
     await operation(async () => {
-      setBackupStatus(status, "Ожидание разрешения Windows и подтверждения…", "busy");
-      let request = args;
+      setBackupStatus(status, parts(" ", "Ожидание разрешения Windows и подтверждения…",
+        restorePoint ? "Создание точки восстановления может занять несколько минут." : ""), "busy");
+      let request = update ? { ...args, selection: { ...args.selection, restorePoint } } : { ...args, restorePoint };
       if (queued) {
         const previousState = queued.state;
         const previousHistoryId = queued.historyId;
@@ -2230,11 +2287,11 @@ function appendDriverChangeAction(parent, args, command, onNoBackup, selectedVer
           setBackupStatus(status, "Не удалось сохранить очередь. Восстановите доступ к хранилищу и повторите установку.", "error");
           return;
         }
-        request = { ...args, selection: { ...args.selection, operationId } };
+        request = { ...request, selection: { ...request.selection, operationId } };
         queueOutcome = "unknown";
       }
       recentDriverChangesDirty = true;
-      const { outcome, historySaved: recorded, historyId } = await invoke(command, request);
+      const { outcome, historySaved: recorded, historyId, restorePoint: point } = await invoke(command, request);
       if (queued) {
         if (historyId !== queued.historyId) throw Error("Идентификатор результата установки не совпал с идентификатором попытки.");
         queueOutcome = outcome ?? "unknown";
@@ -2244,6 +2301,7 @@ function appendDriverChangeAction(parent, args, command, onNoBackup, selectedVer
       const device = devicesById.get(instanceId.toUpperCase());
       result = { action: update ? "update" : system ? "system_rollback" : "restore",
         outcome, instanceId, historyId, historySaved, selectedVersion,
+        restorePoint: point, restorePointAsked: restorePoint,
         device: deviceName(device?.name) || queued?.device || instanceId,
         previousVersion: currentVersion ?? device?.driverVersion };
       saveDriverResult(result);
@@ -2269,6 +2327,11 @@ function appendDriverChangeAction(parent, args, command, onNoBackup, selectedVer
         setBackupStatus(status, update ? "Установка обновления отменена." : "Восстановление отменено.");
       } else {
         setBackupStatus(status, parts(" ", "Windows не подтвердила операцию. Подробности показаны в системном окне.", recorded ? null : "Историю записать не удалось."), "error");
+      }
+      const note = restorePointNote(restorePoint, outcome, point);
+      if (note) {
+        const [text, tone] = status.dataset.tone === "busy" ? ["", ""] : [status.textContent, status.dataset.tone];
+        setBackupStatus(status, parts(" ", text, note[0]), tone === "error" ? "error" : note[1] === "warning" ? "warning" : tone || note[1]);
       }
     }, error => {
       if (update && handleStalePackage(error, args.selection.inspectionId)) {

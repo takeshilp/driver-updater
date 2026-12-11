@@ -1,4 +1,5 @@
 use super::recovery::{BindingOutcome, PreparedBinding, UpdateBackup};
+use super::restore_point::{PointOutcome, RestorePoint};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -52,6 +53,9 @@ pub(crate) struct RestoreRequest {
     pub current_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_id: Option<String>,
+    /// Make a Windows restore point in the elevated child before the change (shown in its confirmation).
+    #[serde(default)]
+    pub restore_point: bool,
     pub action: DriverRequest,
 }
 
@@ -293,14 +297,21 @@ pub(crate) fn dispatch() -> Option<i32> {
 fn run(payload: Option<OsString>) -> Result<i32, String> {
     require_elevated()?;
     let request = decode(payload.as_ref().and_then(|value| value.to_str()))?;
+    if request.restore_point {
+        super::restore_point::keep_com_security();
+    }
     let _lock = acquire_lock()?;
-    let result = run_request(&request);
+    let mut point = None;
+    let result = run_request(&request, &mut point);
     let outcome = outcome_from_code(result.as_ref().copied().unwrap_or(FAILED))?;
-    let _ = super::history::record_result(&request, outcome);
+    let _ = super::history::record_result(&request, outcome, point.as_ref());
     result
 }
 
-fn run_request(request: &RestoreRequest) -> Result<i32, String> {
+fn run_request(
+    request: &RestoreRequest,
+    point: &mut Option<RestorePoint>,
+) -> Result<i32, String> {
     let DriverRequest::Backup {
         directory,
         sha256,
@@ -320,6 +331,9 @@ fn run_request(request: &RestoreRequest) -> Result<i32, String> {
             "Откатить драйвер средствами Windows",
             "Windows сама выберет предыдущий пакет из своего хранилища.",
         ) {
+            return Ok(DECLINED);
+        }
+        if request.restore_point && !make_point(&current.name, point) {
             return Ok(DECLINED);
         }
         return Ok(outcome_code(super::recovery::system_rollback(
@@ -365,22 +379,70 @@ fn run_request(request: &RestoreRequest) -> Result<i32, String> {
     ) {
         return Ok(DECLINED);
     }
+    if request.restore_point && !make_point(&prepared.device_name, point) {
+        return Ok(DECLINED);
+    }
     Ok(outcome_code(prepared.apply()?))
 }
 
-fn confirm(request: &RestoreRequest, device_name: &str, action: &str, detail: &str) -> bool {
-    let device_name: String = device_name
-        .chars()
+/// The device name as shown in a prompt or a restore point description: no control or bidi characters, at most 200 characters.
+pub(super) fn plain_name(name: &str) -> String {
+    name.chars()
         .filter(|ch| {
             !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
         .take(200)
-        .collect();
-    let prompt = format!(
-        "{action} для устройства «{device_name}»?\n\nЭкземпляр: {}\nТекущий драйвер: {} ({})\n{detail}",
-        request.instance_id, request.current_version, request.current_inf,
+        .collect()
+}
+
+fn confirm_text(
+    request: &RestoreRequest,
+    device_name: &str,
+    action: &str,
+    detail: &str,
+) -> String {
+    let mut prompt = format!(
+        "{action} для устройства «{}»?\n\nЭкземпляр: {}\nТекущий драйвер: {} ({})\n{detail}",
+        plain_name(device_name),
+        request.instance_id,
+        request.current_version,
+        request.current_inf,
     );
+    if request.restore_point {
+        prompt.push_str(
+            "\nПеред изменением будет создана точка восстановления Windows (старые точки могут быть удалены).",
+        );
+    }
+    prompt
+}
+
+fn confirm(request: &RestoreRequest, device_name: &str, action: &str, detail: &str) -> bool {
+    let prompt = confirm_text(request, device_name, action, detail);
     show_message(&prompt, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+}
+
+/// Makes the restore point after the change was confirmed and keeps the record for the journal. False when the change must not go on.
+fn make_point(device_name: &str, slot: &mut Option<RestorePoint>) -> bool {
+    let point = super::restore_point::create(&super::restore_point::description(device_name));
+    let proceed = if point.outcome.proceeds() {
+        true
+    } else if point.outcome == PointOutcome::TimedOut {
+        show_message(
+            "Windows всё ещё создаёт точку восстановления. Изменение драйвера отменено, повторите его позже.",
+            MB_OK | MB_ICONWARNING,
+        );
+        false
+    } else {
+        show_message(
+            &format!(
+                "Не удалось создать точку восстановления Windows: {}.\n\nПродолжить без точки восстановления?",
+                point.reason()
+            ),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDYES
+    };
+    *slot = Some(point);
+    proceed
 }
 
 fn outcome_code(outcome: BindingOutcome) -> i32 {
@@ -515,6 +577,7 @@ mod tests {
         let directory = PathBuf::from(r"\\?\D:\копии драйверов\backups\backup-example");
         let mut request = RestoreRequest {
             history_id: None,
+            restore_point: true,
             work: work.clone(),
             instance_id: r"SWD\DRIVERENUM\0".into(),
             current_inf: "oem0.inf".into(),
@@ -535,6 +598,7 @@ mod tests {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
         );
         let decoded = decode(Some(&payload)).unwrap();
+        assert!(decoded.restore_point);
         assert_eq!(decoded.work, work);
         let DriverRequest::Backup {
             directory: saved,
@@ -555,5 +619,35 @@ mod tests {
         request.action = DriverRequest::SystemRollback;
         assert!(decode(Some(&request.encode().unwrap())).is_ok());
         assert!(decode(Some("not json")).is_err());
+    }
+
+    #[test]
+    fn request_without_the_point_field_decodes_as_off() {
+        let json = serde_json::json!({
+            "work": r"D:\work", "instance_id": r"ROOT\FIXTURE", "current_inf": "oem1.inf",
+            "current_version": "1.0.0.0", "action": { "kind": "system_rollback" }
+        });
+        let payload = URL_SAFE_NO_PAD.encode(json.to_string());
+        assert!(!decode(Some(&payload)).unwrap().restore_point);
+    }
+
+    #[test]
+    fn the_confirmation_names_the_point_only_when_it_is_asked_for() {
+        let mut request = RestoreRequest {
+            history_id: None,
+            restore_point: false,
+            work: PathBuf::from(r"D:\work"),
+            instance_id: r"ROOT\FIXTURE".into(),
+            current_inf: "oem1.inf".into(),
+            current_version: "1.0.0.0".into(),
+            action: DriverRequest::SystemRollback,
+        };
+        let without = confirm_text(&request, "Dev\u{202e}ice\n", "Откатить", "Детали");
+        assert!(!without.contains("точка восстановления"));
+        assert!(without.contains("«Device»") && without.contains("Детали"));
+        request.restore_point = true;
+        let with = confirm_text(&request, "Device", "Откатить", "Детали");
+        assert!(with.contains("Перед изменением будет создана точка восстановления Windows"));
+        assert!(with.contains("старые точки могут быть удалены"));
     }
 }

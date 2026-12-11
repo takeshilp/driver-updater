@@ -12,6 +12,7 @@
 - `installation/history.rs`: operation journal under `.data/history`, `launch` of the elevated child, reconciliation after a crash or restart.
 - `installation/restore_process.rs`: the elevated child (`--restore-driver <request>`, `ShellExecuteEx` runas), request validation, exit codes.
 - `installation/recovery.rs`: the change itself in the child: `SetupCopyOEMInfW`, `DiInstallDevice`, `DiRollbackDriver`, backup restore.
+- `installation/restore_point.rs`: the optional Windows restore point (`SRSetRestorePointW`, late-bound WMI check, COM security), made by the child.
 - `installation/binding_sandbox.rs`: ignored test that installs and rolls back on a synthetic device inside Windows Sandbox.
 - `self_update.rs`: portable layout (`portable-release.flag`, `versions/<v>/`, `rust-active-version.txt`), launcher forwarding, GitHub latest release,
   signed manifest check, payload digest, activation only after the new version signals ready.
@@ -25,4 +26,4 @@ current driver (INF and version) is checked again against a fresh scan. One chan
 
 ## Data (`<portable root>/.data` or `DRIVERUPDATER_RUST_WORKDIR`)
 `packages/` (downloads and extractions), `backups/` (current driver copies with `manifest.json` and `manifest.sha256`), `history/` (journal),
-`update-rules`, `webview/` (WebView2 profile).
+`update-rules`, `webview/` (WebView2 profile). History events may carry `restorePoint` (display only).

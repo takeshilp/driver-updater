@@ -12,3 +12,13 @@ Verified ones only: symptom -> cause -> fix -> how it was verified. Codex-era fi
 ## The repo moved from D:\codex\updater (2026-12-11)
 - The user PATH still holds `D:\codex\updater\.local\.dotnet\tools` and `D:\codex\updater\migration\.local\.dotnet\tools`; they no longer exist.
 - `.local/rust-target` was built at the old path: the first build here recompiled everything (~1 min).
+
+## A real restore point leaves a volume snapshot device behind (2026-12-11)
+- Symptom: the sandbox test `installs_and_rolls_back_a_single_virtual_device` with a restore point passed every step, then failed on
+  "Virtual OEM fixture was not removed": the binding map had one more device than the baseline, `STORAGE\VOLUMESNAPSHOT\HARDDISKVOLUMESNAPSHOT1`
+  (`volsnap.inf`).
+- Cause: `SRSetRestorePointW` makes a VSS snapshot; Windows adds that volume snapshot device and keeps it. It is not a driver binding the app changed.
+- Fix: `bindings()` in `binding_sandbox.rs` skips instance ids starting with `STORAGE\VOLUMESNAPSHOT\` (a `// shortcut:` comment explains it). The
+  comparison of every other device is unchanged.
+- Verified: the same sandbox run, which printed `Restore point before restore: Some(RestorePoint { outcome: Created, sequence: Some(2), ... })` and
+  `Restore point before update: Some(RestorePoint { outcome: Skipped, sequence: Some(2), ... })` before the failure, passes after the filter.

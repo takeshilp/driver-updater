@@ -31,11 +31,20 @@ if ($UpdateFixture) {
 if ($Restart) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Invoke-SandboxRestartStep.ps1') -Destination (Join-Path $inputDir 'run.ps1')
 } else {
+# The restore point test needs System Protection on in the guest; what Windows reports about the points is kept in point.log before exit.txt.
+$pointBefore = ''
+$pointAfter = ''
+if ($OemFixture) {
+    $pointBefore = "    try { Enable-ComputerRestore -Drive 'C:\' } catch { 'Enable-ComputerRestore: ' + `$_ | Set-Content C:\BindingResult\point.log }"
+    $pointAfter = "    try { Get-ComputerRestorePoint | Format-List * | Out-File -Append -Encoding UTF8 C:\BindingResult\point.log } catch { 'Get-ComputerRestorePoint: ' + `$_ | Out-File -Append -Encoding UTF8 C:\BindingResult\point.log }"
+}
 @"
 `$ErrorActionPreference = 'Stop'
 `$env:DRIVERUPDATER_SANDBOX_BINDING = '1'
 try {
+$pointBefore
     `$process = Start-Process -FilePath C:\BindingTest\binding-test.exe -ArgumentList 'installs_and_rolls_back_a_single_virtual_device','--ignored','--nocapture' -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput C:\BindingResult\test.log -RedirectStandardError C:\BindingResult\error.log
+$pointAfter
     Set-Content -LiteralPath C:\BindingResult\exit.txt -Value `$process.ExitCode
 } catch {
     Set-Content -LiteralPath C:\BindingResult\test.log -Value `$_
@@ -68,7 +77,7 @@ $exitFile = Join-Path $outputDir 'exit.txt'
 $logFile = Join-Path $outputDir $(if ($Restart) { 'after.log' } else { 'test.log' })
 try {
     Start-Process -FilePath (Join-Path $env:windir 'System32/WindowsSandbox.exe') -ArgumentList ('"' + $config + '"') -WindowStyle Hidden
-    $timeout = if ($Restart) { 120 } else { 90 }
+    $timeout = if ($Restart) { 120 } elseif ($OemFixture) { 300 } else { 90 }
     $deadline = [DateTime]::UtcNow.AddSeconds($timeout)
     while (-not (Test-Path -LiteralPath $exitFile -PathType Leaf)) {
         if ([DateTime]::UtcNow -ge $deadline) { throw "Windows Sandbox returned no result. Session: $session" }
@@ -96,6 +105,17 @@ try {
     }
     if ($OemFixture -and $log -notmatch 'OEM backup restored:') {
         throw "Sandbox OEM restore did not run. Session: $session"
+    }
+    $pointLog = Join-Path $outputDir 'point.log'
+    if (Test-Path -LiteralPath $pointLog -PathType Leaf) {
+        Write-Host 'Restore points in the guest (point.log):'
+        Get-Content -LiteralPath $pointLog -Encoding UTF8 | Write-Host
+    }
+    if ($OemFixture -and $log -notmatch 'Restore point before restore: Some\(RestorePoint \{ outcome: Created') {
+        throw "Sandbox restore point was not created. Session: $session"
+    }
+    if ($UpdateFixture -and $log -notmatch 'Restore point before update:') {
+        throw "Sandbox update did not report its restore point. Session: $session"
     }
     if ($UpdateFixture -and ($log -notmatch 'OEM update installed and rolled back:' -or $log -notmatch 'Windows inbox driver restored:')) {
         throw "Sandbox OEM update did not run. Session: $session"

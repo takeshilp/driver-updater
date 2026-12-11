@@ -13,10 +13,10 @@
 ## Tests
 | What | Command | Notes |
 |---|---|---|
-| Unit | `.\dev.ps1 Test` | ~1 min cold; 51 pass, 6 ignored (2026-12-11) |
+| Unit | `.\dev.ps1 Test` | ~1 min cold; 63 pass, 6 ignored (2026-12-11) |
 | Lint | `.\dev.ps1 Clippy` | `-D warnings`, also in CI |
 | UI | build with `--features tauri/custom-protocol`, then `node tests/queue-webview.mjs` | Launches the debug exe hidden with a CDP port, fakes Tauri calls for destructive paths, ~5 s. Leaves `.local/queue-webview-*` |
-| Driver install/rollback | `.\dev.ps1 TestBinding [-OemFixture <dir> -UpdateFixture <cab/zip>]` | Windows Sandbox only, synthetic device; leaves `.local/sandbox-binding-*` |
+| Driver install/rollback | `.\dev.ps1 TestBinding [-OemFixture <dir> -UpdateFixture <cab/zip>]` | Windows Sandbox only, synthetic device; leaves `.local/sandbox-binding-*`. With `-OemFixture` it also makes a real restore point (`docs/restore-point.md`); host timeout 300 s |
 | Restart recovery | `.\dev.ps1 TestRestart` | Windows Sandbox |
 | Portable self-update | `.\dev.ps1 Publish`, then `TestPortable` / `TestLocalUpgrade -FromVersion x.y.z` / `TestUpgrade` | Needs signed release assets in `.local/release/<version>` |
 | Performance | `node tests/queue-webview.mjs --inventory-performance`, `--queue-performance`, `--windows-update-performance` | Live, read-only |

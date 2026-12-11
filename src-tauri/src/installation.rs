@@ -757,6 +757,7 @@ mod binding_sandbox;
 
 pub(crate) mod history;
 mod recovery;
+pub(crate) mod restore_point;
 pub(crate) mod restore_process;
 
 #[cfg(test)]

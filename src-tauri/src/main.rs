@@ -1331,6 +1331,7 @@ async fn restore_driver_backup(
     instance_id: String,
     current_inf: String,
     current_version: String,
+    restore_point: bool,
 ) -> AppResult<installation::history::ChangeResult> {
     installation::current_binding(
         state.snapshot()?.as_ref(),
@@ -1350,6 +1351,7 @@ async fn restore_driver_backup(
         }
         let request = installation::restore_process::RestoreRequest {
             history_id: None,
+            restore_point,
             work,
             instance_id,
             current_inf,
@@ -1382,6 +1384,8 @@ struct InstallationRequest {
     backup_directory: PathBuf,
     backup_sha256: String,
     operation_id: Option<String>,
+    #[serde(default)]
+    restore_point: bool,
 }
 
 #[tauri::command]
@@ -1424,6 +1428,7 @@ async fn apply_driver_update(
             .ok_or("Версия драйвера неизвестна.")?;
         let request = installation::restore_process::RestoreRequest {
             history_id: None,
+            restore_point: selection.restore_point,
             work,
             instance_id: selection.instance_id,
             current_inf: selection.current_inf,
@@ -1456,6 +1461,7 @@ async fn rollback_driver_with_windows(
     instance_id: String,
     current_inf: String,
     current_version: String,
+    restore_point: bool,
 ) -> AppResult<installation::history::ChangeResult> {
     installation::current_binding(
         state.snapshot()?.as_ref(),
@@ -1470,6 +1476,7 @@ async fn rollback_driver_with_windows(
         let _guard = guard;
         let request = installation::restore_process::RestoreRequest {
             history_id: None,
+            restore_point,
             work,
             instance_id,
             current_inf,

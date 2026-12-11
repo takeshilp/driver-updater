@@ -1,3 +1,4 @@
+use super::restore_point::RestorePoint;
 use super::restore_process::{RestoreLaunchError, RestoreOutcome, RestoreRequest};
 use crate::inventory::{Device, InventorySnapshot};
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,13 @@ pub(crate) struct DriverChange {
         with = "time::serde::rfc3339::option"
     )]
     confirmed_at: Option<OffsetDateTime>,
+    /// The restore point the elevated child made before the change; display only.
+    #[serde(
+        default,
+        deserialize_with = "super::restore_point::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    restore_point: Option<RestorePoint>,
 }
 
 #[derive(Serialize)]
@@ -71,6 +79,8 @@ pub(crate) struct ChangeResult {
     outcome: RestoreOutcome,
     history_saved: bool,
     history_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restore_point: Option<RestorePoint>,
 }
 
 pub(crate) fn launch(
@@ -94,21 +104,31 @@ pub(crate) fn launch(
             boot: boot_id(),
         }),
         confirmed_at: None,
+        restore_point: None,
     };
     let (history_id, path) = save(&request.work, &request.instance_id, &change, operation_id)?;
     request.history_id = Some(history_id.clone());
     let outcome = resolve_launch(&request, request.launch())?;
-    let history_saved = fs::File::open(&path)
-        .ok()
-        .and_then(|file| {
-            serde_json::from_reader::<_, DriverChange>(file.take(MAX_EVENT_BYTES)).ok()
-        })
-        .is_some_and(|entry| entry.outcome == outcome)
-        || finish(&path, &request.instance_id, change, outcome).is_ok();
+    let saved = fs::File::open(&path).ok().and_then(|file| {
+        serde_json::from_reader::<_, DriverChange>(file.take(MAX_EVENT_BYTES)).ok()
+    });
+    let restore_point = saved.as_ref().and_then(|entry| entry.restore_point.clone());
+    let history_saved = saved.is_some_and(|entry| entry.outcome == outcome)
+        || finish(
+            &path,
+            &request.instance_id,
+            DriverChange {
+                restore_point: restore_point.clone(),
+                ..change
+            },
+            outcome,
+        )
+        .is_ok();
     Ok(ChangeResult {
         outcome,
         history_saved,
         history_id: Some(history_id),
+        restore_point,
     })
 }
 
@@ -120,7 +140,7 @@ fn resolve_launch(
         Ok(outcome) => Ok(outcome),
         Err(RestoreLaunchError::OutcomeUnknown(diagnostic)) => Err(diagnostic),
         Err(RestoreLaunchError::NotStarted(diagnostic)) => {
-            match record_result(request, RestoreOutcome::Failed) {
+            match record_result(request, RestoreOutcome::Failed, None) {
                 Ok(()) => Err(diagnostic),
                 Err(history_error) => Err(format!("{diagnostic}\n{history_error}")),
             }
@@ -131,6 +151,7 @@ fn resolve_launch(
 pub(super) fn record_result(
     request: &RestoreRequest,
     outcome: RestoreOutcome,
+    point: Option<&RestorePoint>,
 ) -> Result<(), String> {
     let Some(id) = &request.history_id else {
         return Ok(());
@@ -144,13 +165,14 @@ pub(super) fn record_result(
         }
     }
     let file = fs::File::open(&path).map_err(error)?;
-    let change: DriverChange =
+    let mut change: DriverChange =
         serde_json::from_reader(file.take(MAX_EVENT_BYTES)).map_err(error)?;
     if change.outcome != RestoreOutcome::Started
         || change.previous_version != request.current_version
     {
         return Err("Исходная запись операции изменилась.".into());
     }
+    change.restore_point = point.cloned();
     finish(&path, &request.instance_id, change, outcome)
 }
 
@@ -460,6 +482,7 @@ fn reconcile(
         time: change.time,
         pending: None,
         confirmed_at: Some(snapshot.captured_at),
+        restore_point: change.restore_point.clone(),
     };
     if replace(path, &confirmed).is_ok() {
         confirmed.history_id = change.history_id.take();
@@ -581,6 +604,32 @@ pub(crate) fn diagnostics(
     }).collect())
 }
 
+/// Sandbox tests only: saves a `Started` event for the request, as `launch` does, so the elevated child can write its result into it.
+#[cfg(test)]
+pub(super) fn begin_test_event(request: &mut RestoreRequest, action: DriverAction) -> PathBuf {
+    let change = DriverChange {
+        history_id: None,
+        instance_id: Some(request.instance_id.clone()),
+        action,
+        outcome: RestoreOutcome::Started,
+        previous_version: request.current_version.clone(),
+        selected_version: String::new(),
+        time: OffsetDateTime::now_utc(),
+        pending: None,
+        confirmed_at: None,
+        restore_point: None,
+    };
+    let (id, path) = save(&request.work, &request.instance_id, &change, None).unwrap();
+    request.history_id = Some(id);
+    path
+}
+
+/// Sandbox tests only: the restore point the child recorded in the event.
+#[cfg(test)]
+pub(super) fn test_event_point(path: &Path) -> Option<RestorePoint> {
+    read_event(path)?.restore_point
+}
+
 fn error(error: impl std::fmt::Display) -> String {
     format!("Не удалось открыть историю драйверов ({error}).")
 }
@@ -602,6 +651,7 @@ mod tests {
             time: OffsetDateTime::UNIX_EPOCH,
             pending: None,
             confirmed_at: None,
+            restore_point: None,
         };
         assert!(
             list(tmp.path(), "ROOT\\DEVICE\\1", None)
@@ -620,6 +670,7 @@ mod tests {
             time: first.time + time::Duration::seconds(1),
             pending: None,
             confirmed_at: None,
+            restore_point: None,
         };
         let second_id = save(tmp.path(), "ROOT\\DEVICE\\1", &second, None)
             .unwrap()
@@ -785,6 +836,7 @@ mod tests {
                 boot: Some("before".into()),
             }),
             confirmed_at: None,
+            restore_point: None,
         };
         let snapshot = InventorySnapshot {
             captured_at: change.time + time::Duration::seconds(1),
@@ -853,6 +905,7 @@ mod tests {
             current_inf: "invalid".into(),
             current_version: "1.0.0.0".into(),
             history_id: None,
+            restore_point: false,
             action: super::super::restore_process::DriverRequest::SystemRollback,
         };
         let result = launch(
@@ -875,6 +928,77 @@ mod tests {
     }
 
     #[test]
+    fn restore_point_is_kept_and_a_bad_one_never_drops_the_event() {
+        use super::super::restore_point::PointOutcome;
+        let work = tempfile::tempdir().unwrap();
+        let instance_id = r"ROOT\FIXTURE";
+        let mut request = RestoreRequest {
+            work: work.path().to_owned(),
+            instance_id: instance_id.into(),
+            current_inf: "oem1.inf".into(),
+            current_version: "1.0.0.0".into(),
+            history_id: None,
+            restore_point: true,
+            action: super::super::restore_process::DriverRequest::SystemRollback,
+        };
+        let path = begin_test_event(&mut request, DriverAction::Update);
+        assert!(test_event_point(&path).is_none());
+        let point = RestorePoint {
+            outcome: PointOutcome::Created,
+            sequence: Some(7),
+            code: None,
+            com_code: None,
+        };
+        record_result(&request, RestoreOutcome::Applied, Some(&point)).unwrap();
+        let entries = list(work.path(), instance_id, None).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].outcome, RestoreOutcome::Applied);
+        assert_eq!(entries[0].restore_point.as_ref(), Some(&point));
+        assert_eq!(test_event_point(&path), Some(point));
+        assert!(
+            serde_json::to_string(&entries[0])
+                .unwrap()
+                .contains(r#""restorePoint":{"outcome":"created","sequence":7}"#)
+        );
+
+        let mut event = serde_json::json!({
+            "action": "update", "outcome": "applied",
+            "previousVersion": "1.0", "selectedVersion": "2.0",
+            "time": "2026-01-01T00:00:00Z",
+        });
+        let directory = history_key(&work.path().join("history"), instance_id);
+        let write = |name: &str, point: serde_json::Value, event: &mut serde_json::Value| {
+            event["restorePoint"] = point;
+            fs::write(directory.join(name), event.to_string()).unwrap();
+        };
+        let bad = "00000000000000000000000000000001";
+        let future = "00000000000000000000000000000002";
+        write(
+            &format!("event-{bad}.json"),
+            serde_json::json!({ "outcome": "created", "sequence": "x" }),
+            &mut event,
+        );
+        write(
+            &format!("event-{future}.json"),
+            serde_json::json!({ "outcome": "future_value" }),
+            &mut event,
+        );
+        let entries = list(work.path(), instance_id, None).unwrap();
+        assert_eq!(entries.len(), 3);
+        let by_id = |id: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.history_id.as_deref() == Some(id))
+                .unwrap()
+        };
+        assert_eq!(by_id(bad).restore_point, None);
+        assert_eq!(
+            by_id(future).restore_point.as_ref().map(|point| point.outcome),
+            Some(PointOutcome::Unknown)
+        );
+    }
+
+    #[test]
     fn rollback_helper_preserves_the_original_record_and_boot() {
         let work = tempfile::tempdir().unwrap();
         let request = RestoreRequest {
@@ -883,6 +1007,7 @@ mod tests {
             current_inf: "oem1.inf".into(),
             current_version: "1.0.0.0".into(),
             history_id: Some("0123456789abcdef0123456789abcdef".into()),
+            restore_point: false,
             action: super::super::restore_process::DriverRequest::SystemRollback,
         };
         let change = DriverChange {
@@ -899,6 +1024,7 @@ mod tests {
                 boot: Some("fixture-boot".into()),
             }),
             confirmed_at: None,
+            restore_point: None,
         };
         let (_, path) = save(
             work.path(),
@@ -923,7 +1049,7 @@ mod tests {
             )
             .is_err()
         );
-        record_result(&request, RestoreOutcome::RestartRequired).unwrap();
+        record_result(&request, RestoreOutcome::RestartRequired, None).unwrap();
         let entries = list(work.path(), &request.instance_id, None).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].history_id, request.history_id);
@@ -1004,6 +1130,7 @@ mod tests {
                     },
                 }),
                 confirmed_at: None,
+                restore_point: None,
             };
             fs::create_dir(work).unwrap();
             let id = save(work, &device.instance_id, &change, None).unwrap().0;

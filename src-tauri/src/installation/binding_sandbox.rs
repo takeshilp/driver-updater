@@ -199,6 +199,7 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
             &backup,
             &fixture.id,
             &original,
+            None,
         );
     }
 
@@ -236,10 +237,13 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
     assert!(super::oem_source(&published).is_none());
     assert_eq!(wait_for_binding(&fixture.id, INBOX), replacement);
 
+    use super::history::{self, DriverAction};
+    use super::restore_point::PointOutcome;
     use super::restore_process::{DriverRequest, RestoreOutcome, RestoreRequest};
     let executable = Path::new(r"C:\BindingTest\driver-updater.exe");
     let request = || RestoreRequest {
         history_id: None,
+        restore_point: false,
         work: work.path().to_owned(),
         instance_id: fixture.id.clone(),
         current_inf: INBOX.to_owned(),
@@ -280,6 +284,41 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
         restored.1,
         before.len()
     );
+    // A restore with a restore point, made by the elevated child for real. Windows' once-a-day rule can skip it, but this is the first point of
+    // a fresh guest, so it must be `Created`; `Unconfirmed` (the WMI read failed) or a COM security error fails the run.
+    fixture.install(INBOX);
+    let inbox_binding = wait_for_binding(&fixture.id, INBOX);
+    check(
+        unsafe { SetupUninstallOEMInfW(published_wide.as_ptr(), 0, std::ptr::null()) },
+        "Remove unused fixture package before the restore with a point",
+    );
+    assert!(super::oem_source(&published).is_none());
+    let mut with_point = RestoreRequest {
+        history_id: None,
+        restore_point: true,
+        work: work.path().to_owned(),
+        instance_id: fixture.id.clone(),
+        current_inf: INBOX.to_owned(),
+        current_version: inbox_binding.1.clone(),
+        action: DriverRequest::Backup {
+            directory: directory.to_owned(),
+            sha256: expected_sha256.to_owned(),
+            update: None,
+        },
+    };
+    let event = history::begin_test_event(&mut with_point, DriverAction::Restore);
+    let child = with_point.spawn(executable).unwrap().unwrap();
+    let watch = approve_with_point_watch(child.id());
+    assert!(matches!(child.wait().unwrap(), RestoreOutcome::Applied));
+    drop(watch);
+    let first_point = history::test_event_point(&event);
+    println!("Restore point before restore: {first_point:?}");
+    let first_point = first_point.expect("the child recorded no restore point");
+    assert_eq!(first_point.outcome, PointOutcome::Created);
+    assert_eq!(first_point.com_code, None);
+    assert!(first_point.sequence.is_some());
+    assert_eq!(wait_for_binding(&fixture.id, &published).1, original.1);
+
     if let Some(original_bundle) = &original_bundle {
         fixture.install(INBOX);
         let inbox = wait_for_binding(&fixture.id, INBOX);
@@ -313,6 +352,7 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
             &checkpoint,
             &fixture.id,
             &inbox,
+            first_point.sequence,
         );
         println!("Windows inbox driver restored: {}@{}.", inbox.0, inbox.1);
     }
@@ -327,7 +367,10 @@ fn exercise_oem_update(
     backup: &super::DriverBackup,
     instance_id: &str,
     original: &Binding,
+    first_point: Option<u64>,
 ) {
+    use super::history::{self, DriverAction};
+    use super::restore_point::PointOutcome;
     use super::restore_process::{DriverRequest, RestoreOutcome, RestoreRequest, UpdateSource};
     let snapshot = inventory::scan().unwrap();
     let report = packages::inspect(package, &work.join("packages"), &snapshot).unwrap();
@@ -426,6 +469,7 @@ fn exercise_oem_update(
     let target_version = driver.driver_version.as_deref().unwrap();
     let request = |current: &Binding, update| RestoreRequest {
         history_id: None,
+        restore_point: false,
         work: work.to_owned(),
         instance_id: instance_id.to_owned(),
         current_inf: current.0.clone(),
@@ -452,12 +496,35 @@ fn exercise_oem_update(
     assert!(matches!(first.wait().unwrap(), RestoreOutcome::Cancelled));
     assert_eq!(bindings(), before);
 
-    let installed = request(original, update())
-        .spawn(executable)
-        .unwrap()
-        .unwrap();
-    reply_to_restore_dialog(installed.id(), true, || {});
+    // With the first point's number the update also asks for a restore point. Windows' once-a-day rule normally skips it, which proves the
+    // `skipped` branch of the WMI classification against the real service.
+    let mut installed = request(original, update());
+    let event = first_point.map(|_| {
+        installed.restore_point = true;
+        history::begin_test_event(&mut installed, DriverAction::Update)
+    });
+    let installed = installed.spawn(executable).unwrap().unwrap();
+    let watch = event
+        .is_some()
+        .then(|| approve_with_point_watch(installed.id()));
+    if watch.is_none() {
+        reply_to_restore_dialog(installed.id(), true, || {});
+    }
     assert!(matches!(installed.wait().unwrap(), RestoreOutcome::Applied));
+    drop(watch);
+    if let (Some(event), Some(first)) = (event, first_point) {
+        let point = history::test_event_point(&event);
+        println!("Restore point before update: {point:?}");
+        let point = point.expect("the child recorded no restore point");
+        assert!(matches!(
+            point.outcome,
+            PointOutcome::Skipped | PointOutcome::Created
+        ));
+        assert_eq!(point.com_code, None);
+        if point.outcome == PointOutcome::Skipped {
+            assert_eq!(point.sequence, Some(first));
+        }
+    }
     let mut after = bindings();
     let updated = after.get(instance_id).unwrap().clone();
     assert_ne!(updated.0, original.0);
@@ -503,6 +570,72 @@ fn reply_to_restore_dialog(process_id: u32, approve: bool, before_reply: impl Fn
     panic!("No restore confirmation appeared for process {process_id}");
 }
 
+/// Stops the failure-prompt watcher of `approve_with_point_watch` when dropped.
+struct PointWatch(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for PointWatch {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn restore_dialog(process_id: u32) -> Option<usize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+
+    let window = unsafe { FindWindowW(w!("#32770"), w!("Изменение драйвера")) };
+    if window.is_null() {
+        return None;
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(window, &mut pid) };
+    (pid == process_id).then_some(window as usize)
+}
+
+/// Presses the button; false when the dialog has no such control (or is gone).
+fn press(window: usize, button: i32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetDlgItem, PostMessageW, WM_COMMAND};
+
+    let window = window as *mut std::ffi::c_void;
+    let control = unsafe { GetDlgItem(window, button) };
+    !control.is_null()
+        && unsafe { PostMessageW(window, WM_COMMAND, button as usize, control as isize) } != 0
+}
+
+/// Approves the confirmation of a child that also makes a restore point. A watcher then answers any later dialog of that child (the point failed,
+/// or timed out) with No, or OK when there is no No, so a failed point ends the cycle as cancelled at once instead of hanging the run: the checks
+/// that follow need `Created` and fail with the printed record.
+fn approve_with_point_watch(process_id: u32) -> PointWatch {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDNO, IDOK, IDYES};
+
+    assert_ne!(process_id, 0);
+    let mut first = None;
+    for _ in 0..250 {
+        if let Some(window) = restore_dialog(process_id)
+            && press(window, IDYES)
+        {
+            first = Some(window);
+            break;
+        }
+        sleep(Duration::from_millis(50));
+    }
+    let first = first.unwrap_or_else(|| panic!("No restore confirmation appeared for process {process_id}"));
+    let done = Arc::new(AtomicBool::new(false));
+    let flag = done.clone();
+    std::thread::spawn(move || {
+        while !flag.load(Ordering::Relaxed) {
+            if let Some(window) = restore_dialog(process_id)
+                && window != first
+                && !press(window, IDNO)
+            {
+                press(window, IDOK);
+            }
+            sleep(Duration::from_millis(100));
+        }
+    });
+    PointWatch(done)
+}
+
 type Binding = (String, String);
 
 fn bindings() -> BTreeMap<String, Binding> {
@@ -510,7 +643,15 @@ fn bindings() -> BTreeMap<String, Binding> {
         .unwrap()
         .devices
         .into_iter()
-        .filter(|device| device.is_present)
+        // shortcut: a restore point makes Windows add a volume snapshot device (`STORAGE\VOLUMESNAPSHOT\...`) that stays; it is the point's own effect,
+        // not a driver binding, so it is left out of the baseline comparison. Upgrade: none planned.
+        .filter(|device| {
+            device.is_present
+                && !device
+                    .instance_id
+                    .to_ascii_uppercase()
+                    .starts_with(r"STORAGE\VOLUMESNAPSHOT\")
+        })
         .map(|device| {
             let inf = device
                 .driver_inf_path

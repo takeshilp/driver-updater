@@ -27,4 +27,5 @@ Written by Codex up to 1.2.3 (2026-12-10, then in `D:\codex\updater`); continued
 ## Docs
 - `docs/development.md`: setup, env, tests (unit, UI, sandbox, upgrade), release and signing, CI.
 - `docs/architecture.md`: code map, data folder layout, the binding chain from scan to installation, self-update.
+- `docs/restore-point.md`: the optional Windows restore point made by the elevated child before a driver change.
 - `docs/bugs.md`: verified pitfalls and fixed bugs.

@@ -1333,7 +1333,9 @@ async function testWebview() {
       }
       if (name === "apply_driver_update") {
         if (args.selection.instanceId !== device.instanceId) throw Error("Installation targeted the wrong device");
-        return { outcome: "applied", historySaved: true, historyId };
+        if (args.selection.restorePoint !== true) throw Error("The checked restore point box was not sent");
+        if (window.recoveryNoPoint) return { outcome: "failed", historySaved: true, historyId };
+        return { outcome: "applied", historySaved: true, historyId, restorePoint: { outcome: "created", sequence: 7 } };
       }
       if (name === "list_driver_changes" && args.instanceId === device.instanceId) {
         if (window.reconcileRecentHistory) window.recentHistoryReconciled = true;
@@ -1374,14 +1376,26 @@ async function testWebview() {
       deviceState.value = "all";
       filterDevices();
     };
-    const host = document.createElement("section");
-    byId("package-details").append(host);
-    appendDriverChangeAction(host, { selection: { instanceId: device.instanceId,
-      currentVersion: historyEntry.previousVersion } }, "apply_driver_update");
-    host.querySelector("button").click();
+    localStorage.setItem("driver-restore-point", "1");
+    window.runRecoveryUpdate = () => {
+      const host = document.createElement("section");
+      byId("package-details").append(host);
+      appendDriverChangeAction(host, { selection: { instanceId: device.instanceId,
+        currentVersion: historyEntry.previousVersion } }, "apply_driver_update");
+      if (!host.querySelector('input[type="checkbox"]').checked) throw Error("The saved restore point choice was not shown");
+      host.querySelector("button").click();
+    };
+    window.runRecoveryUpdate();
   })()`);
   await until("Successful installation did not show a stable result",
     () => first.evaluate('!busy && !byId("driver-result").hidden && !byId("packages").hidden'));
+  assert.equal(await first.evaluate('byId("driver-result-details").textContent.includes("Точка восстановления Windows создана (№ 7).")'),
+    true, "The recorded restore point was not shown in the result");
+  // A point was asked for but the result carries none: say so.
+  await first.evaluate('window.recoveryNoPoint = true; window.runRecoveryUpdate()');
+  await until("A missing restore point record was not reported", () => first.evaluate(
+    '!busy && byId("driver-result-details").textContent.includes("Сведений о точке восстановления нет.")'));
+  await first.evaluate('window.recoveryNoPoint = false; localStorage.removeItem("driver-restore-point")');
   await first.evaluate('deviceFilter.value = "fixture-filter"; deviceState.value = "problems"; filterDevices()');
   const resultRecovery = 'byId("driver-result-recovery")';
   const queueRecovery = 'byId("queue-list").firstElementChild.querySelector("[data-queue-recovery]")';
@@ -1596,6 +1610,7 @@ async function testWebview() {
       if (args.selection.inspectionId !== "fixture-inspection" || Object.hasOwn(args.selection, "packageSha256")) {
         throw Error("Queue installation did not receive its inspection ID");
       }
+      if (args.selection.restorePoint !== false) throw Error("A restore point was requested without the box checked");
       window.queueTestId = args.selection.operationId;
       window.queueTestAttempts.push({
         id: window.queueTestId,
@@ -1621,6 +1636,7 @@ async function testWebview() {
       const host = document.createElement("section");
       byId("package-details").append(host);
       appendDriverChangeAction(host, { selection: { inspectionId: "fixture-inspection", instanceId: "PCI_FIXTURE" } }, "apply_driver_update");
+      if (host.querySelector('input[type="checkbox"]').checked) throw Error("The restore point box must start unchecked");
       return host.querySelector("button");
     };
     window.prepareQueueTestInstall().click();
