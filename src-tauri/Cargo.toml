@@ -28,3 +28,10 @@ getrandom = "0.4"
 
 [dev-dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_WindowsProgramming"] }
+
+# Smaller portable download. Keep panic = "unwind": the restore point thread's panic is caught and reported as a failure.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"
