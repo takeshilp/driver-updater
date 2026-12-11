@@ -68,6 +68,33 @@ un-migrated 0.1.0 answered "Да" showed its update error and stayed intact (`ve
 3. **Devices without a driver first** (small, UI). Problem code 28 devices sorted to the top of the device list with "Найти драйвер" that
    starts the catalog search from 1.3.0.
 
+## 1.5.0 — redesign (owner's spec, 2026-12-12)
+Spec: `docs/design/redesign.md`; mockups `docs/design/light.png`, `dark.png`, `transparent.png`, `appearance.png` (the Driver Updater part of
+a joint Uniinstaller/Updater design). UI only: package verification, device matching, the binding chain, installation and recovery rules and
+the Russian wording of existing states stay as they are. Placed after 1.4.0 so the catalog search and the backup screens from 1.3.0/1.4.0 are
+moved into the new shell once, with the rest. `ui/app.js` and `ui/index.html` change throughout, so the planner splits the work into slices
+that each keep `tests/queue-webview.mjs` green (update its selectors with the layout, never drop a check).
+1. **Shell** (dev; largeChange). 240 px sidebar with the five sections (Устройства, Обновления, Пакеты, Очередь, Восстановление), the
+   **Управление** group (Обновить устройства, Сохранить отчёт, Каталог Microsoft), the computer model, Windows edition and **Версия
+   приложения** at the bottom; page heading with a result count and the source/last-check line (the cache from 1.3.0 feeds it); one toolbar
+   row (search, provider filter, show hidden, sort). Replaces today's tabs; keyboard: Ctrl+F, F5, Ctrl+Shift+S, arrows, Enter, Escape.
+2. **Updates workspace** (dev). 72 px rows (device icon by class, name, class, proposed version), a 414 px detail panel in the spec's order:
+   installed → available comparison, provider/size/date rows, the match statement (exact hardware id only when verified), «Скрыть или
+   отложить», «Сведения», the consequence line, «Проверить пакет» and «В очередь». «Выбрать несколько» switches rows to checkboxes and
+   reuses the existing batch intake. Sort by name, package size, driver date; selection and scroll survive changes.
+3. **The other sections in the new shell** (dev). Устройства, Пакеты, Очередь, Восстановление (Резервные копии, Журнал операций) and the
+   verification → plan → confirmation → execution → result steps as the spec's table describes; the empty, filtered-empty and failure
+   states with their own wording and «Сбросить фильтры» / «Повторить поиск».
+4. **Appearance** (dev; storedFormat: a new preference). The palette button in the title bar and the «Оформление» popover; themes
+   Светлая (default), Тёмная, Прозрачная as CSS variables from the spec's colour table; «Прозрачность фона» 10–65 % in steps of 5, default
+   45 %, kept when leaving the theme; saved in the app's own preferences (`localStorage`, as the queue and the restore point choice are).
+   Open question for the planner: a real transparent window (Tauri `transparent` + Windows backdrop effects) or the spec's gradient fallback
+   only — measure on this PC and pick, with a `// shortcut:` for the other.
+5. **Sizes, contrast, accessibility** (dev). 1180 × 800 default and 780 × 560 minimum (compact navigation, details as a focused view with
+   «Назад»), 100–200 % scaling, 4.5:1 text and 3:1 control contrast in all three themes (both transparency limits), 2 px focus outline,
+   Windows contrast themes, reduced motion. Verify with screenshots from the WebView test harness on fixtures (stale results, ambiguous
+   matches, verification failure, no backup, restart prompt, interrupted queue); never with a real driver change.
+
 ## Later, only with sandbox proof
 - **DriverStore cleanup**: list old versions of OEM packages not bound to any device and remove them (`pnputil /delete-driver` or
   `DiUninstallDriver`) in the elevated child with the same confirmation and journal; backup first. Destructive: critic on Fable, sandbox only.

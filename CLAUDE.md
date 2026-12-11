@@ -33,5 +33,6 @@ Written by Codex up to 1.2.3 (2026-12-10, then in `D:\codex\updater`); continued
 - `docs/dev-cycle.md`: how roadmap items are built: roles and models, one item's steps, the three-stage pipeline, rules for agent prompts.
 - `docs/architecture.md`: code map, data folder layout, the binding chain from scan to installation, self-update.
 - `docs/restore-point.md`: the optional Windows restore point made by the elevated child before a driver change.
-- `docs/roadmap.md`: the plan after 1.2.4: releases 1.2.5 to 1.4.0 item by item, measurements, rejected ideas.
+- `docs/roadmap.md`: the plan after 1.2.4: releases 1.2.5 to 1.5.0 item by item, measurements, rejected ideas.
+- `docs/design/redesign.md`: the owner's redesign spec for 1.5.0 (layout, detail panel, states, three themes, colours), mockups beside it.
 - `docs/bugs.md`: verified pitfalls and fixed bugs.
