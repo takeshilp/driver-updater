@@ -2729,14 +2729,15 @@ function setSearchStatus(message, tone) {
 }
 
 function searchSummary(result) {
+  const policy = result.policyNote ? result.policyNote + " Ищите драйверы в каталоге Microsoft." : "";
   if (!result.isPartial) {
     const count = result.candidates?.length ?? 0;
-    return count ? "Найдено обновлений: " + numberFormat.format(count) + "." : "Windows Update не нашёл обновлений.";
+    return parts(" ", count ? "Найдено обновлений: " + numberFormat.format(count) + "." : "Windows Update не нашёл обновлений.", policy);
   }
   const warning = result.warnings?.[0];
   return parts(" ", "Windows Update вернул только часть результатов.",
     result.skippedEntries ? `Пропущено записей ${numberFormat.format(result.skippedEntries)}.` : "",
-    warning ? parts(" ", warning.description, `(${warning.code})`) : "");
+    warning ? parts(" ", warning.description, `(${warning.code})`) : "", policy);
 }
 
 function setSearchCancel(hidden, disabled) {
@@ -2790,7 +2791,7 @@ function searchUpdates(fromQueue = false) {
     }
     displayUpdateResults();
     renderQueue();
-    setSearchStatus(summary, windowsSearchPartial ? "warning" : "ok");
+    setSearchStatus(summary, windowsSearchPartial || result.policyNote ? "warning" : "ok");
   }, error => {
     if (searchCancelRequested) {
       setSearchStatus("Поиск отменён.");

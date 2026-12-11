@@ -40,6 +40,8 @@ un-migrated 0.1.0 answered "Да" showed its update error and stayed intact (`ve
 2. **Why Windows Update finds nothing** (dev; small UI). Read (read-only) the policies that hide drivers: `ExcludeWUDriversInQualityUpdate`,
    WSUS (`WUServer`, `UseWUServer`), `DoNotConnectToWindowsUpdateInternetLocations`, `SearchOrderConfig`, and show one warning line with the
    reason and the catalog search as the way out. Today the search silently returns 0 on such PCs.
+   **Done 2026-12-11** (`updates::policy_note`, shown in the search status and saved in the report as `policyNote`). `SearchOrderConfig`
+   and the `DriverSearching` policies were left out: they steer Plug and Play's automatic driver search, not the WUA search the app runs.
 3. **Microsoft Update Catalog search inside the app** (dev; security: untrusted HTML, network). Today the app opens the catalog in a browser
    and the user copies a link back. New: search the catalog by the device's hardware ids (most specific first), parse the result table
    (title, version, date, size, classification, update id), get the download URLs from `DownloadDialog.aspx`, and hand the chosen CAB to the

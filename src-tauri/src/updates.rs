@@ -20,6 +20,8 @@ pub struct WindowsUpdateResult {
     pub is_partial: bool,
     pub skipped_entries: usize,
     pub warnings: Vec<UpdateWarning>,
+    /// A Windows policy that hides drivers from this search, if one is set.
+    pub policy_note: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -239,7 +241,54 @@ fn read_result(
             || !warnings.is_empty(),
         skipped_entries,
         warnings,
+        policy_note: policy_note(registry_dword),
     })
+}
+
+const POLICY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
+
+// shortcut: reads the classic Group Policy keys (and the MDM copy of the driver exclusion) only; SearchOrderConfig and
+// DriverSearching policies steer Plug and Play's automatic search, not this API search, so they are not reported.
+fn policy_note(read: impl Fn(&str, &str) -> Option<u32>) -> Option<&'static str> {
+    let on = |key: &str, name: &str| read(key, name) == Some(1);
+    if on(POLICY, "ExcludeWUDriversInQualityUpdate")
+        || on(
+            r"SOFTWARE\Microsoft\PolicyManager\current\device\Update",
+            "ExcludeWUDriversInQualityUpdate",
+        )
+    {
+        return Some("Политика Windows запрещает получать драйверы из Windows Update.");
+    }
+    if on(POLICY, "DoNotConnectToWindowsUpdateInternetLocations") {
+        return Some("Политика Windows запрещает обращаться к Windows Update в интернете.");
+    }
+    if on(&format!(r"{POLICY}\AU"), "UseWUServer") {
+        return Some(
+            "Обновления приходят с сервера организации (WSUS), а не из Windows Update: драйверов там может не быть.",
+        );
+    }
+    None
+}
+
+fn registry_dword(key: &str, name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW,
+    };
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(key), wide(name));
+    let (mut value, mut size) = (0u32, 4u32);
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut value).cast(),
+            &mut size,
+        )
+    };
+    (status == 0).then_some(value)
 }
 
 fn search_warnings(result: &ISearchResult) -> Vec<UpdateWarning> {
@@ -539,6 +588,41 @@ pub fn find_match(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_note_names_the_strongest_blocking_policy() {
+        let set = |values: &'static [(&'static str, u32)]| {
+            move |key: &str, name: &str| {
+                values
+                    .iter()
+                    .find(|(path, _)| *path == format!(r"{key}\{name}"))
+                    .map(|(_, value)| *value)
+            }
+        };
+        assert_eq!(policy_note(set(&[])), None);
+        let off = set(&[(
+            r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU\UseWUServer",
+            0,
+        )]);
+        assert_eq!(policy_note(off), None);
+        let note = policy_note(set(&[
+            (
+                r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU\UseWUServer",
+                1,
+            ),
+            (
+                r"SOFTWARE\Microsoft\PolicyManager\current\device\Update\ExcludeWUDriversInQualityUpdate",
+                1,
+            ),
+        ]));
+        assert!(note.unwrap().contains("запрещает получать драйверы"));
+        let note = policy_note(set(&[(
+            r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU\UseWUServer",
+            1,
+        )]));
+        assert!(note.unwrap().contains("WSUS"));
+        assert!(policy_note(registry_dword).is_none_or(|note| !note.is_empty()));
+    }
 
     #[test]
     fn same_filename_packages_have_distinct_keys_without_exposing_urls() {

@@ -516,6 +516,7 @@ fn diagnostic_content(
         "candidates": updates.candidates.len(),
         "skippedEntries": updates.skipped_entries,
         "warningCodes": updates.warnings.iter().map(|warning| &warning.code).collect::<Vec<_>>(),
+        "policyNote": updates.policy_note,
         "packagesAvailable": updates.candidates.iter().filter(|candidate| !candidate.packages.is_empty()).count(),
     }));
     json!({
