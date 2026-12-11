@@ -23,3 +23,18 @@ Verified ones only: symptom -> cause -> fix -> how it was verified. Codex-era fi
   comparison of every other device is unchanged.
 - Verified: the same sandbox run, which printed `Restore point before restore: Some(RestorePoint { outcome: Created, sequence: Some(2), ... })` and
   `Restore point before update: Some(RestorePoint { outcome: Skipped, sequence: Some(2), ... })` before the failure, passes after the filter.
+
+## dev.ps1 left empty CARGO_TARGET_DIR behind; the next cargo call failed (2026-12-11)
+- Symptom: CI's `cargo fmt --check` right after `./dev.ps1 Clippy` printed the cargo fmt help and
+  "the target directory is set to an empty string in the `CARGO_TARGET_DIR` environment variable".
+- Cause: `dev.ps1` restores each variable to its previous value; for a variable that did not exist, `$null` reaches
+  `[Environment]::SetEnvironmentVariable` as `""` (PowerShell's string conversion), which leaves an empty variable instead of removing it.
+- Fix: pass `[NullString]::Value` when the previous value was `$null`.
+- Verified: after `.\dev.ps1 Check` under Windows PowerShell 5.1, `Test-Path Env:CARGO_TARGET_DIR` and `Env:NUGET_SCRATCH` are `False`, `TEMP` is restored.
+
+## The UI test never attached on GitHub runners (2026-12-11)
+- Symptom: `node tests/queue-webview.mjs` failed in CI with `No application WebView` after 30 s (90 s too); passed locally.
+- Cause (from the test's new diagnostics): the WebView2 runtime 158 on the runner started the browser without `--remote-debugging-port`;
+  `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` was ignored there, only wry's own arguments were used.
+- Fix: debug builds pass that variable explicitly through `additional_browser_args`, after wry's default arguments (`main.rs`).
+  Release builds are unchanged.

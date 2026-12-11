@@ -110,6 +110,8 @@ try {
 }
 finally {
     foreach ($name in $settings.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+        # $null would reach .NET as "" and leave an empty variable behind; [NullString] removes it.
+        $value = if ($null -eq $previous[$name]) { [NullString]::Value } else { $previous[$name] }
+        [Environment]::SetEnvironmentVariable($name, $value, 'Process')
     }
 }
