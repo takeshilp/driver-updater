@@ -308,10 +308,7 @@ fn run(payload: Option<OsString>) -> Result<i32, String> {
     result
 }
 
-fn run_request(
-    request: &RestoreRequest,
-    point: &mut Option<RestorePoint>,
-) -> Result<i32, String> {
+fn run_request(request: &RestoreRequest, point: &mut Option<RestorePoint>) -> Result<i32, String> {
     let DriverRequest::Backup {
         directory,
         sha256,
@@ -395,12 +392,7 @@ pub(super) fn plain_name(name: &str) -> String {
         .collect()
 }
 
-fn confirm_text(
-    request: &RestoreRequest,
-    device_name: &str,
-    action: &str,
-    detail: &str,
-) -> String {
+fn confirm_text(request: &RestoreRequest, device_name: &str, action: &str, detail: &str) -> String {
     let mut prompt = format!(
         "{action} для устройства «{}»?\n\nЭкземпляр: {}\nТекущий драйвер: {} ({})\n{detail}",
         plain_name(device_name),

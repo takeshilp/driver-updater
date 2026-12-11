@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 use windows::Win32::System::Com::{
-    DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPPARAMS, IDispatch, CoGetObject,
+    CoGetObject, DISPATCH_METHOD, DISPATCH_PROPERTYGET, DISPPARAMS, IDispatch,
 };
 use windows::Win32::System::Ole::{DISPID_NEWENUM, IEnumVARIANT};
 use windows::Win32::System::Variant::VARIANT;
@@ -136,7 +136,10 @@ pub(super) fn description(device_name: &str) -> String {
 /// The description as the NUL-terminated field of `RestorePointInfo`; longer text is cut.
 fn units(description: &str) -> [u16; 256] {
     let mut field = [0u16; 256];
-    for (slot, unit) in field.iter_mut().zip(description.encode_utf16().take(MAX_UNITS)) {
+    for (slot, unit) in field
+        .iter_mut()
+        .zip(description.encode_utf16().take(MAX_UNITS))
+    {
         *slot = unit;
     }
     field
@@ -339,15 +342,22 @@ fn invoke(
 }
 
 fn property(object: &IDispatch, name: &str) -> windows::core::Result<VARIANT> {
-    invoke(object, dispatch_id(object, name)?, DISPATCH_PROPERTYGET, &mut [])
+    invoke(
+        object,
+        dispatch_id(object, name)?,
+        DISPATCH_PROPERTYGET,
+        &mut [],
+    )
 }
 
 /// The highest `SequenceNumber` of `root\default:SystemRestore` (0 for an empty list). Read only; it needs administrator rights.
 fn max_sequence() -> windows::core::Result<u64> {
     // SAFETY: COM calls on interfaces created here, on this thread's apartment.
     unsafe {
-        let services: IDispatch =
-            CoGetObject(w!("winmgmts:{impersonationLevel=impersonate}!root/default"), None)?;
+        let services: IDispatch = CoGetObject(
+            w!("winmgmts:{impersonationLevel=impersonate}!root/default"),
+            None,
+        )?;
         let mut query = [VARIANT::from("SELECT SequenceNumber FROM SystemRestore")];
         let set = IDispatch::try_from(&invoke(
             &services,
@@ -382,7 +392,8 @@ fn max_sequence() -> windows::core::Result<u64> {
 
 /// Who may call back into a process that asks System Restore for a point: LocalService, NetworkService, principal self, SYSTEM and
 /// Administrators (Microsoft's sample "Using System Restore"); owner and group Administrators.
-const COM_SDDL: &str = "O:BAG:BAD:(A;;0x1;;;LS)(A;;0x1;;;NS)(A;;0x1;;;PS)(A;;0x1;;;SY)(A;;0x1;;;BA)";
+const COM_SDDL: &str =
+    "O:BAG:BAD:(A;;0x1;;;LS)(A;;0x1;;;NS)(A;;0x1;;;PS)(A;;0x1;;;SY)(A;;0x1;;;BA)";
 
 /// An absolute security descriptor (`CoInitializeSecurity` does not take the self-relative one the SDDL conversion makes). It points into the
 /// converted self-relative buffer, which this owns and frees.
@@ -393,7 +404,9 @@ struct AbsoluteSd {
 
 impl AbsoluteSd {
     fn pointer(&self) -> *mut c_void {
-        (&*self.descriptor as *const SECURITY_DESCRIPTOR).cast_mut().cast()
+        (&*self.descriptor as *const SECURITY_DESCRIPTOR)
+            .cast_mut()
+            .cast()
     }
 }
 
@@ -524,17 +537,28 @@ mod tests {
         assert_eq!(classify(10, Some(9)), PointOutcome::Created);
         assert_eq!(classify(9, Some(9)), PointOutcome::Skipped);
         assert_eq!(classify(3, Some(9)), PointOutcome::Skipped);
-        assert_eq!(classify(1, Some(0)), PointOutcome::Created, "an empty list before");
+        assert_eq!(
+            classify(1, Some(0)),
+            PointOutcome::Created,
+            "an empty list before"
+        );
         assert_eq!(classify(7, None), PointOutcome::Unconfirmed);
     }
 
     #[test]
     fn descriptions_are_clean_and_fit_the_field() {
-        assert_eq!(description("Razer\u{0}\n\u{7f} Wizard"), "Driver Updater: Razer Wizard");
+        assert_eq!(
+            description("Razer\u{0}\n\u{7f} Wizard"),
+            "Driver Updater: Razer Wizard"
+        );
         let long = description(&"\u{1F600}".repeat(300));
         let units_used: Vec<u16> = long.encode_utf16().collect();
         assert!(units_used.len() <= MAX_UNITS, "{} units", units_used.len());
-        assert_eq!(String::from_utf16(&units_used).unwrap(), long, "no lone surrogate");
+        assert_eq!(
+            String::from_utf16(&units_used).unwrap(),
+            long,
+            "no lone surrogate"
+        );
         let field = units(&long);
         assert_eq!(field[units_used.len()], 0, "NUL terminated");
         assert_eq!(&field[..units_used.len()], &units_used[..]);
@@ -566,9 +590,18 @@ mod tests {
             code,
             ..RestorePoint::of(outcome)
         };
-        assert_eq!(point(PointOutcome::Off, None).reason(), "защита системы отключена");
-        assert_eq!(point(PointOutcome::Failed, Some(5)).reason(), "ошибка Windows 5");
-        assert_eq!(point(PointOutcome::Failed, None).reason(), "Windows вернула ошибку");
+        assert_eq!(
+            point(PointOutcome::Off, None).reason(),
+            "защита системы отключена"
+        );
+        assert_eq!(
+            point(PointOutcome::Failed, Some(5)).reason(),
+            "ошибка Windows 5"
+        );
+        assert_eq!(
+            point(PointOutcome::Failed, None).reason(),
+            "Windows вернула ошибку"
+        );
     }
 
     #[test]
@@ -580,7 +613,9 @@ mod tests {
         assert_eq!(slow.outcome, PointOutcome::TimedOut);
         let panicked = create_with(Duration::from_secs(1), || panic!("test panic"));
         assert_eq!(panicked, RestorePoint::of(PointOutcome::Failed));
-        let fast = create_with(Duration::from_secs(1), || RestorePoint::of(PointOutcome::Skipped));
+        let fast = create_with(Duration::from_secs(1), || {
+            RestorePoint::of(PointOutcome::Skipped)
+        });
         assert_eq!(fast.outcome, PointOutcome::Skipped);
     }
 

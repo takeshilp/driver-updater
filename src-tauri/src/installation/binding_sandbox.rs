@@ -605,7 +605,10 @@ fn press(window: usize, button: i32) -> bool {
 /// or timed out) with No, or OK when there is no No, so a failed point ends the cycle as cancelled at once instead of hanging the run: the checks
 /// that follow need `Created` and fail with the printed record.
 fn approve_with_point_watch(process_id: u32) -> PointWatch {
-    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{IDNO, IDOK, IDYES};
 
     assert_ne!(process_id, 0);
@@ -619,7 +622,8 @@ fn approve_with_point_watch(process_id: u32) -> PointWatch {
         }
         sleep(Duration::from_millis(50));
     }
-    let first = first.unwrap_or_else(|| panic!("No restore confirmation appeared for process {process_id}"));
+    let first = first
+        .unwrap_or_else(|| panic!("No restore confirmation appeared for process {process_id}"));
     let done = Arc::new(AtomicBool::new(false));
     let flag = done.clone();
     std::thread::spawn(move || {

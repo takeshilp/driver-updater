@@ -993,7 +993,10 @@ mod tests {
         };
         assert_eq!(by_id(bad).restore_point, None);
         assert_eq!(
-            by_id(future).restore_point.as_ref().map(|point| point.outcome),
+            by_id(future)
+                .restore_point
+                .as_ref()
+                .map(|point| point.outcome),
             Some(PointOutcome::Unknown)
         );
     }
