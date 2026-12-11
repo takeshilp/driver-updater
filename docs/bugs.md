@@ -10,7 +10,8 @@ Verified ones only: symptom -> cause -> fix -> how it was verified. Codex-era fi
 - Verified: `.\dev.ps1 Clippy *> log` and `.\dev.ps1 Test *> log` under 5.1 pass, and a clippy error is reported as "Cargo Clippy failed (101)".
 
 ## The repo moved from D:\codex\updater (2026-12-11)
-- The user PATH still holds `D:\codex\updater\.local\.dotnet\tools` and `D:\codex\updater\migration\.local\.dotnet\tools`; they no longer exist.
+- The user PATH held `D:\codex\updater\.local\.dotnet\tools` and `D:\codex\updater\migration\.local\.dotnet\tools`, which no longer exist;
+  removed on 2026-12-11 (18 -> 16 entries, value kept as `REG_EXPAND_SZ`).
 - `.local/rust-target` was built at the old path: the first build here recompiled everything (~1 min).
 
 ## A real restore point leaves a volume snapshot device behind (2026-12-11)
