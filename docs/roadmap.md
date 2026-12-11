@@ -37,6 +37,9 @@ un-migrated 0.1.0 answered "Да" showed its update error and stayed intact (`ve
    time, Windows build, device fingerprint, candidates without download URLs or with them re-validated on use). On start show it with
    "Проверено N мин назад" and run the search in the background; the user waits 0 s instead of ~40 s. The cache is display only: installing
    still goes through a fresh search key and the existing download + inspection + binding checks, so a stale cache cannot install anything.
+   **Done 2026-12-11 without the background refresh** (`update_cache.rs`): the cache is shown at start with "Из прошлой проверки" badges and no
+   actions, and «Проверить обновления» replaces it. It stores no packages or URLs, only complete results, and is dropped on another app or Windows
+   version, a changed driver on a matched device, or an age over 30 days. The background search is item 4.
 2. **Why Windows Update finds nothing** (dev; small UI). Read (read-only) the policies that hide drivers: `ExcludeWUDriversInQualityUpdate`,
    WSUS (`WUServer`, `UseWUServer`), `DoNotConnectToWindowsUpdateInternetLocations`, `SearchOrderConfig`, and show one warning line with the
    reason and the catalog search as the way out. Today the search silently returns 0 on such PCs.
@@ -50,6 +53,10 @@ un-migrated 0.1.0 answered "Да" showed its update error and stayed intact (`ve
    (regex over the stable table ids), with fixtures from real pages (`.local/update-oem-fixture/search-*.html` exists).
    Risk: the site is not an API and may change; failure must fall back to "Открыть каталог в браузере". Owner approved (2026-12-11).
    This is the feature that finds newer drivers than Windows Update offers.
+
+4. **Background refresh with a non-blocking search** (dev; concurrency). Run the WUA search without `operation()` busy and without the rescan that
+   resets the checked package and queue plan. Define what may run beside it (scan, inspection, queue). Then start it on its own when a cached list is
+   shown: only on a click or Enter on the tab, not on arrow keys, and not for a cache younger than about an hour.
 
 ## 1.4.0 — backups
 1. **Back up all third-party drivers** (dev). One action: for each present device on an OEM driver (`oem*.inf`), call the existing unelevated

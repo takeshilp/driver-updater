@@ -5,6 +5,7 @@
 - `inventory.rs`: device scan through SetupAPI and device properties (`InventorySnapshot`, `Device`, problem codes).
 - `updates.rs`: Windows Update Agent COM search for driver updates, cancellable; `UpdateWarning`, partial results.
 - `update_rules.rs`: hidden updates (`.data/update-rules`).
+- `update_cache.rs`: last complete Windows Update result, shown at start (`.data/updates-cache.json`); display only, never used for downloads.
 - `device_profile.rs`: device profile export and Microsoft Update Catalog search by hardware id.
 - `packages.rs` + `packages/`: `inf.rs` (INF parse, catalog check with `WinVerifyTrust`/`CryptCATAdmin`), `archive.rs` (CAB/ZIP extraction, path safety),
   `download.rs` (resumable downloads with limits and cancel), `bundle.rs` (portable single-driver ZIP), `offline.rs` (offline sets: 2+ drivers, size limits).
@@ -29,4 +30,4 @@ current driver (INF and version) is checked again against a fresh scan. One chan
 
 ## Data (`<portable root>/.data` or `DRIVERUPDATER_RUST_WORKDIR`)
 `packages/` (downloads and extractions), `backups/` (current driver copies with `manifest.json` and `manifest.sha256`), `history/` (journal),
-`update-rules`, `webview/` (WebView2 profile). History events may carry `restorePoint` (display only).
+`update-rules`, `updates-cache.json` (display only), `webview/` (WebView2 profile). History events may carry `restorePoint` (display only).

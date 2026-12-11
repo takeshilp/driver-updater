@@ -463,7 +463,7 @@ fn report_content(
     })
 }
 
-fn write_report_content(report: &serde_json::Value, path: &Path) -> io::Result<()> {
+pub(crate) fn write_report_content(report: &serde_json::Value, path: &Path) -> io::Result<()> {
     let directory = path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())

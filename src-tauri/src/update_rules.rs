@@ -27,7 +27,7 @@ impl UpdateRule {
     }
 }
 
-fn validate_key(key: &str) -> Result<(), String> {
+pub(crate) fn validate_key(key: &str) -> Result<(), String> {
     if key.split_once(':').is_some_and(|(id, revision)| {
         crate::updates::valid_update_id(id)
             && revision

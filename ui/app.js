@@ -32,6 +32,10 @@ let packageSource = null;
 let planControls = null;
 let busy = false;
 let windowsCandidates = null;
+// Last saved Windows Update result: display only, never used for the queue, packages or update rules.
+let cachedUpdates = null;
+const cachedCandidates = new WeakSet();
+const relativeTime = new Intl.RelativeTimeFormat("ru", { numeric: "auto" });
 let windowsSearchPartial = false;
 let updateRules = new Map();
 const updateChoices = new WeakMap();
@@ -847,7 +851,8 @@ const securitySeverityLabels = {
 
 const updateResults = resultList("update", candidate => ({
   ...updateLabel(candidate),
-  badge: updateRules.has(candidate.key) ? "Скрыто"
+  badge: cachedCandidates.has(candidate) ? "Из прошлой проверки"
+    : updateRules.has(candidate.key) ? "Скрыто"
     : candidate.securitySeverity === "critical" ? "Критическое"
     : candidate.isOptional ? "Необязательное" : "",
   warning: !updateRules.has(candidate.key) && candidate.securitySeverity === "critical"
@@ -865,7 +870,9 @@ const updateResults = resultList("update", candidate => ({
   const label = updateLabel(candidate);
   details.append(element("h3", "detail-title", label.title));
   const rule = updateRules.get(candidate.key);
-  if (rule) {
+  if (cachedCandidates.has(candidate)) {
+    details.append(element("p", "status", "Это результат прошлой проверки. Проверить пакет, добавить его в очередь или скрыть обновление можно после новой проверки Windows Update."));
+  } else if (rule) {
     const description = rule.until ? "Отложено до " + backupDate(rule.until) : "Обновление скрыто";
     details.append(element("p", "status", description));
     appendUpdateRuleActions(details, candidate);
@@ -903,7 +910,8 @@ function displayUpdateResults(preferredKey) {
     clearQueueBatch("Результаты изменились. Выберите пакеты заново.", "warning");
   }
   updateQueueBatchControls();
-  const items = windowsCandidates ?? [];
+  const shown = windowsCandidates ?? (showHiddenUpdates ? null : cachedUpdates?.candidates ?? null);
+  const items = shown ?? [];
   let eligible;
   if (showHiddenUpdates) {
     const candidates = new Map(items.map(candidate => [candidate.key, candidate]));
@@ -917,14 +925,15 @@ function displayUpdateResults(preferredKey) {
   const visible = query ? eligible.filter(candidate =>
     [updateLabel(candidate).title, candidate.title, candidate.provider, candidate.driverClass].some(matchesQuery)
     || candidate.matches?.some(match => [match.deviceName, match.hardwareIdentifier, match.instanceId].some(matchesQuery))) : eligible;
-  byId("update-count").textContent = showHiddenUpdates || windowsCandidates
+  byId("update-count").textContent = showHiddenUpdates || shown
     ? numberFormat.format(visible.length) + (visible.length < eligible.length ? " из " + numberFormat.format(eligible.length) : "")
     : "";
   const message = eligible.length && !visible.length ? "По этому запросу обновлений нет."
     : showHiddenUpdates ? "Скрытых обновлений нет."
     : updateDevice ? "Для выбранного устройства нет видимых обновлений."
-    : !windowsCandidates ? "Нажмите «Проверить обновления»"
+    : !shown ? "Нажмите «Проверить обновления»"
     : items.length ? "Найденные обновления скрыты."
+    : !windowsCandidates ? "В сохранённом списке обновлений нет."
     : windowsSearchPartial ? "В полученной части списка обновлений нет."
     : "Windows Update не нашёл обновлений.";
   const toggle = byId("show-hidden-updates");
@@ -2563,7 +2572,7 @@ function updateActions() {
   updateDeviceAction();
   updateQueueBatchControls();
   updateQueueActions();
-  updateFilter.disabled = busy || (!windowsCandidates && !showHiddenUpdates);
+  updateFilter.disabled = busy || (!windowsCandidates && !cachedUpdates && !showHiddenUpdates);
   for (const id of ["export-report", "open-catalog", "show-hidden-updates", "open-package", "download-package", "retry-package"]) {
     byId(id).disabled = busy || !inventory;
   }
@@ -2642,7 +2651,8 @@ function resetChecks() {
   byId("retry-update-search").hidden = true;
 }
 
-async function refreshInventory(message = "Сканирование завершено", tone = "ok") {
+async function refreshInventory(message = "Сканирование завершено", tone = "ok", keepCache = false) {
+  if (!keepCache) cachedUpdates = null;
   setStatus("inventory-status", "Сканирование устройств…", "busy");
   if (!inventory) byId("device-empty").textContent = "Чтение списка устройств Windows…";
   inventory = await invoke("scan_inventory");
@@ -2728,6 +2738,36 @@ function setSearchStatus(message, tone) {
   if (searchFromQueue) setStatus("queue-status", message, tone);
 }
 
+function cachedNote() {
+  if (!cachedUpdates || windowsCandidates) return "";
+  const minutes = Math.round((Date.now() - Date.parse(cachedUpdates.checkedAt)) / 60000);
+  const age = !(minutes >= 1) ? "только что"
+    : minutes < 60 ? relativeTime.format(-minutes, "minute")
+    : minutes < 2880 ? relativeTime.format(-Math.round(minutes / 60), "hour")
+    : relativeTime.format(-Math.round(minutes / 1440), "day");
+  return `Сохранённый список, проверено ${age}.`;
+}
+
+function searchBusyStatus() {
+  return parts(" ", "Поиск в Windows Update…", cachedNote());
+}
+
+// shortcut: the cached list is not refreshed on its own; a background refresh needs a search that does not block the window
+// and does not reset the checked package and queue plan (roadmap 1.3.0 item 4).
+async function loadCachedUpdates() {
+  let cache = null;
+  try {
+    cache = await invoke("cached_updates");
+    if (cache) await readUpdateRules().catch(() => {});
+  } catch {}
+  if (!cache || windowsCandidates || busy) return; // a scan or search started meanwhile
+  for (const candidate of cache.candidates) cachedCandidates.add(candidate);
+  cachedUpdates = cache;
+  displayUpdateResults();
+  updateActions();
+  setSearchStatus(parts(" ", cachedNote(), "Нажмите «Проверить обновления», чтобы получить актуальный список."));
+}
+
 function searchSummary(result) {
   const policy = result.policyNote ? result.policyNote + " Ищите драйверы в каталоге Microsoft." : "";
   if (!result.isPartial) {
@@ -2759,7 +2799,7 @@ function searchUpdates(fromQueue = false) {
     selectTab(byId(fromQueue ? "queue-tab" : "updates-tab"), true);
     setSearchStatus("Обновление списка устройств…", "busy");
     try {
-      await refreshInventory();
+      await refreshInventory(undefined, undefined, true);
     } catch (error) {
       showInventoryError(error);
       setSearchStatus(parts(" ", "Проверка обновлений прервана. Не удалось обновить список устройств.",
@@ -2770,7 +2810,7 @@ function searchUpdates(fromQueue = false) {
     const listenForStart = await searchStartListener;
     searchPending = true;
     setSearchCancel(listenForStart, false);
-    setSearchStatus("Поиск в Windows Update…", "busy");
+    setSearchStatus(searchBusyStatus(), "busy");
     let result;
     try {
       result = await invoke("search_updates");
@@ -2779,6 +2819,7 @@ function searchUpdates(fromQueue = false) {
       setSearchCancel(true, false);
     }
     windowsCandidates = result.candidates ?? [];
+    cachedUpdates = null;
     windowsSearchPartial = result.isPartial;
     const summary = searchSummary(result);
     try {
@@ -2794,10 +2835,10 @@ function searchUpdates(fromQueue = false) {
     setSearchStatus(summary, windowsSearchPartial || result.policyNote ? "warning" : "ok");
   }, error => {
     if (searchCancelRequested) {
-      setSearchStatus("Поиск отменён.");
+      setSearchStatus(parts(" ", "Поиск отменён.", cachedNote()));
       return;
     }
-    setSearchStatus(errorDetails(error) || "Не удалось выполнить поиск в Windows Update.", "error");
+    setSearchStatus(parts(" ", errorDetails(error) || "Не удалось выполнить поиск в Windows Update.", cachedNote()), "error");
   });
 }
 
@@ -2811,7 +2852,7 @@ async function cancelSearch() {
     if (!accepted && searchPending) {
       searchCancelRequested = false;
       setSearchCancel(false, false);
-      setSearchStatus("Поиск в Windows Update…", "busy");
+      setSearchStatus(searchBusyStatus(), "busy");
     }
   } catch (error) {
     if (!searchPending) return;
@@ -3194,4 +3235,7 @@ window.addEventListener("storage", event => {
 });
 claimQueue();
 loadAppUpdateInfo().catch(() => {});
-scan().then(() => invoke("notify_app_ready")).catch(() => {});
+scan().then(() => {
+  invoke("notify_app_ready").catch(() => {});
+  return loadCachedUpdates();
+}).catch(() => {});

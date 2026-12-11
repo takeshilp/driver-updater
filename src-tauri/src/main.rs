@@ -5,6 +5,7 @@ mod installation;
 mod inventory;
 mod packages;
 mod self_update;
+mod update_cache;
 mod update_rules;
 mod updates;
 
@@ -439,10 +440,17 @@ async fn search_updates(app: tauri::AppHandle, state: State<'_, AppState>) -> Se
     }
     let _ = app.emit("update-search-started", ());
     let worker_token = token.clone();
+    let work = state.work.clone();
     tauri::async_runtime::spawn(async move {
         let checked_snapshot = snapshot.clone();
         let cancelled = worker_token.clone();
-        let found = blocking(move || updates::search_cancellable(&snapshot, &cancelled)).await;
+        let found = blocking(move || {
+            let result = updates::search_cancellable(&snapshot, &cancelled)?;
+            // Best effort: the cache only fills the list at the next start, so a failed write must not fail the search.
+            let _ = update_cache::save(&work, &snapshot, &result);
+            Ok(result)
+        })
+        .await;
         let state = app.state::<AppState>();
         let mut active = state
             .update_cancel
@@ -475,6 +483,15 @@ async fn search_updates(app: tauri::AppHandle, state: State<'_, AppState>) -> Se
             Err("Истекло время ожидания Windows Update.".into())
         }
     }
+}
+
+#[tauri::command]
+async fn cached_updates(
+    state: State<'_, AppState>,
+) -> AppResult<Option<update_cache::UpdateCache>> {
+    let snapshot = state.snapshot()?;
+    let work = state.work.clone();
+    blocking(move || Ok(update_cache::load(&work, &snapshot))).await
 }
 
 #[tauri::command]
@@ -1619,6 +1636,7 @@ fn main() {
             save_report,
             search_updates,
             cancel_search,
+            cached_updates,
             open_catalog,
             export_device_profile,
             open_device_profile_catalog,

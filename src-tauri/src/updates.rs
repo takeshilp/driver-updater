@@ -1,5 +1,5 @@
 use crate::inventory::{Device, InventorySnapshot};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -48,7 +48,7 @@ pub struct DriverCandidate {
     pub matches: Vec<DriverCandidateMatch>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum UpdateSelection {
     WindowsPolicy,
@@ -81,7 +81,7 @@ pub enum DriverCandidateSource {
     WindowsUpdate,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct DriverCandidateMatch {
     pub instance_id: String,
@@ -90,7 +90,7 @@ pub struct DriverCandidateMatch {
     pub kind: DriverCandidateMatchKind,
 }
 
-#[derive(Serialize, Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum DriverCandidateMatchKind {
     HardwareId,
     CompatibleId,

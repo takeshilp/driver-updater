@@ -635,6 +635,114 @@ async function testQueueIntakeAndPackageSelection(app) {
   }
 }
 
+async function testCachedUpdates(app) {
+  await until("Cached updates test needs an idle app", () => app.evaluate("!busy"));
+  const result = await app.evaluate(`(async () => {
+    const core = window.__TAURI__.core;
+    const saved = { windowsCandidates, driverQueue, selectedDeviceId, queueBatch };
+    const calls = [];
+    const device = devices.find(item => item.isPresent && item.driverVersion);
+    const cachedKey = "ca1950c6-f57b-4c6d-ae0e-cd6d00769021:3";
+    const match = { instanceId: device.instanceId, deviceName: "Сетевой адаптер", hardwareIdentifier: "PCI_FIXTURE_ID", kind: "HardwareId" };
+    const fixture = {
+      version: 1, checkedAt: new Date(Date.now() - 5 * 60000).toISOString(), windowsVersion: "", deviceFingerprint: "",
+      candidates: [
+        { key: cachedKey, title: '<img src=x onerror="window.cacheXss=1">', provider: "Intel", driverClass: "Net", matches: [match] },
+        { key: null, title: "Cached plain update", matches: [] }
+      ]
+    };
+    const fresh = {
+      candidates: [{ key: "fresh-update", title: "Fresh update", packages: [{ name: "fresh.cab", packageKey: "fixture-fresh" }], matches: [match] }],
+      isPartial: false, skippedEntries: 0, warnings: [], policyNote: null
+    };
+    const forbidden = ["inspect_package", "apply_driver_update", "begin_queue_plan", "preview_installation",
+      "restore_driver_backup", "rollback_driver_with_windows", "create_driver_backup"];
+    window.cacheXss = undefined;
+    window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      calls.push(name);
+      if (forbidden.includes(name)) throw Error("Unexpected call " + name);
+      if (name === "cached_updates") return fixture;
+      if (name === "scan_inventory") return inventory;
+      if (name === "list_update_rules") return [...updateRules.values()];
+      if (name === "search_updates") return fresh;
+      return core.invoke(name, args);
+    } };
+    const text = id => byId(id).textContent;
+    const rejected = async (name, args) => { try { await invoke(name, args); return "accepted"; } catch (error) { return String(error); } };
+    try {
+      windowsCandidates = null;
+      await loadCachedUpdates();
+      selectTab(byId("updates-tab"), true);
+      const rows = [...byId("update-list").children];
+      const searchedAtLoad = calls.includes("search_updates");
+      rows[0].click();
+      const display = {
+        rows: rows.length, badges: rows.every(row => row.textContent.includes("Из прошлой проверки")),
+        status: text("update-status"), details: text("update-details"),
+        actionControls: byId("update-details").querySelectorAll("[data-update-action]").length,
+        actionBarHidden: byId("update-actions").hidden,
+        images: byId("update-list").querySelectorAll("img").length + byId("update-details").querySelectorAll("img").length,
+        xss: window.cacheXss, searchedAtLoad
+      };
+      const refused = [
+        await rejected("set_update_rule", { key: cachedKey, action: "hide" }),
+        await rejected("open_update_catalog", { key: cachedKey })
+      ];
+      driverQueue = [{ key: cachedKey, instanceId: device.instanceId, device: "Test", title: "Cached", packageName: "x.cab",
+        packageIndex: 0, state: "pending" }];
+      selectedDeviceId = device.instanceId;
+      displayUpdateResults();
+      const controls = {
+        reason: queueNextAction(driverQueue[0]).reason,
+        batchHidden: byId("start-queue-batch").hidden,
+        deviceActionHidden: byId("open-device-updates").hidden,
+        windowsCandidates: windowsCandidates === null
+      };
+      await refreshInventory();
+      const rescan = { cache: cachedUpdates === null, empty: text("update-empty"), rows: byId("update-list").children.length };
+      await loadCachedUpdates();
+      const reloaded = cachedUpdates !== null;
+      await searchUpdates();
+      byId("update-list").children[0]?.click();
+      const search = {
+        reloaded, cache: cachedUpdates === null, rows: [...byId("update-list").children].map(row => row.textContent),
+        prepare: [...byId("update-actions").querySelectorAll("button")].some(button => button.textContent === "Проверить пакет"),
+        details: text("update-details"), status: text("update-status")
+      };
+      return { display, refused, controls, rescan, search, calls };
+    } finally {
+      window.__TAURI__.core = core;
+      ({ windowsCandidates, driverQueue, selectedDeviceId, queueBatch } = saved);
+      cachedUpdates = null;
+      displayUpdateResults();
+      renderQueue();
+    }
+  })()`, true);
+  const { display, refused, controls, rescan, search, calls } = result;
+  assert.equal(display.rows, 2);
+  assert.equal(display.badges, true);
+  assert.match(display.status, /проверено 5 минут назад/);
+  assert.match(display.status, /Проверить обновления/);
+  assert.match(display.details, /результат прошлой проверки/);
+  assert.equal(display.actionControls, 0);
+  assert.equal(display.actionBarHidden, true);
+  assert.equal(display.images, 0);
+  assert.equal(display.xss, undefined);
+  assert.equal(display.searchedAtLoad, false);
+  assert.deepEqual(refused, Array(2).fill("Запустите поиск Windows Update повторно."));
+  assert.deepEqual(controls, { reason: "Нужна новая проверка Windows Update.", batchHidden: true, deviceActionHidden: true, windowsCandidates: true });
+  assert.deepEqual(rescan, { cache: true, empty: "Нажмите «Проверить обновления»", rows: 0 });
+  assert.equal(search.reloaded, true);
+  assert.equal(search.cache, true);
+  assert.equal(search.rows.length, 1);
+  assert.doesNotMatch(search.details, /прошлой проверки/);
+  assert.doesNotMatch(search.rows[0], /Из прошлой проверки/);
+  assert.equal(search.prepare, true);
+  assert.deepEqual(calls.filter(name => name !== "list_driver_changes" && name !== "list_recent_driver_changes"), [
+    "cached_updates", "list_update_rules", "set_update_rule", "open_update_catalog", "scan_inventory",
+    "cached_updates", "list_update_rules", "scan_inventory", "search_updates", "list_update_rules"
+  ]);
+}
 async function testWebview() {
   const writer = launch();
   const first = await attach();
@@ -1066,6 +1174,7 @@ async function testWebview() {
   const finishedProgress = await readProgress();
   assert.equal(finishedProgress.barVisible, false);
   assert.equal(finishedProgress.detail, "");
+  await testCachedUpdates(first);
   await testQueueIntakeAndPackageSelection(first);
   await first.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: false });
   try {
