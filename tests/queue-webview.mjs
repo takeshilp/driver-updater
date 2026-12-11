@@ -1257,12 +1257,17 @@ async function testWebview() {
     const template = devices[0];
     devices = [
       { ...template, instanceId: "TEST-OK", name: "Controller", isPresent: true, problemCode: 0 },
-      { ...template, instanceId: "TEST-BAD", name: "Network adapter", isPresent: true, problemCode: 28 },
+      { ...template, instanceId: "TEST-BAD", name: "Network adapter", isPresent: true, problemCode: 28, hardwareIds: ["PCI\\VEN_TEST"] },
       { ...template, instanceId: "TEST-OFF", name: "Old network adapter", isPresent: false, problemCode: 28 }
     ];
+    const order = [...devices].reverse().sort(deviceOrder).map(device => device.instanceId);
     filterDevices();
     const list = byId("device-list");
     const visibleRows = () => [...list.children].filter(row => !row.hidden);
+    [...list.children].find(row => row.textContent.includes("Network adapter") && !row.textContent.includes("Old")).click();
+    const missingLabel = byId("open-catalog").textContent;
+    [...list.children].find(row => row.textContent.includes("Controller")).click();
+    const usualLabel = byId("open-catalog").textContent;
     const cached = list.children[1];
     const observer = new MutationObserver(() => {});
     observer.observe(list, { subtree: true, attributes: true, attributeFilter: ["aria-selected"] });
@@ -1286,9 +1291,10 @@ async function testWebview() {
     const reset = visibleRows().length === 3 && resetDeviceFilters.hidden && document.activeElement === deviceFilter;
     devices = realDevices;
     filterDevices();
-    return { connected, problems, disconnected, reused, combined, reset, selectionWrites };
+    return { order, missingLabel, usualLabel, connected, problems, disconnected, reused, combined, reset, selectionWrites };
   })()`);
   assert.deepEqual(filters, {
+    order: ["TEST-BAD", "TEST-OK", "TEST-OFF"], missingLabel: "Найти драйвер", usualLabel: "Найти в каталоге Microsoft",
     connected: ["Controller", "Network adapter"], problems: ["Network adapter"],
     disconnected: ["Old network adapter"], reused: true, combined: 0, reset: true, selectionWrites: 2
   });

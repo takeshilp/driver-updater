@@ -89,6 +89,8 @@ Released 2026-12-12 with items 1 (without the background refresh), 2, 3 and 1.4.
    never confirms keep blocking their copies; no bulk delete or retention policy.
 3. **Devices without a driver first** (small, UI). Problem code 28 devices sorted to the top of the device list with "Найти драйвер" that
    starts the catalog search from 1.3.0.
+   **Done 2026-12-12** (`deviceOrder` in `ui/app.js`): connected code-28 devices sort first and their catalog button reads "Найти драйвер";
+   it runs the same read-only catalog search. Checked by the device-filter fixture in the UI test.
 
 4. **Back up and update drivers whose INF includes system INFs** (dev; security; first in line after item 2). On the owner's PC 26 of 50
    third-party drivers fail inspection with `unsupported_layout` (`Include`/`Needs` of in-box INFs such as `input.inf` or `ks.inf`,

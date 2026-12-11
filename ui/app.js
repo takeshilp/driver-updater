@@ -491,6 +491,7 @@ const deviceResults = resultList("device", device => ({
   const catalog = byId("open-catalog");
   const hardwareId = device?.hardwareIds?.find(id => id?.trim());
   catalog.hidden = !hardwareId;
+  catalog.textContent = device && missingDriver(device) ? "Найти драйвер" : "Найти в каталоге Microsoft";
   catalog.title = hardwareId ? "Найти драйверы в каталоге Microsoft по ИД оборудования " + hardwareId +
     ". ИД оборудования отправляется на сайт Microsoft." : "";
   updateDeviceAction();
@@ -1026,6 +1027,11 @@ function setBackupStatus(node, text, tone = "") {
   node.textContent = text;
   node.dataset.tone = tone;
 }
+
+const missingDriver = device => device.isPresent && device.problemCode === 28;
+// Connected devices without a driver first, then the other connected ones, then the disconnected ones.
+const deviceOrder = (a, b) => Number(missingDriver(b)) - Number(missingDriver(a)) || Number(b.isPresent) - Number(a.isPresent) ||
+  ru.compare(a.name, b.name) || ru.compare(a.instanceId, b.instanceId);
 
 function filterDevices() {
   if (!inventory || !deviceHistoryView.hidden) return;
@@ -2880,8 +2886,7 @@ async function refreshInventory(message = "Сканирование заверш
   inventory = await invoke("scan_inventory");
   catalogResults.clear();
   byId("device-details").querySelector("[data-catalog-results]")?.remove();
-  devices = [...inventory.devices].sort((a, b) =>
-    Number(b.isPresent) - Number(a.isPresent) || ru.compare(a.name, b.name) || ru.compare(a.instanceId, b.instanceId));
+  devices = [...inventory.devices].sort(deviceOrder);
   devicesById = new Map(devices.map(device => [device.instanceId.toUpperCase(), device]));
   const computer = inventory.computer;
   byId("computer").textContent = readable(parts(" ", computer.manufacturer, computer.model, computer.systemSku));
