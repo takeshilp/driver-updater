@@ -28,10 +28,18 @@ The ignored unit tests are the sandbox, portable-upgrade and live GitHub release
 2. `.\dev.ps1 Publish`: release build, `migration/New-LegacyCompatiblePayload.ps1` (a .NET launcher so pre-Rust portable builds can update),
    ZIP, manifest with archive and payload SHA-256, ECDSA P-256 signature by OpenSSL with `.local/signing/update-key.pem`.
    The public key is `KEY` in `src-tauri/src/self_update.rs`.
-3. Upload `DriverUpdater-<v>-win-x64.zip`, `updater-win-x64.manifest.json`, `.sig` to a GitHub release of `takeshilp/driver-updater`: the owner does this.
+3. Before publishing: `.\dev.ps1 TestPortable` and `.\dev.ps1 TestLocalUpgrade -FromVersion <last public>` (uses `.local/release/public-<v>`).
+   The `panicked ... os error 183` line in the upgrade log is the test's intended failed-start case.
+4. Only on the owner's explicit request: fast-forward `main`, then
+   `gh release create v<v> --target main --title "Driver Updater <v>" --notes-file <notes> --latest <zip> <manifest.json> <manifest.sig>`
+   (`--target` needs a branch or a full SHA). Notes in Russian, style of the previous release. Check afterwards that the downloaded zip's SHA-256
+   equals the manifest's and that `releases/latest` is the new tag: the self-updater reads it.
+- History: 0.8.1 (2026-12-03) was the last public release until 1.2.4 (2026-12-11); 0.8.2 to 1.2.3 were built locally only.
 
 ## CI
 `.github/workflows/windows.yml`: `node --check ui/app.js`, `dev.ps1 Test`, `dev.ps1 Clippy`, custom-protocol build, `node tests/queue-webview.mjs`.
+Known failure: the UI test fails on GitHub's `windows-latest` with `Error: No application WebView` (runs of 2026-12-10 and 2026-12-11); it passes
+locally. Cause not diagnosed yet; unit tests and clippy pass in CI.
 
 ## Conventions
 - One feature per commit, Codex style: "<What changed> in X.Y.Z" when the version is bumped.
