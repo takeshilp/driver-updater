@@ -588,6 +588,106 @@ fn matches_driver(
     }
 }
 
+/// Two driver versions are the same when they are equal as four numbers, or as text when either does not parse.
+pub(crate) fn same_version(left: &str, right: &str) -> bool {
+    left == right
+        || super::parse_version(left)
+            .is_some_and(|number| Some(number) == super::parse_version(right))
+}
+
+/// The driver version of the present device with this instance id.
+pub(crate) fn present_version<'a>(
+    snapshot: &'a InventorySnapshot,
+    instance_id: &str,
+) -> Option<&'a str> {
+    snapshot
+        .devices
+        .iter()
+        .find(|device| device.is_present && device.instance_id.eq_ignore_ascii_case(instance_id))?
+        .driver_version
+        .as_deref()
+}
+
+/// Versions whose backup the device's journal may still need, walking `history` (newest first) up to the first confirmed change:
+/// the version a started, restart-pending, partial or unexplained failed change replaced and, for a restore, the version it was
+/// restoring. The match is by version only (old records keep full INF paths), so a copy of another driver with the same version is
+/// kept too; over-protecting is harmless.
+// shortcut: a record the reconcile never confirms (device absent, no boot id from old builds, a Started system rollback, a lost
+// outcome) blocks deleting its copies until a newer confirmed change of that device; the refusal names the manual way out. Close
+// such records by boot id when the binding is unchanged after a reboot if users hit it.
+pub(crate) fn needed_versions<'a>(
+    history: impl IntoIterator<Item = &'a DriverChange>,
+    current_version: Option<&str>,
+) -> Vec<String> {
+    let mut needed = Vec::new();
+    for change in history {
+        let add = match change.outcome {
+            RestoreOutcome::Applied => break,
+            RestoreOutcome::Cancelled | RestoreOutcome::NoBackup | RestoreOutcome::Unchanged => {
+                false
+            }
+            RestoreOutcome::Failed => !current_version
+                .is_some_and(|current| same_version(current, &change.previous_version)),
+            RestoreOutcome::Started | RestoreOutcome::RestartRequired | RestoreOutcome::Partial => {
+                true
+            }
+        };
+        if add {
+            needed.push(change.previous_version.clone());
+            if change.action == DriverAction::Restore {
+                needed.push(change.selected_version.clone());
+            }
+        }
+    }
+    needed.retain(|version| !version.is_empty());
+    needed
+}
+
+/// `needed_versions` over the reconciled journal (it may confirm records after a reboot and persists that; can take tens of seconds).
+pub(crate) fn rollback_needed(
+    work: &Path,
+    instance_id: &str,
+    snapshot: &InventorySnapshot,
+) -> Result<Vec<String>, String> {
+    let history = list(work, instance_id, Some(snapshot))?;
+    Ok(needed_versions(
+        &history,
+        present_version(snapshot, instance_id),
+    ))
+}
+
+/// `needed_versions` over a plain re-read of the device's event files, no reconcile: cheap, so it can run right before a delete.
+/// Any file named like an event that cannot be read (a newer build's record, an oversized one) is an error, not a skipped record.
+pub(crate) fn needed_versions_now(
+    work: &Path,
+    instance_id: &str,
+    current_version: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let root = work.join("history");
+    let device_dir = history_key(&root, instance_id);
+    if !history_directory(&root)? || !history_directory(&device_dir)? {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    for file in fs::read_dir(device_dir).map_err(error)? {
+        let path = file.map_err(error)?.path();
+        let named_like_an_event = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("event-")?.strip_suffix(".json"))
+            .is_some_and(valid_operation_id);
+        if named_like_an_event {
+            let entry = read_event(&path).ok_or("Запись журнала не читается.")?;
+            entries.push((path, entry));
+        }
+    }
+    sort_events(&mut entries);
+    Ok(needed_versions(
+        entries.iter().map(|(_, entry)| entry),
+        current_version,
+    ))
+}
+
 pub(crate) fn diagnostics(
     work: &Path,
     instance_id: &str,
@@ -622,6 +722,12 @@ pub(super) fn begin_test_event(request: &mut RestoreRequest, action: DriverActio
     let (id, path) = save(&request.work, &request.instance_id, &change, None).unwrap();
     request.history_id = Some(id);
     path
+}
+
+/// Library tests only: stores a journal record for the device as `launch` does and returns the event file.
+#[cfg(test)]
+pub(super) fn save_test_record(work: &Path, device: &str, change: &DriverChange) -> PathBuf {
+    save(work, device, change, None).unwrap().1
 }
 
 /// Sandbox tests only: the restore point the child recorded in the event.
@@ -798,6 +904,158 @@ mod tests {
                 &format!("{:032x}", index * 2)
             );
         }
+    }
+
+    fn record(
+        action: DriverAction,
+        outcome: RestoreOutcome,
+        previous: &str,
+        selected: &str,
+    ) -> DriverChange {
+        DriverChange {
+            history_id: None,
+            instance_id: None,
+            action,
+            outcome,
+            previous_version: previous.into(),
+            selected_version: selected.into(),
+            time: OffsetDateTime::UNIX_EPOCH,
+            pending: None,
+            confirmed_at: None,
+            restore_point: None,
+        }
+    }
+
+    #[test]
+    fn needed_versions_table() {
+        use DriverAction::{Restore, Update};
+        use RestoreOutcome::*;
+        // The history is newest first.
+        let needed =
+            |history: Vec<DriverChange>, current: Option<&str>| needed_versions(&history, current);
+        assert!(needed(vec![], Some("2.0.0.0")).is_empty());
+        assert!(needed(vec![record(Update, Applied, "1.0.0.0", "2.0.0.0")], None).is_empty());
+        let pending = || record(Update, RestartRequired, "1.0.0.0", "2.0.0.0");
+        assert_eq!(needed(vec![pending()], Some("2.0.0.0")), ["1.0.0.0"]);
+        assert_eq!(
+            needed(
+                vec![record(Update, Cancelled, "2.0.0.0", ""), pending()],
+                Some("2.0.0.0")
+            ),
+            ["1.0.0.0"]
+        );
+        // Nothing older than the newest confirmed change counts.
+        assert!(
+            needed(
+                vec![
+                    record(Update, Unchanged, "2.0.0.0", ""),
+                    record(Update, Applied, "2.0.0.0", "3.0.0.0"),
+                    pending()
+                ],
+                Some("3.0.0.0")
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            needed(vec![record(Update, Partial, "1.0.0.0", "2.0.0.0")], None),
+            ["1.0.0.0"]
+        );
+        assert_eq!(
+            needed(vec![record(Update, Started, "1.0.0.0", "")], None),
+            ["1.0.0.0"]
+        );
+        // A failed change that left the previous driver in place needs nothing; one that did not (or an absent device) does.
+        let failed = || record(Update, Failed, "1.0.0.0", "2.0.0.0");
+        assert_eq!(
+            needed(vec![failed(), pending()], Some("1.0.0.0")),
+            ["1.0.0.0"]
+        );
+        assert!(needed(vec![failed()], Some("1.00.0.0")).is_empty());
+        assert_eq!(needed(vec![failed()], Some("2.0.0.0")), ["1.0.0.0"]);
+        assert_eq!(needed(vec![failed()], None), ["1.0.0.0"]);
+        assert!(
+            needed(
+                vec![
+                    record(Update, NoBackup, "1.0.0.0", ""),
+                    failed(),
+                    record(Update, Applied, "1.0.0.0", "2.0.0.0")
+                ],
+                Some("1.0.0.0")
+            )
+            .is_empty()
+        );
+        // A restore keeps both its source and its target.
+        assert_eq!(
+            needed(
+                vec![record(Restore, Partial, "2.0.0.0", "1.0.0.0")],
+                Some("1.0.0.0")
+            ),
+            ["2.0.0.0", "1.0.0.0"]
+        );
+        // Several unconfirmed records all count.
+        assert_eq!(
+            needed(
+                vec![record(Update, Partial, "2.0.0.0", "3.0.0.0"), pending()],
+                Some("3.0.0.0")
+            ),
+            ["2.0.0.0", "1.0.0.0"]
+        );
+        // Old records keep a full INF path in `pending`; the match never looks at it.
+        let mut legacy = pending();
+        legacy.pending = Some(PendingDriver {
+            previous_inf: r"C:\Private\old.inf".into(),
+            expected: ExpectedDriver::SystemRollback,
+            boot: None,
+        });
+        assert_eq!(needed(vec![legacy], Some("2.0.0.0")), ["1.0.0.0"]);
+        assert!(same_version("1.0.0.0", "1.00.0.0"));
+        assert!(same_version("1.0", "1.0"));
+        assert!(!same_version("1.0", "1.00"));
+    }
+
+    #[test]
+    fn needed_versions_now_refuses_unreadable_records() {
+        let work = tempfile::tempdir().unwrap();
+        let device = r"ROOT\DEVICE\7";
+        assert!(
+            needed_versions_now(work.path(), device, None)
+                .unwrap()
+                .is_empty()
+        );
+        let change = record(
+            DriverAction::Update,
+            RestoreOutcome::RestartRequired,
+            "1.0.0.0",
+            "2.0.0.0",
+        );
+        save(work.path(), device, &change, None).unwrap();
+        let directory = history_key(&work.path().join("history"), device);
+        fs::write(directory.join(".pending-temp"), b"not an event").unwrap();
+        fs::write(directory.join("event-notanid.json"), b"not an event").unwrap();
+        assert_eq!(
+            needed_versions_now(work.path(), device, Some("2.0.0.0")).unwrap(),
+            ["1.0.0.0"]
+        );
+        let unknown = directory.join(format!("event-{}.json", "a".repeat(32)));
+        fs::write(
+            &unknown,
+            br#"{"action":"update","outcome":"from_the_future","previousVersion":"1.0.0.0","selectedVersion":"","time":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(needed_versions_now(work.path(), device, None).is_err());
+        let mut oversized = serde_json::to_vec(&change).unwrap();
+        oversized.resize(MAX_EVENT_BYTES as usize + 1, b' ');
+        fs::write(&unknown, oversized).unwrap();
+        assert!(needed_versions_now(work.path(), device, None).is_err());
+        fs::remove_file(&unknown).unwrap();
+        assert_eq!(
+            needed_versions_now(work.path(), device, None).unwrap(),
+            ["1.0.0.0"]
+        );
+        // The plain re-read reports a history path that is not a folder.
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("history"), b"file").unwrap();
+        assert!(needed_versions_now(other.path(), device, None).is_err());
     }
 
     #[test]

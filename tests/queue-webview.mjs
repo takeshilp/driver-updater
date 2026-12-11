@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { openSync, readFileSync } from "node:fs";
-import { access, mkdtemp, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -221,8 +221,14 @@ async function testProfileMigration() {
   assert.equal(backups.length, 1);
   const { directory, ...backup } = backups[0];
   assert.equal(relative(await realpath(backupDirectory), await realpath(directory)), "");
+  // The synthetic copy is the manifest alone, so its size is that file's length.
+  assert.deepEqual(await readdir(backupDirectory), ["manifest.json"]);
+  const sizeBytes = (await stat(join(backupDirectory, "manifest.json"))).size;
+  // The seed phase may run an older release that does not report sizes yet; the verify phase is always the new build.
+  const sizes = profilePhase === "verify" || "sizeBytes" in backup ? { sizeBytes } : {};
   assert.deepEqual(backup, {
-    instanceId, publishedInf, driverVersion: history.previousVersion, sha256: null, fileCount: 0, inbox: false, createdAt: time
+    instanceId, publishedInf, driverVersion: history.previousVersion, sha256: null, fileCount: 0, inbox: false, createdAt: time,
+    ...sizes
   });
 
   await app.evaluate('setTimeout(() => byId("window-close").click(), 100)');
@@ -1059,6 +1065,172 @@ async function testBackupAll(app) {
   assert.equal(result.cancelled.tone, "warning");
   assert.deepEqual(result.none, { status: "Сторонних драйверов у подключённых устройств нет.", tone: "ok" });
 }
+async function testBackupLibraryDelete(app) {
+  await until("Backup library test needs an idle app", () => app.evaluate("!busy"));
+  const result = await app.evaluate(`(async () => {
+    const core = window.__TAURI__.core;
+    const saved = { backupLibrary, filter: backupFilter.value };
+    const calls = [];
+    const listedWhileBusy = [];
+    const hostile = '<img src=x onerror="window.libraryXss=1">';
+    const forbidden = ["apply_driver_update", "preview_installation", "create_driver_backup", "restore_driver_backup",
+      "rollback_driver_with_windows", "backup_all_drivers"];
+    const entry = (device, name, createdAt, sizeBytes, extra = {}) => ({ instanceId: "ROOT-LIB-" + device,
+      directory: "backup-" + name, publishedInf: "oem1.inf", driverVersion: "2.0.0.0", sha256: name.repeat(32).slice(0, 64),
+      fileCount: 3, inbox: false, createdAt, sizeBytes, ...extra });
+    const served = [entry("A", "AA", "2026-02-01T00:00:00Z", 1048576), entry("A", "BB", "2026-01-01T00:00:00Z", 2048),
+      entry("B", "CC", "2026-01-15T00:00:00Z", null, { publishedInf: hostile, sha256: null })];
+    let run = null;
+    let reads = 0;
+    window.libraryXss = undefined;
+    window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      calls.push([name, args]);
+      if (forbidden.includes(name)) throw Error("Unexpected call " + name);
+      if (name === "list_driver_backups") {
+        listedWhileBusy.push(busy);
+        return served.filter(item => !args.instanceId || item.instanceId === args.instanceId);
+      }
+      if (name === "delete_driver_backup") return new Promise((resolve, reject) => { run = { args, resolve, reject }; });
+      return core.invoke(name, args);
+    } };
+    const text = id => byId(id).textContent;
+    const wait = () => new Promise(resolve => setTimeout(resolve, 0));
+    const idle = async () => {
+      await wait();
+      while (busy) await new Promise(resolve => setTimeout(resolve, 20));
+      await wait();
+    };
+    const deleteCalls = () => calls.filter(([name]) => name === "delete_driver_backup").length;
+    const select = async index => {
+      byId("backup-list").children[index].click();
+      await wait();
+      const button = [...byId("backup-details").querySelectorAll("button")].find(item => item.textContent === "Удалить копию");
+      return button;
+    };
+    const dialog = byId("backup-delete-dialog");
+    const dialogState = () => ({ open: dialog.open, text: text("backup-delete-text"), warning: text("backup-delete-warning"),
+      warningShown: !byId("backup-delete-warning").hidden, focus: document.activeElement.id });
+    const section = document.createElement("section");
+    section.id = "device-recovery";
+    document.body.append(section);
+    recoveryReaders.set(section, { requested: true, async read() { reads++; }, onError() {} });
+    const out = {};
+    try {
+      selectTab(byId("backups-tab"), true);
+      await idle();
+      setRecoveryView(false);
+      backupFilter.value = "";
+      backupLibrary = served.slice();
+      filterBackupLibrary();
+      out.subtitles = [...byId("backup-list").children].map(row => row.textContent);
+      out.count = text("backup-count");
+
+      let opener = await select(0);
+      out.fields = text("backup-details");
+      opener.focus();
+      opener.click();
+      out.newest = dialogState();
+      byId("cancel-backup-delete").click();
+      await wait();
+      out.cancelled = { open: dialog.open, focusIsOpener: document.activeElement === opener, deletes: deleteCalls() };
+
+      opener.click();
+      busy = true;
+      byId("confirm-backup-delete").click();
+      busy = false;
+      out.busyConfirm = { ...dialogState(), deletes: deleteCalls() };
+      dialog.close();
+      await wait();
+
+      opener = await select(0);
+      opener.click();
+      byId("confirm-backup-delete").click();
+      while (!run) await new Promise(resolve => setTimeout(resolve, 10));
+      await wait();
+      out.during = { args: run.args, busy, buttonDisabled: opener.disabled, status: text("library-status"), open: dialog.open };
+      run.resolve(true);
+      await idle();
+      out.deleted = { rows: byId("backup-list").children.length, status: text("library-status"),
+        tone: byId("library-status").dataset.tone, count: text("backup-count"), reads,
+        focusInList: byId("backup-list").contains(document.activeElement) };
+
+      opener = await select(0);
+      opener.click();
+      out.single = dialogState();
+      byId("cancel-backup-delete").click();
+      await wait();
+
+      run = null;
+      const before = listedWhileBusy.length;
+      opener.click();
+      byId("confirm-backup-delete").click();
+      while (!run) await new Promise(resolve => setTimeout(resolve, 10));
+      run.reject("Копия изменилась после чтения списка. Обновите список.");
+      await idle();
+      out.rejected = { status: text("library-status"), tone: byId("library-status").dataset.tone, rows: byId("backup-list").children.length,
+        rereadWhileBusy: listedWhileBusy.slice(before).includes(true), reads };
+
+      run = null;
+      opener = await select(2);
+      opener.click();
+      out.unknown = dialogState();
+      byId("confirm-backup-delete").click();
+      while (!run) await new Promise(resolve => setTimeout(resolve, 10));
+      out.unknownArgs = run.args;
+      run.resolve(false);
+      await idle();
+      out.incomplete = { status: text("library-status"), tone: byId("library-status").dataset.tone,
+        rows: byId("backup-list").children.length, images: byId("backups").querySelectorAll("img").length };
+      out.xss = window.libraryXss;
+      out.busyAtEnd = busy;
+      return out;
+    } finally {
+      window.__TAURI__.core = core;
+      section.remove();
+      if (dialog.open) dialog.close();
+      busy = false;
+      backupLibrary = saved.backupLibrary;
+      backupFilter.value = saved.filter;
+      filterBackupLibrary();
+    }
+  })()`, true);
+  assert.match(result.subtitles[0], /1 МиБ/);
+  assert.match(result.subtitles[1], /2 КиБ/);
+  assert.doesNotMatch(result.subtitles[2], /Б$/);
+  assert.equal(result.count, "3 · не менее 1 МиБ");
+  assert.match(result.fields, /Размер1 МиБ/);
+  assert.equal(result.newest.open, true);
+  assert.match(result.newest.text, /^«Устройство вне списка», драйвер 2\.0\.0\.0 • oem1\.inf\. Освободится 1 МиБ\. Удалённую копию нельзя вернуть\.$/);
+  assert.equal(result.newest.warning, "Это самая новая копия для этого устройства. Останутся только более старые копии.");
+  assert.equal(result.newest.focus, "cancel-backup-delete");
+  assert.deepEqual(result.cancelled, { open: false, focusIsOpener: true, deletes: 0 });
+  assert.equal(result.busyConfirm.open, true);
+  assert.equal(result.busyConfirm.warning, "Дождитесь завершения текущей операции.");
+  assert.equal(result.busyConfirm.deletes, 0);
+  assert.deepEqual(result.during.args, { directory: "backup-AA", expectedSha256: "A".repeat(64), instanceId: "ROOT-LIB-A", newest: true });
+  assert.equal(result.during.busy, true);
+  assert.equal(result.during.buttonDisabled, true);
+  assert.equal(result.during.status, "Удаление копии…");
+  assert.equal(result.during.open, false);
+  assert.deepEqual(result.deleted, { rows: 2, status: "Копия удалена. Освобождено 1 МиБ.", tone: "ok", count: "2 · не менее 2 КиБ", reads: 1, focusInList: true });
+  assert.equal(result.single.warning, "Это единственная копия для этого устройства: вернуть этот драйвер из приложения будет нельзя.");
+  assert.match(result.single.text, /Освободится 2 КиБ\./);
+  assert.equal(result.rejected.status, "Не удалось удалить копию. Копия изменилась после чтения списка. Обновите список.");
+  assert.equal(result.rejected.tone, "error");
+  assert.equal(result.rejected.rereadWhileBusy, true, "The list was not read again before the app became idle");
+  assert.equal(result.rejected.reads, 2);
+  assert.equal(result.rejected.rows, 3);
+  assert.equal(result.unknown.warningShown, true);
+  assert.ok(result.unknown.text.includes('<img src=x onerror="window.libraryXss=1">'), "Hostile text was not shown as plain text");
+  assert.doesNotMatch(result.unknown.text, /Освободится/);
+  assert.deepEqual(result.unknownArgs, { directory: "backup-CC", expectedSha256: null, instanceId: "ROOT-LIB-B", newest: true });
+  assert.equal(result.incomplete.tone, "warning");
+  assert.match(result.incomplete.status, /при одном из следующих запусков/);
+  assert.equal(result.incomplete.rows, 2);
+  assert.equal(result.incomplete.images, 0);
+  assert.equal(result.xss, undefined);
+  assert.equal(result.busyAtEnd, false);
+}
 async function testWebview() {
   const writer = launch();
   const first = await attach();
@@ -1493,6 +1665,7 @@ async function testWebview() {
   await testCachedUpdates(first);
   await testCatalogSearch(first);
   await testBackupAll(first);
+  await testBackupLibraryDelete(first);
   await testQueueIntakeAndPackageSelection(first);
   await first.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: false });
   try {

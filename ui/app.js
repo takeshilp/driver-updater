@@ -607,6 +607,7 @@ function appendBackupFields(parent, backup) {
     ["Драйвер", parts(" • ", backup.driverVersion, backup.publishedInf)],
     ["Создана", backupDate(backup.createdAt)],
     backup.inbox ? ["Источник", "Хранилище Windows"] : ["Файлов", numberFormat.format(backup.fileCount)],
+    ["Размер", backupSize(backup) || "Не удалось определить"],
     ["SHA-256 манифеста", backup.sha256]
   ]);
 }
@@ -619,7 +620,7 @@ const backupResults = resultList("backup", backup => {
   const device = backupDevice(backup);
   return {
     title: deviceName(device?.name) || "Устройство вне списка",
-    subtitle: parts(" • ", backup.publishedInf, backup.driverVersion, backupDate(backup.createdAt)),
+    subtitle: parts(" • ", backup.publishedInf, backup.driverVersion, backupDate(backup.createdAt), backupSize(backup)),
     icon: "\uE8B7",
     badge: device?.isPresent ? "" : "Не подключено"
   };
@@ -638,7 +639,7 @@ const backupResults = resultList("backup", backup => {
   if (!device?.isPresent) {
     details.append(element("p", "status", inventory
       ? "Подключите устройство и обновите список устройств, чтобы проверить совместимость."
-      : "Обновите список устройств, чтобы проверить наличие нужного устройства."));
+      : "Обновите список устройств, чтобы проверить наличие нужного устройства."), backupDeleteButton(backup));
     return;
   }
   const verification = element("div", "");
@@ -646,6 +647,7 @@ const backupResults = resultList("backup", backup => {
   appendBackupVerification(verification, {
     directory: backup.directory, expectedSha256: backup.sha256, instanceId: backup.instanceId
   }, () => verification.isConnected, device, undefined, backup.inbox);
+  details.append(backupDeleteButton(backup));
 });
 
 function filterBackupLibrary() {
@@ -656,7 +658,10 @@ function filterBackupLibrary() {
     return [name, deviceName(name), backup.instanceId, backup.publishedInf, backup.driverVersion]
       .some(value => value?.toLocaleLowerCase("ru").includes(query));
   });
-  byId("backup-count").textContent = backupLibrary ? numberFormat.format(visible.length) : "";
+  const known = visible.filter(backup => backup.sizeBytes != null);
+  const total = known.length ? (known.length < visible.length ? "не менее " : "") +
+    formatSize(known.reduce((sum, backup) => sum + backup.sizeBytes, 0)) : "";
+  byId("backup-count").textContent = backupLibrary ? parts(" · ", numberFormat.format(visible.length), total) : "";
   backupResults.set(visible, backupLibrary?.length ? "По запросу ничего не найдено."
     : backupLibrary ? "Резервных копий пока нет." : "Здесь появятся сохранённые копии.");
 }
@@ -668,6 +673,99 @@ function loadBackupLibrary() {
     filterBackupLibrary();
     setStatus("library-status", "");
   }, error => setStatus("library-status", parts(" ", "Не удалось прочитать список копий.", errorDetails(error)), "error"));
+}
+
+// Deleting one backup copy. Self-contained (own state, dialog and refresh) so the library moves as one block in the 1.5.0 redesign.
+let pendingBackupDelete = null;
+
+function backupSize(backup) {
+  return backup.sizeBytes == null ? "" : formatSize(backup.sizeBytes);
+}
+
+function sameBackupDevice(left, right) {
+  return left.instanceId.toUpperCase() === right.instanceId.toUpperCase();
+}
+
+// Mirrors the backend order (newest first, ties by directory); the backend decides on its own and refuses a wrong `newest`.
+function isNewestBackup(backup) {
+  const time = item => Date.parse(item.createdAt);
+  return !(backupLibrary ?? []).some(other => other !== backup && sameBackupDevice(other, backup) &&
+    (time(other) > time(backup) || (time(other) === time(backup) && other.directory < backup.directory)));
+}
+
+function backupDeleteButton(backup) {
+  const button = element("button", "button", "Удалить копию");
+  button.type = "button";
+  button.dataset.driverAction = "";
+  button.disabled = busy;
+  button.addEventListener("click", () => askDeleteBackup(backup, button));
+  return button;
+}
+
+function askDeleteBackup(backup, opener) {
+  if (busy) return;
+  const same = (backupLibrary ?? []).filter(other => sameBackupDevice(other, backup)).length;
+  const newest = isNewestBackup(backup);
+  const size = backupSize(backup);
+  const name = deviceName(backupDevice(backup)?.name) || "Устройство вне списка";
+  byId("backup-delete-text").textContent = "«" + name + "», драйвер " + parts(" • ", backup.driverVersion, backup.publishedInf) +
+    ". " + (size ? "Освободится " + size + ". " : "") + "Удалённую копию нельзя вернуть.";
+  const warning = byId("backup-delete-warning");
+  warning.textContent = same <= 1
+    ? "Это единственная копия для этого устройства: вернуть этот драйвер из приложения будет нельзя."
+    : newest ? "Это самая новая копия для этого устройства. Останутся только более старые копии." : "";
+  warning.hidden = !warning.textContent;
+  pendingBackupDelete = { backup, newest, opener };
+  byId("backup-delete-dialog").showModal();
+}
+
+function focusBackupList() {
+  const list = byId("backup-list");
+  (list.hidden ? backupFilter : list.querySelector('[aria-selected="true"]') ?? backupFilter).focus();
+}
+
+// Device panels that already show their saved copies read them again, so a deleted copy does not stay offered there.
+async function refreshRecoveryLists() {
+  for (const section of document.querySelectorAll("#device-recovery, #missing-device-recovery")) {
+    const reader = recoveryReaders.get(section);
+    if (reader?.requested) await reader.read().catch(reader.onError);
+  }
+}
+
+function confirmBackupDelete() {
+  if (!pendingBackupDelete) return;
+  if (busy) {
+    const warning = byId("backup-delete-warning");
+    warning.textContent = "Дождитесь завершения текущей операции.";
+    warning.hidden = false;
+    return;
+  }
+  const { backup, newest } = pendingBackupDelete;
+  byId("backup-delete-dialog").close();
+  const failed = error => setStatus("library-status", parts(" ", "Не удалось удалить копию.", errorDetails(error)), "error");
+  return operation(async () => {
+    setStatus("library-status", "Удаление копии…", "busy");
+    try {
+      const complete = await invoke("delete_driver_backup", {
+        directory: backup.directory, expectedSha256: backup.sha256 ?? null, instanceId: backup.instanceId, newest
+      });
+      backupLibrary = backupLibrary.filter(item => item.directory !== backup.directory);
+      filterBackupLibrary();
+      const size = backupSize(backup);
+      if (complete) setStatus("library-status", "Копия удалена." + (size ? " Освобождено " + size + "." : ""), "ok");
+      else setStatus("library-status", "Копия удалена из списка, но часть файлов занята другой программой; " +
+        "они будут удалены при одном из следующих запусков.", "warning");
+    } catch (error) {
+      failed(error);
+      try {
+        backupLibrary = await invoke("list_driver_backups", { instanceId: null });
+        filterBackupLibrary();
+      } catch {
+        // The first message stays; the list is refreshed by the next "Обновить список".
+      }
+    }
+    await refreshRecoveryLists();
+  }, failed).then(focusBackupList);
 }
 
 // "Save all drivers": one backend call copies every third-party driver, one row per device. Self-contained: own state, container and render.
@@ -2989,7 +3087,8 @@ async function cancelSearch() {
 }
 
 function formatSize(bytes) {
-  const [scale, unit] = bytes >= 1024 ** 2 ? [1024 ** 2, "МиБ"] : bytes >= 1024 ? [1024, "КиБ"] : [1, "Б"];
+  const [scale, unit] = bytes >= 1024 ** 3 ? [1024 ** 3, "ГиБ"] : bytes >= 1024 ** 2 ? [1024 ** 2, "МиБ"]
+    : bytes >= 1024 ? [1024, "КиБ"] : [1, "Б"];
   return packageSizeFormat.format(bytes / scale) + " " + unit;
 }
 
@@ -3355,6 +3454,14 @@ byId("refresh-backups").addEventListener("click", () =>
   byId("recent-driver-changes").hidden ? loadBackupLibrary() : loadRecentDriverChanges());
 byId("backup-all").addEventListener("click", backupAllDrivers);
 byId("cancel-backup-all").addEventListener("click", cancelBackupAll);
+byId("cancel-backup-delete").addEventListener("click", () => byId("backup-delete-dialog").close());
+byId("confirm-backup-delete").addEventListener("click", confirmBackupDelete);
+byId("backup-delete-dialog").addEventListener("close", () => {
+  const opener = pendingBackupDelete?.opener;
+  pendingBackupDelete = null;
+  if (opener?.isConnected && !opener.disabled) opener.focus();
+  else focusBackupList();
+});
 backupFilter.addEventListener("input", filterBackupLibrary);
 byId("queue-cancel-search").addEventListener("click", cancelSearch);
 byId("return-to-queue").addEventListener("click", () => selectTab(byId("queue-tab"), true));

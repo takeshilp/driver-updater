@@ -81,6 +81,12 @@ Released 2026-12-12 with items 1 (without the background refresh), 2, 3 and 1.4.
    `packages/inspect-*` (ignored by `list_backups`, never removed today); the sweep must not touch any `backup-*` folder. Show each backup's size and total; delete a chosen backup after a check that no
    journal record still needs it (pending update or restart confirmation); never delete the newest backup of a device without a confirmation.
    Uniinstaller's `docs/backups.md` has the order and checks to reuse.
+   **Done 2026-12-12** (`installation/library.rs`, the library card on "Восстановление"). Sizes come from `list_driver_backups` only (a per-file walk,
+   4 ms for a 3-file fixture; not measured on the owner's ~1500 files). Delete: dialog with the size and "нельзя вернуть", an extra warning for the newest
+   or the only copy of a device (allowed after it), hard refusal while the journal may still need the copy (restore targets and every unconfirmed record
+   count; the refusal text says how to unblock), rename-then-delete. Sweep: `.pending-*`, `.deleting-*`, `packages/inspect-*` at the first window's start
+   (see `architecture.md`). Left out (each a `// shortcut:`): unreadable copies are not listed and cannot be deleted from the app; records the reconcile
+   never confirms keep blocking their copies; no bulk delete or retention policy.
 3. **Devices without a driver first** (small, UI). Problem code 28 devices sorted to the top of the device list with "Найти драйвер" that
    starts the catalog search from 1.3.0.
 

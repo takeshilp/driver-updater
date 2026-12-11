@@ -257,6 +257,15 @@
           <div id="backup-details" class="details" tabindex="0"></div>
         </section>
       </div>
+      <dialog id="backup-delete-dialog" class="card queue-batch-dialog" aria-labelledby="backup-delete-title" aria-describedby="backup-delete-text">
+        <h2 id="backup-delete-title">Удалить резервную копию?</h2>
+        <p id="backup-delete-text" class="label"></p>
+        <p id="backup-delete-warning" class="status" data-tone="warning" hidden></p>
+        <div class="tools">
+          <button id="cancel-backup-delete" class="button" type="button" autofocus>Отмена</button>
+          <button id="confirm-backup-delete" class="button" type="button">Удалить копию</button>
+        </div>
+      </dialog>
     </section>
 
     <footer class="footer">

@@ -69,3 +69,11 @@ Verified ones only: symptom -> cause -> fix -> how it was verified. Codex-era fi
   (common: HID drivers include `input.inf`, audio drivers `ks.inf`/`wdmaudio.inf`); 4 AMD devices are bound through a compatible id while the
   backup check requires a hardware-id candidate.
 - Fix: roadmap 1.4.0 item 4 (dev cycle with a Fable critic: package verification and binding are touched).
+
+## Deleting a backup copy that another program holds open (2026-12-12, behaviour, handled)
+- Symptom (expected by the plan, checked by `delete_never_leaves_a_listed_half_copy`): a file inside `backup-<id>` open without delete sharing.
+- What Windows does: `std::fs::rename(backup-<id>, .deleting-<id>)` fails with "Отказано в доступе" (os error 5) and nothing moves. So the delete
+  refuses as a whole ("Копия используется другой программой или недоступна … Копия не удалена.") and the copy stays complete and listed; a
+  half-deleted copy cannot appear through this path. If a rename ever succeeds and `remove_dir_all` then fails, the copy is already unlisted and the
+  folder `.deleting-<id>` is removed by the next sole start (`leftovers`).
+- Also verified: `remove_dir_all` removes a junction inside a copy as a link and leaves its target intact (`delete_does_not_follow_junctions_inside`).

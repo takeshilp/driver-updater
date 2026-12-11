@@ -8,8 +8,8 @@
 //! also raise the inspection of copies, verify and the elevated restore, so it is a separate roadmap item.
 //! shortcut: an existing copy counts as saved when its manifest hash and its INF and CAT hashes match the driver store; its payload is
 //! re-checked only by verify_backup before a restore.
-//! shortcut: a killed process (power loss, Task Manager) can leave one `.pending-*` in backups/ and one `inspect-*` in packages/;
-//! list_backups ignores both, 1.4.0 item 2 should sweep them (window close and self-update restart are blocked by ChangeGuard).
+//! A killed process (power loss, Task Manager) can leave one `.pending-*` in backups/ and one `inspect-*` in packages/; list_backups
+//! ignores both and the next sole start removes them (`library::leftovers`).
 
 use super::{
     DriverBackup, backup_current_cancellable, backup_hashes, backup_preflight, list_backups,

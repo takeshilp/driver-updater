@@ -590,6 +590,15 @@ fn backup_root(work: &Path) -> Result<Option<PathBuf>, String> {
     }
 }
 
+/// The `sha256` a listed copy carries: the stored manifest hash for schemas 2 and 3, none for schema 1. The delete binds to it.
+fn listed_hash(manifest: &BackupManifest, directory: &Path) -> Option<String> {
+    if matches!(manifest.schema_version, 2 | 3) {
+        stored_backup_hash(directory).ok()
+    } else {
+        None
+    }
+}
+
 pub fn list_backups(work: &Path, instance_id: Option<&str>) -> Result<Vec<DriverBackup>, String> {
     let Some(root) = backup_root(work)? else {
         return Ok(Vec::new());
@@ -606,11 +615,7 @@ pub fn list_backups(work: &Path, instance_id: Option<&str>) -> Result<Vec<Driver
         if instance_id.is_some_and(|id| !manifest.instance_id.eq_ignore_ascii_case(id)) {
             continue;
         }
-        let sha256 = if matches!(manifest.schema_version, 2 | 3) {
-            stored_backup_hash(&directory).ok()
-        } else {
-            None
-        };
+        let sha256 = listed_hash(&manifest, &directory);
         backups.push(DriverBackup {
             instance_id: manifest.instance_id,
             directory: directory.display().to_string(),
@@ -868,6 +873,10 @@ mod binding_sandbox;
 pub(crate) mod backup_all;
 pub use backup_all::{BackupAllProgress, BackupAllReport};
 pub(crate) mod history;
+mod library;
+pub use library::{
+    LibraryBackup, claim_instance, delete_backup, leftovers, list_with_sizes, remove_leftovers,
+};
 mod recovery;
 pub(crate) mod restore_point;
 pub(crate) mod restore_process;

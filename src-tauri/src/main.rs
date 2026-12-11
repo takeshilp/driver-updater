@@ -1323,9 +1323,35 @@ fn cancel_backup_all(state: State<'_, AppState>) -> AppResult<bool> {
 async fn list_driver_backups(
     state: State<'_, AppState>,
     instance_id: Option<String>,
-) -> AppResult<Vec<installation::DriverBackup>> {
+) -> AppResult<Vec<installation::LibraryBackup>> {
     let work = state.work.clone();
-    blocking(move || installation::list_backups(&work, instance_id.as_deref())).await
+    blocking(move || installation::list_with_sizes(&work, instance_id.as_deref())).await
+}
+
+/// Deletes one listed backup copy. Held under `ChangeGuard` like apply and restore: it blocks closing the window and the self-update
+/// restart, and refuses while another change or the batch backup runs in this window.
+#[tauri::command]
+async fn delete_driver_backup(
+    state: State<'_, AppState>,
+    directory: PathBuf,
+    expected_sha256: Option<String>,
+    instance_id: String,
+    newest: bool,
+) -> AppResult<bool> {
+    let guard = ChangeGuard::acquire(&state.change_in_progress)
+        .ok_or("Дождитесь завершения текущей операции.")?;
+    let work = state.work.clone();
+    blocking(move || {
+        let _guard = guard;
+        installation::delete_backup(
+            &work,
+            &directory,
+            expected_sha256.as_deref(),
+            &instance_id,
+            newest,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1625,6 +1651,8 @@ fn main() {
         self_update::signal_ready();
         return;
     }
+    // Held until the process ends: tells later windows that this one exists, and tells this one whether it may sweep crash leftovers.
+    let (_instance, sole) = installation::claim_instance();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .on_window_event(|window, event| {
@@ -1651,6 +1679,9 @@ fn main() {
                 });
             std::fs::create_dir_all(&work)?;
             let work = std::path::absolute(work)?;
+            // Named before the window exists, so this process has no scratch folder of its own yet; removed in the background.
+            let leftovers = installation::leftovers(&work, sole);
+            tauri::async_runtime::spawn_blocking(move || installation::remove_leftovers(leftovers));
             let webview_data = work.join("webview");
             let change_in_progress = Arc::new(AtomicBool::new(false));
             app.manage(AppState {
@@ -1726,6 +1757,7 @@ fn main() {
             backup_all_drivers,
             cancel_backup_all,
             list_driver_backups,
+            delete_driver_backup,
             verify_driver_backup,
             restore_driver_backup,
             rollback_driver_with_windows,

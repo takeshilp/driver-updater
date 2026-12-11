@@ -21,6 +21,15 @@
   driver store, is reported "already saved" and not copied again. `backup_preflight` (also run by the single-device path) refuses a package folder
   over 1 GiB (`too_large`) or too little free disk space (`no_space`) before anything is copied. The report is not stored.
 - `installation/history.rs`: operation journal under `.data/history`, `launch` of the elevated child, reconciliation after a crash or restart.
+  `needed_versions` / `rollback_needed` / `needed_versions_now` say which driver versions an unfinished journal record may still need restored.
+- `installation/library.rs`: the backup library. `list_with_sizes` (the only caller of `folder_bytes` for the UI list: `list_backups` itself
+  stays cheap for the journal and the batch) adds `sizeBytes` (null when a reparse point or an I/O error is inside). `delete_backup` deletes one
+  listed copy: the folder must be a direct `backup-<alnum>` child of the canonical `backups/` (a junction named `backup-x` or a junction `backups`
+  is refused), its manifest must belong to the instance id and carry the hash the UI listed, the newest copy of a device needs the UI's `newest`
+  flag, and a copy whose version the journal may still need is refused (reconciled read first, then a strict re-read of the event files right before
+  the rename; an unreadable event file refuses). Commit point: `rename backup-<id> -> .deleting-<id>` (a copy is then unlisted and unusable), then
+  `remove_dir_all`, which does not follow junctions. The command holds `ChangeGuard`. `claim_instance` / `leftovers` / `remove_leftovers` are the
+  start-up sweep (see Data).
 - `installation/restore_process.rs`: the elevated child (`--restore-driver <request>`, `ShellExecuteEx` runas), request validation, exit codes.
 - `installation/recovery.rs`: the change itself in the child: `SetupCopyOEMInfW`, `DiInstallDevice`, `DiRollbackDriver`, backup restore.
 - `installation/restore_point.rs`: the optional Windows restore point (`SRSetRestorePointW`, late-bound WMI check, COM security), made by the child.
@@ -41,3 +50,17 @@ current driver (INF and version) is checked again against a fresh scan. One chan
 ## Data (`<portable root>/.data` or `DRIVERUPDATER_RUST_WORKDIR`)
 `packages/` (downloads and extractions), `backups/` (current driver copies with `manifest.json` and `manifest.sha256`), `history/` (journal),
 `update-rules`, `updates-cache.json` (display only), `webview/` (WebView2 profile). History events may carry `restorePoint` (display only).
+Backup folders: `backups/backup-<alnum>/` (listed), `backups/.pending-<rand>` (a copy being written; renamed to `backup-<rand>` as the last step),
+`backups/.deleting-<id>` (a copy being deleted). Pre-1.4.0 mutex note: windows of versions before 1.4.0 hold no instance mutex.
+
+Start-up sweep (1.4.0): `main()` claims the global mutex `Global\DriverUpdater.Instance` and keeps it until the process ends; only the first window
+(`sole`) sweeps. Before the window exists (so this process has no scratch of its own) `setup` lists the direct children `backups/.pending-*`,
+`backups/.deleting-*` and `packages/inspect-*` that are plain folders (a reparse point is skipped; a missing, non-folder or junction `backups` or
+`packages` gives nothing and is never created) and removes exactly that list in the background. A scratch folder created later, or by another
+window, is never in the list. An elevated window owns the mutex under another security descriptor, so an unelevated start counts as not sole. One
+global name: a window with another `DRIVERUPDATER_RUST_WORKDIR` also counts. A first 1.4.0 start next to an open older window can remove that
+window's live `inspect-*` (it then fails closed: the inspected package is refused, no driver is touched).
+
+Deleting a copy with a file held open by another program: Windows refuses to rename the folder (os error 5, "Отказано в доступе") while a file
+inside is open without delete sharing, so the copy stays whole and listed and the app says so; verified by `delete_never_leaves_a_listed_half_copy`.
+

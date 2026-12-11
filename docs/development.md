@@ -13,7 +13,7 @@
 ## Tests
 | What | Command | Notes |
 |---|---|---|
-| Unit | `.\dev.ps1 Test` | ~1 min cold; 82 pass, 8 ignored (2026-12-12) |
+| Unit | `.\dev.ps1 Test` | ~1 min cold; 94 pass, 8 ignored (2026-12-12) |
 | Lint | `.\dev.ps1 Clippy` | `-D warnings`, also in CI |
 | UI | build with `--features tauri/custom-protocol`, then `node tests/queue-webview.mjs` | Launches the debug exe hidden with a CDP port, fakes Tauri calls for destructive paths, ~5 s. Leaves `.local/queue-webview-*` |
 | Driver install/rollback | `.\dev.ps1 TestBinding [-OemFixture <dir> -UpdateFixture <cab/zip>]` | Windows Sandbox only, synthetic device; leaves `.local/sandbox-binding-*`. With `-OemFixture` it also makes a real restore point (`docs/restore-point.md`); host timeout 300 s |
