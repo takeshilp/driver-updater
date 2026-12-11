@@ -33,6 +33,8 @@ un-migrated 0.1.0 answered "Да" showed its update error and stayed intact (`ve
    answered "Нет" -> `cancelled`, driver unchanged. Closes the main unverified branch of 1.2.4.
 
 ## 1.3.0 — finding drivers
+Released 2026-12-12 with items 1 (without the background refresh), 2, 3 and 1.4.0 item 1 (save all drivers); item 4 is deferred.
+
 1. **Instant results with a background refresh** (dev; storedFormat). Save the last Windows Update result (`.data/updates-cache.json`:
    time, Windows build, device fingerprint, candidates without download URLs or with them re-validated on use). On start show it with
    "Проверено N мин назад" and run the search in the background; the user waits 0 s instead of ~40 s. The cache is display only: installing
