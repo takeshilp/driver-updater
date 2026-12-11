@@ -345,13 +345,15 @@ fn reinspection_rejects_stale_identity_even_with_the_same_inf_sha256() {
 
 impl AppState {
     fn snapshot(&self) -> AppResult<Arc<inventory::InventorySnapshot>> {
-        self.view
-            .lock()
-            .map_err(|error| error.to_string())?
+        lock(&self.view)?
             .snapshot
             .clone()
             .ok_or_else(|| "Сначала просканируйте устройства.".into())
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> AppResult<std::sync::MutexGuard<'_, T>> {
+    mutex.lock().map_err(|error| error.to_string())
 }
 
 async fn blocking<T: Send + 'static>(
@@ -366,20 +368,13 @@ async fn blocking<T: Send + 'static>(
 async fn scan_inventory(
     state: State<'_, AppState>,
 ) -> AppResult<Arc<inventory::InventorySnapshot>> {
-    state
-        .view
-        .lock()
-        .map_err(|error| error.to_string())?
-        .queue_plan = None;
+    lock(&state.view)?.queue_plan = None;
     cancel_search(state.clone())?;
     cancel_package(state.clone())?;
     let snapshot = Arc::new(blocking(inventory::scan).await?);
     {
-        let active = state
-            .package_cancel
-            .lock()
-            .map_err(|error| error.to_string())?;
-        *state.view.lock().map_err(|error| error.to_string())? = CheckedView {
+        let active = lock(&state.package_cancel)?;
+        *lock(&state.view)? = CheckedView {
             snapshot: Some(snapshot.clone()),
             ..Default::default()
         };
@@ -398,7 +393,7 @@ async fn scan_inventory(
 #[tauri::command]
 async fn save_report(state: State<'_, AppState>) -> AppResult<Option<String>> {
     let (snapshot, package, updates) = {
-        let view = state.view.lock().map_err(|error| error.to_string())?;
+        let view = lock(&state.view)?;
         let snapshot = view
             .snapshot
             .clone()
@@ -433,10 +428,7 @@ async fn search_updates(app: tauri::AppHandle, state: State<'_, AppState>) -> Se
     let token = Arc::new(AtomicBool::new(false));
     let (result, mut receive) = tauri::async_runtime::channel(1);
     {
-        let mut active = state
-            .update_cancel
-            .lock()
-            .map_err(|error| error.to_string())?;
+        let mut active = lock(&state.update_cancel)?;
         if active.is_some() {
             return Err("Windows Update ещё выполняет или завершает предыдущий поиск.".into());
         }
@@ -460,7 +452,7 @@ async fn search_updates(app: tauri::AppHandle, state: State<'_, AppState>) -> Se
             && !worker_token.load(Ordering::Acquire)
         {
             let result = found.and_then(|result| {
-                let mut view = state.view.lock().map_err(|error| error.to_string())?;
+                let mut view = lock(&state.view)?;
                 if !view
                     .snapshot
                     .as_ref()
@@ -487,12 +479,7 @@ async fn search_updates(app: tauri::AppHandle, state: State<'_, AppState>) -> Se
 
 #[tauri::command]
 fn cancel_search(state: State<'_, AppState>) -> AppResult<bool> {
-    if let Some(search) = state
-        .update_cancel
-        .lock()
-        .map_err(|error| error.to_string())?
-        .as_ref()
-    {
+    if let Some(search) = lock(&state.update_cancel)?.as_ref() {
         search.cancel();
         return Ok(true);
     }
@@ -588,7 +575,7 @@ async fn set_update_rule(
     action: update_rules::RuleAction,
 ) -> AppResult<update_rules::UpdateRule> {
     let title = {
-        let view = state.view.lock().map_err(|error| error.to_string())?;
+        let view = lock(&state.view)?;
         find_update(&view, &key)?.title.clone()
     };
     let work = state.work.clone();
@@ -608,7 +595,7 @@ fn open_update_catalog(
     key: String,
 ) -> AppResult<()> {
     use tauri_plugin_opener::OpenerExt;
-    let view = state.view.lock().map_err(|error| error.to_string())?;
+    let view = lock(&state.view)?;
     let id = find_update(&view, &key)?
         .update_id
         .as_deref()
@@ -679,12 +666,7 @@ fn package_cancel_answers_before_native_cleanup() {
 
 #[tauri::command]
 fn cancel_package(state: State<'_, AppState>) -> AppResult<bool> {
-    if let Some(package) = state
-        .package_cancel
-        .lock()
-        .map_err(|error| error.to_string())?
-        .as_ref()
-    {
+    if let Some(package) = lock(&state.package_cancel)?.as_ref() {
         package.cancel();
         return Ok(true);
     }
@@ -709,14 +691,11 @@ async fn inspect_package(
     let token = Arc::new(AtomicBool::new(false));
     let (result, mut receive) = tauri::async_runtime::channel(1);
     let (snapshot, linked, offline) = {
-        let mut active = state
-            .package_cancel
-            .lock()
-            .map_err(|error| error.to_string())?;
+        let mut active = lock(&state.package_cancel)?;
         if let Some(package) = active.as_ref() {
             return Err(package.busy_message().into());
         }
-        let view = state.view.lock().map_err(|error| error.to_string())?;
+        let view = lock(&state.view)?;
         let snapshot = view
             .snapshot
             .clone()
@@ -740,10 +719,7 @@ async fn inspect_package(
             .transpose()?;
         let offline = offline_index
             .map(|index| -> AppResult<_> {
-                let opened = state
-                    .opened_offline_set
-                    .lock()
-                    .map_err(|error| error.to_string())?;
+                let opened = lock(&state.opened_offline_set)?;
                 let set = opened.as_ref().ok_or("Сначала откройте офлайн-набор.")?;
                 let entry = set
                     .entries
@@ -861,7 +837,7 @@ async fn inspect_package(
                 let Some(package) = result else {
                     return Ok(None);
                 };
-                let mut view = state.view.lock().map_err(|error| error.to_string())?;
+                let mut view = lock(&state.view)?;
                 if !view
                     .snapshot
                     .as_ref()
@@ -870,10 +846,7 @@ async fn inspect_package(
                     return Err("Список устройств изменился. Проверьте пакет повторно.".into());
                 }
                 let opened = if let Some(directory) = &checked_offline {
-                    let opened = state
-                        .opened_offline_set
-                        .lock()
-                        .map_err(|error| error.to_string())?;
+                    let opened = lock(&state.opened_offline_set)?;
                     if !opened
                         .as_ref()
                         .is_some_and(|set| Arc::ptr_eq(&set.directory, directory))
@@ -958,10 +931,7 @@ async fn export_driver_bundle(
     inf_path: String,
 ) -> AppResult<bool> {
     let view = state.view.clone();
-    let package = view
-        .lock()
-        .map_err(|error| error.to_string())?
-        .inspected_package(&inspection_id)?;
+    let package = lock(&view)?.inspected_package(&inspection_id)?;
     blocking(move || {
         let driver = exportable_driver(&package, &inf_path)?;
         let Some(destination) = rfd::FileDialog::new()
@@ -971,9 +941,7 @@ async fn export_driver_bundle(
         else {
             return Ok(false);
         };
-        view.lock()
-            .map_err(|error| error.to_string())?
-            .require_current_inspection(&package)?;
+        lock(&view)?.require_current_inspection(&package)?;
         package.export_driver(driver, &destination)?;
         Ok(true)
     })
@@ -987,10 +955,7 @@ async fn stage_offline_driver(
     inf_path: String,
 ) -> AppResult<Vec<String>> {
     let view = state.view.clone();
-    let package = view
-        .lock()
-        .map_err(|error| error.to_string())?
-        .inspected_package(&inspection_id)?;
+    let package = lock(&view)?.inspected_package(&inspection_id)?;
     let staged = state.staged_offline_set.clone();
     blocking(move || {
         let driver = exportable_driver(&package, &inf_path)?;
@@ -1003,14 +968,12 @@ async fn stage_offline_driver(
             driver.driver_version.as_deref(),
             driver.driver_provider.as_deref(),
         );
-        let mut staged = staged.lock().map_err(|error| error.to_string())?;
+        let mut staged = lock(&staged)?;
         if staged.is_none() {
             *staged = Some(OfflineSet::new("offline-stage-")?);
         }
         let set = staged.as_mut().unwrap();
-        view.lock()
-            .map_err(|error| error.to_string())?
-            .require_current_inspection(&package)?;
+        lock(&view)?.require_current_inspection(&package)?;
         let fingerprint = set.fingerprint_for_staging(driver)?;
         if set.entries.len() >= packages::offline::MAX_ENTRIES {
             return Err(format!(
@@ -1036,7 +999,7 @@ async fn stage_offline_driver(
         if total_size > packages::offline::MAX_TOTAL {
             return Err("Общий размер пакетов в офлайн-наборе превышает 2 ГиБ.".into());
         }
-        let view = view.lock().map_err(|error| error.to_string())?;
+        let view = lock(&view)?;
         view.require_current_inspection(&package)?;
         let path = destination.keep().map_err(|error| error.to_string())?;
         set.entries.push(OfflineDriver {
@@ -1053,7 +1016,7 @@ async fn stage_offline_driver(
 async fn remove_offline_driver(state: State<'_, AppState>, index: usize) -> AppResult<Vec<String>> {
     let staged = state.staged_offline_set.clone();
     blocking(move || {
-        let mut staged = staged.lock().map_err(|error| error.to_string())?;
+        let mut staged = lock(&staged)?;
         let set = staged.as_mut().ok_or("Офлайн-набор пуст.")?;
         set.remove(index)
     })
@@ -1064,7 +1027,7 @@ async fn remove_offline_driver(state: State<'_, AppState>, index: usize) -> AppR
 async fn clear_offline_set(state: State<'_, AppState>) -> AppResult<()> {
     let staged = state.staged_offline_set.clone();
     blocking(move || {
-        let previous = staged.lock().map_err(|error| error.to_string())?.take();
+        let previous = lock(&staged)?.take();
         drop(previous);
         Ok(())
     })
@@ -1075,9 +1038,7 @@ async fn clear_offline_set(state: State<'_, AppState>) -> AppResult<()> {
 async fn export_offline_set(state: State<'_, AppState>) -> AppResult<bool> {
     let staged = state.staged_offline_set.clone();
     blocking(move || {
-        let set = staged
-            .lock()
-            .map_err(|error| error.to_string())?
+        let set = lock(&staged)?
             .as_ref()
             .filter(|set| set.entries.len() >= packages::offline::MIN_ENTRIES)
             .cloned()
@@ -1120,10 +1081,7 @@ async fn open_offline_set(state: State<'_, AppState>) -> AppResult<Option<Vec<St
             })
             .collect();
         let names = set.names();
-        let previous = opened
-            .lock()
-            .map_err(|error| error.to_string())?
-            .replace(set);
+        let previous = lock(&opened)?.replace(set);
         drop(previous);
         Ok(Some(names))
     })
@@ -1147,20 +1105,12 @@ async fn begin_queue_plan(state: State<'_, AppState>) -> AppResult<String> {
     let mut token = [0; 16];
     getrandom::fill(&mut token).map_err(|error| error.to_string())?;
     let plan_id = hex::encode(token);
-    state
-        .view
-        .lock()
-        .map_err(|error| error.to_string())?
-        .queue_plan = Some(QueuePlan {
+    lock(&state.view)?.queue_plan = Some(QueuePlan {
         id: plan_id.clone(),
         snapshot: None,
     });
     let snapshot = blocking(inventory::scan).await;
-    state
-        .view
-        .lock()
-        .map_err(|error| error.to_string())?
-        .finish_queue_plan(&plan_id, snapshot)?;
+    lock(&state.view)?.finish_queue_plan(&plan_id, snapshot)?;
     Ok(plan_id)
 }
 
@@ -1185,11 +1135,7 @@ async fn preview_queue_installation(
 
 #[tauri::command]
 fn end_queue_plan(state: State<'_, AppState>, plan_id: String) -> AppResult<()> {
-    state
-        .view
-        .lock()
-        .map_err(|error| error.to_string())?
-        .take_queue_plan(&plan_id);
+    lock(&state.view)?.take_queue_plan(&plan_id);
     Ok(())
 }
 
@@ -1204,7 +1150,7 @@ async fn checked_installation(
     installation::InstallationPreview,
 )> {
     let (snapshot, package, queue_snapshot) = {
-        let view = state.view.lock().map_err(|error| error.to_string())?;
+        let view = lock(&state.view)?;
         let package = view.inspected_package(inspection_id)?;
         let snapshot = view
             .snapshot
@@ -1250,7 +1196,7 @@ async fn checked_installation(
         })
         .await
     };
-    let view = state.view.lock().map_err(|error| error.to_string())?;
+    let view = lock(&state.view)?;
     view.require_current_inspection(&package)?;
     if !view
         .snapshot
@@ -1287,9 +1233,7 @@ async fn create_driver_backup(
     let work = state.work.clone();
     let view = state.view.clone();
     blocking(move || {
-        view.lock()
-            .map_err(|error| error.to_string())?
-            .require_current_inspection(&package)?;
+        lock(&view)?.require_current_inspection(&package)?;
         installation::backup_current(&work, &instance_id, &current_inf, &current_version)
     })
     .await
@@ -1439,9 +1383,7 @@ async fn apply_driver_update(
                 update: Some(update),
             },
         };
-        view.lock()
-            .map_err(|error| error.to_string())?
-            .require_current_inspection(&package)?;
+        lock(&view)?.require_current_inspection(&package)?;
         let outcome = installation::history::launch(
             request,
             installation::history::DriverAction::Update,
