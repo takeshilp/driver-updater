@@ -285,17 +285,17 @@ fn read_update(
 
         let mut ids = Vec::new();
         ids.extend(id);
-        if let Some(bundle) = optional(driver.cast::<IWindowsDriverUpdate4>())? {
-            if let Some(entries) = optional(bundle.WindowsDriverUpdateEntries())? {
-                for index in 0..entries.Count()? {
-                    let entry = entries.get_Item(index)?;
-                    let id = optional_text(entry.DriverHardwareID())?;
-                    let class = optional_text(entry.DriverClass())?;
-                    if is_firmware(class.as_deref(), id.as_deref()) {
-                        return Ok(None);
-                    }
-                    ids.extend(id);
+        if let Some(bundle) = optional(driver.cast::<IWindowsDriverUpdate4>())?
+            && let Some(entries) = optional(bundle.WindowsDriverUpdateEntries())?
+        {
+            for index in 0..entries.Count()? {
+                let entry = entries.get_Item(index)?;
+                let id = optional_text(entry.DriverHardwareID())?;
+                let class = optional_text(entry.DriverClass())?;
+                if is_firmware(class.as_deref(), id.as_deref()) {
+                    return Ok(None);
                 }
+                ids.extend(id);
             }
         }
 
@@ -407,10 +407,10 @@ fn update_packages(update: &IUpdate) -> Vec<UpdatePackage> {
             let Ok(value) = (unsafe { item.DownloadUrl() }) else {
                 continue;
             };
-            if let Some((name, url)) = crate::packages::windows_update_package(&value.to_string()) {
-                if visited.insert(url.clone()) {
-                    packages.push(UpdatePackage::new(name, url));
-                }
+            if let Some((name, url)) = crate::packages::windows_update_package(&value.to_string())
+                && visited.insert(url.clone())
+            {
+                packages.push(UpdatePackage::new(name, url));
             }
         }
     }

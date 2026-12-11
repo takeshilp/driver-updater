@@ -375,14 +375,13 @@ fn list_with_boot(
     boot: &OnceCell<Option<String>>,
 ) -> Result<Vec<DriverChange>, String> {
     let mut history = events(work, instance_id)?;
-    if let Some(snapshot) = snapshot {
-        if let Some(device) = snapshot
+    if let Some(snapshot) = snapshot
+        && let Some(device) = snapshot
             .devices
             .iter()
             .find(|device| device.instance_id.eq_ignore_ascii_case(instance_id))
-        {
-            reconcile(work, snapshot, device, &mut history, boot);
-        }
+    {
+        reconcile(work, snapshot, device, &mut history, boot);
     }
     Ok(history
         .into_iter()

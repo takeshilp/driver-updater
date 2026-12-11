@@ -122,15 +122,13 @@ impl RestoreRequest {
             sha256,
             update,
         } = &self.action
-        {
-            if !local_path(directory)
+            && (!local_path(directory)
                 || !digest(sha256)
-                || update
-                    .as_ref()
-                    .is_some_and(|update| !local_path(&update.path) || !digest(&update.fingerprint))
-            {
-                return Err("Некорректный запрос на изменение драйвера.".into());
-            }
+                || update.as_ref().is_some_and(|update| {
+                    !local_path(&update.path) || !digest(&update.fingerprint)
+                }))
+        {
+            return Err("Некорректный запрос на изменение драйвера.".into());
         }
         Ok(())
     }

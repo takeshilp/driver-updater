@@ -377,6 +377,8 @@ fn read_cab_wide(pointer: *const u16) -> Result<String, String> {
     }
     Err("SetupAPI returned a long CAB path".into())
 }
+// Windows-only app: this clears the read-only attribute, the Unix world-writable concern does not apply.
+#[allow(clippy::permissions_set_readonly_false)]
 fn make_writable(path: &Path, mut permissions: fs::Permissions) -> Result<(), String> {
     if permissions.readonly() {
         permissions.set_readonly(false);
@@ -449,10 +451,10 @@ impl Paths {
         {
             let key = part.to_string_lossy().to_uppercase();
             let is_directory = directory || index != 0;
-            if let Some(previous) = self.nodes.insert(key, is_directory) {
-                if previous != is_directory {
-                    return Err("Conflicting archive paths".into());
-                }
+            if let Some(previous) = self.nodes.insert(key, is_directory)
+                && previous != is_directory
+            {
+                return Err("Conflicting archive paths".into());
             }
         }
         if self.nodes.len() > MAX_ENTRIES * 2 {

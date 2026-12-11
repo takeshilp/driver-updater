@@ -456,23 +456,23 @@ async fn search_updates(app: tauri::AppHandle, state: State<'_, AppState>) -> Se
             .update_cancel
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(search) = active.take() {
-            if !worker_token.load(Ordering::Acquire) {
-                let result = found.and_then(|result| {
-                    let mut view = state.view.lock().map_err(|error| error.to_string())?;
-                    if !view
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &checked_snapshot))
-                    {
-                        return Err("Список устройств изменился. Запустите поиск повторно.".into());
-                    }
-                    let result = Arc::new(result);
-                    view.updates = Some(result.clone());
-                    Ok(result)
-                });
-                let _ = search.result.try_send(result);
-            }
+        if let Some(search) = active.take()
+            && !worker_token.load(Ordering::Acquire)
+        {
+            let result = found.and_then(|result| {
+                let mut view = state.view.lock().map_err(|error| error.to_string())?;
+                if !view
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| Arc::ptr_eq(snapshot, &checked_snapshot))
+                {
+                    return Err("Список устройств изменился. Запустите поиск повторно.".into());
+                }
+                let result = Arc::new(result);
+                view.updates = Some(result.clone());
+                Ok(result)
+            });
+            let _ = search.result.try_send(result);
         }
     });
     match tokio::time::timeout(updates::SEARCH_TIMEOUT, receive.recv()).await {
@@ -1215,10 +1215,10 @@ async fn checked_installation(
             .transpose()?;
         (snapshot, package, queue_snapshot)
     };
-    if let Some(key) = &package.update_key {
-        if update_rules::is_hidden(&state.work, key)? {
-            return Err("Сначала верните обновление из скрытых.".into());
-        }
+    if let Some(key) = &package.update_key
+        && update_rules::is_hidden(&state.work, key)?
+    {
+        return Err("Сначала верните обновление из скрытых.".into());
     }
     let preview = {
         let inspected = package.clone();
@@ -1599,15 +1599,14 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && window
                     .state::<AppState>()
                     .change_in_progress
                     .load(Ordering::Acquire)
-                {
-                    api.prevent_close();
-                    let _ = window.emit("operation-in-progress", ());
-                }
+            {
+                api.prevent_close();
+                let _ = window.emit("operation-in-progress", ());
             }
         })
         .setup(move |app| {

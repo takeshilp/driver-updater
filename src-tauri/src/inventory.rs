@@ -218,7 +218,9 @@ impl DeviceProperties<'_> {
             .value(key, kind, |bytes| {
                 (bytes.len() % 2 == 0).then(|| {
                     bytes
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                         .collect()
                 })

@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Build', 'Test', 'Run', 'Check', 'Publish', 'TestBinding', 'TestRestart', 'TestUpgrade', 'TestPortable', 'TestLocalUpgrade')]
+    [ValidateSet('Build', 'Test', 'Clippy', 'Run', 'Check', 'Publish', 'TestBinding', 'TestRestart', 'TestUpgrade', 'TestPortable', 'TestLocalUpgrade')]
     [string]$Action = 'Build',
     [string]$OemFixture,
     [string]$UpdateFixture,
@@ -61,10 +61,13 @@ foreach ($name in $settings.Keys) {
     [Environment]::SetEnvironmentVariable($name, $settings[$name], 'Process')
 }
 $manifest = Join-Path $PSScriptRoot 'src-tauri/Cargo.toml'
+# Windows PowerShell 5.1 turns redirected native stderr into terminating errors under 'Stop'; cargo exit codes are checked explicitly.
+$ErrorActionPreference = 'Continue'
 try {
     switch ($Action) {
         'Build' { cargo build --locked --manifest-path $manifest }
         'Test' { cargo test --locked --manifest-path $manifest }
+        'Clippy' { cargo clippy --locked --manifest-path $manifest --all-targets -- -D warnings }
         'TestPortable' {
             cargo test --locked --manifest-path $manifest activates_a_signed_portable_release_only_after_startup -- --ignored --nocapture
         }

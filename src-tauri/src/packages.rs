@@ -461,13 +461,13 @@ fn materialize(
     if regular_file_within(root, relative)? {
         return Ok(Some(target));
     }
-    if let Some(source) = direct_source.filter(|_| *remaining > 0) {
-        if regular_file_within(source, relative)? {
-            fs::create_dir_all(target.parent().ok_or("Invalid payload path")?).map_err(error)?;
-            let (_, length) = copy_file(&source.join(relative), &target, *remaining, cancel)?;
-            *remaining -= length;
-            return Ok(Some(target));
-        }
+    if let Some(source) = direct_source.filter(|_| *remaining > 0)
+        && regular_file_within(source, relative)?
+    {
+        fs::create_dir_all(target.parent().ok_or("Invalid payload path")?).map_err(error)?;
+        let (_, length) = copy_file(&source.join(relative), &target, *remaining, cancel)?;
+        *remaining -= length;
+        return Ok(Some(target));
     }
     Ok(None)
 }

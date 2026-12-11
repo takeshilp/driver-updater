@@ -216,9 +216,7 @@ fn oem_source(published_name: &str) -> Option<PathBuf> {
     if success == 0 {
         return None;
     }
-    let Some(end) = path.iter().position(|item| *item == 0) else {
-        return None;
-    };
+    let end = path.iter().position(|item| *item == 0)?;
     let path = PathBuf::from(std::ffi::OsString::from_wide(&path[..end]));
     (path.is_absolute()
         && File::open(&path).is_ok_and(|file| file.metadata().is_ok_and(|info| info.is_file())))
@@ -562,7 +560,7 @@ fn checked_backup(
     let (manifest, raw) = read_backup_manifest(directory)?;
     let inbox = manifest.schema_version == 3;
     let kind = rollback_state(Some(&manifest.published_inf), |_| true);
-    if !matches!(manifest.schema_version, 1 | 2 | 3)
+    if !matches!(manifest.schema_version, 1..=3)
         || !manifest.instance_id.eq_ignore_ascii_case(instance_id)
         || parse_version(&manifest.driver_version).is_none()
         || (inbox && kind != "inbox_package")

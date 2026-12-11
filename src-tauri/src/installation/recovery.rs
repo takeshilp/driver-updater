@@ -260,10 +260,10 @@ impl<'a> PreparedBinding<'a> {
         if matches!(target, BindingTarget::Inbox(_)) && parameters.Flags & DNF_INBOX_DRIVER == 0 {
             return Err("Выбранный INF больше не относится к встроенным драйверам Windows.".into());
         }
-        if let Some(baseline) = inbox_baseline {
-            if !DriverPreference::new(parameters.Rank, &driver).outranks(baseline) {
-                return Err("Windows отдаёт предпочтение текущему встроенному драйверу.".into());
-            }
+        if let Some(baseline) = inbox_baseline
+            && !DriverPreference::new(parameters.Rank, &driver).outranks(baseline)
+        {
+            return Err("Windows отдаёт предпочтение текущему встроенному драйверу.".into());
         }
         current_binding(
             &inventory::scan()?,
@@ -350,14 +350,14 @@ pub(super) fn system_rollback(
                         && entry.driver_inf_path.is_some()
                         && entry.driver_version.is_some()
                 })
-                .and_then(|entry| {
+                .map(|entry| {
                     if current_binding(&snapshot, instance_id, current_inf, current_version).is_ok()
                     {
-                        Some(BindingOutcome::Unchanged)
+                        BindingOutcome::Unchanged
                     } else if entry.problem_code == Some(0) {
-                        Some(BindingOutcome::Applied)
+                        BindingOutcome::Applied
                     } else {
-                        Some(BindingOutcome::Partial)
+                        BindingOutcome::Partial
                     }
                 });
             if matches!(observed, Some(BindingOutcome::Applied)) {

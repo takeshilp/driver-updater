@@ -622,7 +622,7 @@ fn read_asset(client: &Client, url: Url, max: usize) -> Result<Vec<u8>> {
 
 fn unpack(input: &Path, target: &Path) -> Result<()> {
     let mut zip = zip::ZipArchive::new(File::open(input)?)?;
-    if zip.len() == 0 || zip.len() > 2048 {
+    if zip.is_empty() || zip.len() > 2048 {
         return Err("Некорректное число файлов обновления.".into());
     }
     let mut total = 0u64;
