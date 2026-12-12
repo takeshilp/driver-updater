@@ -42,7 +42,9 @@ const sockets = [];
 function launch() {
   const env = {
     ...process.env,
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`
+    // --disable-gpu: an overlay hook (RivaTuner Statistics Server's RTSSHooks64.dll) crashed the WebView2 browser process in about 1 run in
+    // 6 through its DXGI hook; see docs/bugs.md.
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --disable-gpu`
   };
   if (profileRoot) {
     for (const key of Object.keys(env)) {
@@ -146,13 +148,19 @@ async function attach(exclude, child) {
     socket.addEventListener("open", resolve, { once: true });
     socket.addEventListener("error", reject, { once: true });
   });
+  // A closed socket means the WebView2 browser process is gone: fail at once instead of timing out.
+  const closed = () => Error(`WebView2 closed its debugging socket (the browser process exited; crash reports are in ${work}\\webview)`);
   let id = 0;
   const command = (method, params) => new Promise((resolve, reject) => {
+    if (socket.readyState !== WebSocket.OPEN) return reject(closed());
     const request = ++id;
     const done = () => {
       clearTimeout(timer);
       socket.removeEventListener("message", receive);
+      socket.removeEventListener("close", lost);
     };
+    const lost = () => { done(); reject(closed()); };
+    socket.addEventListener("close", lost);
     const timer = setTimeout(() => { done(); reject(Error(`WebView ${method} timed out: ${String(params?.expression ?? "").trim().slice(0, 160)}`)); }, 10000);
     const receive = event => {
       const response = JSON.parse(event.data);

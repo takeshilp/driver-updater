@@ -129,3 +129,16 @@ Verified ones only: symptom -> cause -> fix -> how it was verified. Codex-era fi
 - Verified: `testSections` checks that no ancestor of a `.step` up to `#package-details` resets the counter or has `container-type` or
   `contain: style|strict|content`, and expects 1, 2, 3, 4; with the bug put back it reported `1, 2, restarted, restarted`. Note: Chromium's
   `getComputedStyle(h3, "::before").content` returns `counter(step)`, not the number, so the test cannot read the numbers directly.
+
+## The UI test timed out at random places: an overlay hook crashed WebView2 (2026-12-12, worked around in the test)
+- Symptom: about 1 run in 6 failed with "WebView Runtime.evaluate timed out", even on trivial synchronous expressions, at different steps
+  (often ~2.5 s after the first window of the two-window test was killed). Reruns passed.
+- Cause: RivaTuner Statistics Server 7.3.5 (shipped with MSI Afterburner, running on the dev machine) injects `RTSSHooks64.dll` into
+  `msedgewebview2.exe`; its DXGI hook read an unloaded `dxgi.dll` and crashed the WebView2 browser process (0xc0000005). The CDP socket closed
+  and the test kept sending into it until its 10 s timeout. Every failing run left `webview\EBWebView\Crashpad\watson_metadata` with
+  `ModuleName=RTSSHooks64.dll; ProcessType=browser`; passing runs left none (8 of 8 failures over 46 runs, plus 4 older `.local\queue-webview-*`
+  folders with the same record).
+- Fix: the test starts WebView2 with `--disable-gpu` (30 of 30 runs passed, no crash records; without it 3 of 20 failed again), and a command
+  on a closed socket now fails at once with "WebView2 closed its debugging socket …" instead of a timeout.
+- Open: the app itself has no such flag, so a user running RTSS might see the same WebView2 crash; not checked with a visible window or a normal
+  close. An RTSS profile for `msedgewebview2.exe` with detection level None should avoid it (not tried on this machine).
