@@ -60,7 +60,18 @@ app-update status stays in the workspace footer). Below 1000 px the sidebar is a
 `section.page` starts with a static `header.page-header` (h1 = the tab label, `.count`, `.page-meta` line, `.actions`) followed by a `.toolbar`;
 no control moves between panels at run time, so card-local lookups still work. Updates has provider and sort selects (display only, in
 `displayUpdateResults`) and `#updates-meta` (source and `lastUpdateCheck` or the cache time; cleared with the results in `resetChecks`).
-Escape leaves the recovery history view only when no dialog or popover is open, nothing is `busy` and the target is not a field. 
+Escape leaves the compact details view (below) or the recovery history view only when no dialog or popover is open, nothing is `busy` and the
+target is not a field; the details view goes first.
+Window and compact layout (slice 5): `main.rs` creates the window at 1180 x 800 with `prevent_overflow()` (Tauri clamps the size to the primary
+monitor's work area, so the custom title bar, the only drag region, cannot start above the screen) and a minimum of 780 x 560 logical or the work
+area when that is smaller (`min_window_size`, unit-tested); `WindowEvent::ScaleFactorChanged` re-clamps the minimum for the monitor the window is
+on. Below 900 px (`compactView` in `app.js`, the same query as the CSS block before `forced-colors`) every list/detail `.split` shows one side:
+`resultList` (devices, updates, packages, backups) adds a «Назад» button (`#<prefix>-back`, first child of the `.detail-card`) and sets
+`split.dataset.view` to `list` or `details`; a click or Enter on a row opens the details and focuses «Назад», «Назад» or Escape (not while `busy`)
+returns to the selected row with the list scroll kept (the hidden list keeps `scrollTop`). The search toolbar is hidden in the details view; in
+batch mode the list view keeps `#queue-batch-tools` under the list. Opening and closing run no command. A programmatic `.focus()` into a split goes
+through `focusAt(target)`, which first shows the side that holds the target. Above 900 px the attribute is ignored. The container query for the
+version comparison sits on `#update-details`, never on a `.detail-card` (style containment would restart the step counters of the package report).
 Appearance (slice 2): colours are CSS tokens defined in three blocks, `:root, [data-theme="light"]`, `[data-theme="dark"]`, `[data-theme="transparent"]`
 (attribute blocks usable on any element, so the popover's thumbnails paint themselves with the real tokens; every token is defined in every block).
 `ui/theme.js` sets `html[data-theme]` and `--transparency` (10-65 step 5, default 45) from `localStorage["driver-appearance-v1"]`

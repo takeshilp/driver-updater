@@ -955,6 +955,37 @@ mod update_download_tests {
     }
 }
 
+const MIN_WINDOW: (f64, f64) = (780.0, 560.0);
+
+/// The window minimum in logical pixels: 780 x 560, or the work area when that is smaller (200 % on a 1080p screen is 960 x 492).
+fn min_window_size(work: tauri::PhysicalSize<u32>, scale: f64) -> tauri::LogicalSize<f64> {
+    tauri::LogicalSize::new(
+        MIN_WINDOW.0.min(f64::from(work.width) / scale),
+        MIN_WINDOW.1.min(f64::from(work.height) / scale),
+    )
+}
+
+#[cfg(test)]
+mod window_size_tests {
+    use super::min_window_size;
+    use tauri::PhysicalSize;
+
+    #[test]
+    fn min_window_size_fits_the_work_area() {
+        let cases = [
+            ((2560, 1408), 1.0, (780.0, 560.0)),
+            ((1920, 1032), 1.5, (780.0, 560.0)),
+            ((1920, 1032), 2.0, (780.0, 516.0)),
+            ((1280, 752), 2.0, (640.0, 376.0)),
+            ((1366, 720), 1.0, (780.0, 560.0)),
+        ];
+        for ((width, height), scale, (want_width, want_height)) in cases {
+            let min = min_window_size(PhysicalSize::new(width, height), scale);
+            assert_eq!((min.width, min.height), (want_width, want_height));
+        }
+    }
+}
+
 fn exportable_driver<'a>(
     package: &'a packages::PackageReport,
     inf_path: &str,
@@ -1655,16 +1686,25 @@ fn main() {
     let (_instance, sole) = installation::claim_instance();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event
-                && window
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if window
                     .state::<AppState>()
                     .change_in_progress
                     .load(Ordering::Acquire)
-            {
-                api.prevent_close();
-                let _ = window.emit("operation-in-progress", ());
+                {
+                    api.prevent_close();
+                    let _ = window.emit("operation-in-progress", ());
+                }
             }
+            // shortcut: the minimum is re-clamped only on a scale change, for the monitor the window reports then; not verified with two monitors, check there if a window stays larger than a screen.
+            tauri::WindowEvent::ScaleFactorChanged { .. } => {
+                if let Ok(Some(monitor)) = window.current_monitor() {
+                    let min = min_window_size(monitor.work_area().size, monitor.scale_factor());
+                    let _ = window.set_min_size(Some(min));
+                }
+            }
+            _ => {}
         })
         .setup(move |app| {
             let executable = std::env::current_exe()?;
@@ -1695,11 +1735,18 @@ fn main() {
                 opened_offline_set: Arc::new(Mutex::new(None)),
                 change_in_progress,
             });
+            // The default size and the minimum shrink to the primary work area (a 150 % 1080p laptop offers 1280 x 672 logical),
+            // so the custom title bar, the only drag region, never starts above the screen.
+            let min = app.primary_monitor()?.map_or(
+                tauri::LogicalSize::new(MIN_WINDOW.0, MIN_WINDOW.1),
+                |monitor| min_window_size(monitor.work_area().size, monitor.scale_factor()),
+            );
             let window =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                     .title("Драйверы Windows")
                     .inner_size(1180.0, 800.0)
-                    .min_inner_size(780.0, 560.0)
+                    .min_inner_size(min.width, min.height)
+                    .prevent_overflow()
                     // shortcut: the native background is light, so a saved dark theme can flash light for one frame at start; set it from the theme via setBackgroundColor (needs the capability) if anyone sees it.
                     .background_color(tauri::window::Color(255, 253, 251, 255))
                     .decorations(false)

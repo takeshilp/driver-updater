@@ -42,9 +42,7 @@ const sockets = [];
 function launch() {
   const env = {
     ...process.env,
-    // --disable-gpu: an overlay hook (RivaTuner Statistics Server's RTSSHooks64.dll) crashed the WebView2 browser process in about 1 run in
-    // 6 through its DXGI hook; see docs/bugs.md.
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --disable-gpu`
+    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`
   };
   if (profileRoot) {
     for (const key of Object.keys(env)) {
@@ -178,7 +176,21 @@ async function attach(exclude, child) {
     expression, returnByValue: true, awaitPromise
   })).result.value;
   await until("Inventory did not load", () => evaluate('typeof inventory !== "undefined" && !!inventory && !busy'));
-  return { id: tab.id, evaluate, command };
+  const app = { id: tab.id, evaluate, command };
+  await defaultViewport(app);
+  return app;
+}
+
+// Page-side helper source, prepended to an expression: a node passes only when it is rendered (a hidden node has no rects, which used to
+// satisfy a right/bottom bounds check) and lies inside the viewport.
+const visibleInsideSource = `const visibleInside = node => !!node && node.getClientRects().length > 0 &&
+  (rect => rect.left >= -0.5 && rect.top >= -0.5 && rect.right <= innerWidth + 0.5 && rect.bottom <= innerHeight + 0.5)(node.getBoundingClientRect());
+  const rendered = node => !!node && node.getClientRects().length > 0;`;
+
+// The window is 1180 x 800 on this PC but is clamped to the work area on a smaller screen (a CI desktop, 150 % scaling), so every
+// window starts from this viewport and the layout the tests see never depends on the screen. Tests that resize restore it here.
+function defaultViewport(app) {
+  return app.command("Emulation.setDeviceMetricsOverride", { width: 1180, height: 800, deviceScaleFactor: 1, mobile: false });
 }
 
 async function testProfileMigration() {
@@ -1502,6 +1514,13 @@ function contrastReport() {
   document.body.append(parent);
   const failures = [];
   let checked = 0;
+  // The token list above must equal the colour properties of the light block (--backdrop is an image, not a colour): a token added to the
+  // CSS but not to the list would never be checked.
+  const lightBlock = [...document.styleSheets].flatMap(sheet => [...sheet.cssRules]).find(rule => rule.selectorText === ':root, [data-theme="light"]');
+  const declared = [...lightBlock.style].filter(name => name.startsWith("--") && name !== "--backdrop");
+  const unlisted = declared.filter(name => !tokens.includes(name));
+  const unknown = tokens.filter(name => !declared.includes(name));
+  if (unlisted.length || unknown.length) failures.push({ problem: "token list differs from the light block", unlisted, unknown });
   const variants = [["light"], ["dark"], ["transparent", 10], ["transparent", 65]];
   try {
     for (const [theme, transparency] of variants) {
@@ -1563,6 +1582,9 @@ function contrastReport() {
       check("--text", ["--surface", "--raised", "--hover"], 4.5);
       check("--muted", ["--surface", "--raised", "--hover"], 4.5);
       check("--accent", ["--surface", "--raised", "--hover"], 3);
+      // Slice 5: the skip link (text on the opaque page colour) and the theme check mark.
+      check("--text", ["--bg-opaque"], 4.5);
+      check("--accent", ["--bg-opaque"], 3);
       scope.remove();
     }
   } finally {
@@ -1687,7 +1709,7 @@ async function testAppearance(app) {
       assert(narrow.left >= 8 && narrow.right <= narrow.viewport - 8, `The popover leaves the ${width} px window: ${JSON.stringify(narrow)}`);
       await app.evaluate('byId("appearance").hidePopover()');
     }
-    await app.command("Emulation.clearDeviceMetricsOverride", {});
+    await defaultViewport(app);
     // 5. A theme switch keeps selection, scroll and the DOM: no mutation, no animation.
     const kept = await app.evaluate(`(async () => {
       const saved = { windowsCandidates, lastUpdateCheck, windowsSearchPartial };
@@ -1768,7 +1790,7 @@ async function testAppearance(app) {
     assert.deepEqual(contrast.failures, []);
     assert(contrast.checked >= 260, `The contrast check ran only ${contrast.checked} pairs`);
   } finally {
-    await app.command("Emulation.clearDeviceMetricsOverride", {});
+    await defaultViewport(app);
     await app.evaluate(`(() => {
       const stored = window.appearanceTestStored;
       if (stored === null) localStorage.removeItem(appearanceStorage);
@@ -2131,21 +2153,28 @@ async function testUpdatesWorkspace(app) {
       return { top: top > 0, kept: list.scrollTop === top, selected: row.getAttribute("aria-selected") };
     })()`), { top: true, kept: true, selected: "true" });
     // 11. At the minimum height the panel keeps room to scroll and the actions stay on screen.
-    await viewport(780, 576);
+    // The real minimum is 780 x 560; below 900 px the list and the details are separate views, so each is measured in its own view.
+    await viewport(780, 560);
     assert.deepEqual(await app.evaluate(`(() => {
+      ${visibleInsideSource}
       const state = window.updatesWs;
       state.show();
-      const inside = node => node.getBoundingClientRect().bottom <= innerHeight;
-      const out = { normal: byId("update-details").clientHeight >= 120, action: inside(byId("update-actions").querySelector(".primary")) };
+      updateResults.showDetails();
+      const out = { normal: byId("update-details").clientHeight >= 120, action: visibleInside(byId("update-actions").querySelector(".primary")),
+        back: visibleInside(byId("update-back")) };
       byId("start-queue-batch").click();
       for (const title of ["Filler adapter 1", "Filler adapter 2"]) state.rowOf(title).querySelector(".row-check").click();
       out.pairs = byId("queue-batch-count").textContent;
       out.summaryHidden = byId("queue-batch-pairs").getClientRects().length === 0;
+      // The batch tools stay under the list; the details view shows them too.
+      out.reviewInList = byId("updates").querySelector('.split').dataset.view === "list" && visibleInside(byId("review-queue-batch"));
+      updateResults.showDetails();
       out.batch = byId("update-details").clientHeight >= 120;
-      out.review = inside(byId("review-queue-batch"));
+      out.review = visibleInside(byId("review-queue-batch"));
       byId("cancel-queue-batch").click();
+      updateResults.showList(false);
       return out;
-    })()`), { normal: true, action: true, pairs: "Выбрано устройств · 2", summaryHidden: true, batch: true, review: true });
+    })()`), { normal: true, action: true, back: true, pairs: "Выбрано устройств · 2", summaryHidden: true, reviewInList: true, batch: true, review: true });
     // 12. Versions in Windows Update titles.
     assert.deepEqual(await app.evaluate(`[
       "Intel - System - 7/18/1968 12:00:00 AM - 10.1.1.44", "Intel - Net - 2.0.0.0", "Intel - Net"
@@ -2153,7 +2182,7 @@ async function testUpdatesWorkspace(app) {
     // 13. The batch and filtered states fit both sizes in every theme (pictures only on request).
     const variants = [["light", { theme: "light", transparency: 45 }], ["dark", { theme: "dark", transparency: 45 }],
       ["transparent10", { theme: "transparent", transparency: 10 }], ["transparent65", { theme: "transparent", transparency: 65 }]];
-    for (const [width, height] of [[1180, 756], [780, 576]]) {
+    for (const [width, height] of [[1180, 756], [780, 560]]) {
       await viewport(width, height);
       for (const [state, prepare] of [
         ["batch", `window.updatesWs.show("ws-fill-1"); byId("start-queue-batch").click();
@@ -2161,26 +2190,34 @@ async function testUpdatesWorkspace(app) {
         ["filtered", `byId("cancel-queue-batch").click(); updateFilter.value = "zzz"; updateFilter.dispatchEvent(new Event("input"));`]
       ]) {
         await app.evaluate(prepare);
-        for (const [variant, choice] of variants) {
-          await app.evaluate(`setAppearance(${JSON.stringify(choice)})`);
-          assert.equal(await app.evaluate(`
-            document.documentElement.scrollWidth <= innerWidth &&
-            [...document.querySelectorAll(".page-header button, .nav-item, #update-actions .primary, #review-queue-batch, #reset-update-filters")].every(button => {
-              const bounds = button.getBoundingClientRect();
-              return bounds.right <= innerWidth && bounds.bottom <= innerHeight;
-            })
-          `), true, `The ${state} state overflows at ${width} px in ${variant}`);
-          if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
-            const { data } = await app.command("Page.captureScreenshot", { format: "png" });
-            await writeFile(join(work, `updates-${state}-${variant}-${width}.png`), data, "base64");
+        // Below 900 px a view shows one side: the list (toolbar, rows, batch tools) or the details (action, batch tools). The filtered
+        // state has no rows, so it only has the list view.
+        for (const view of width > 900 || state === "filtered" ? ["wide"] : ["list", "details"]) {
+          if (view === "details") await app.evaluate("updateResults.showDetails()");
+          const must = { filtered: ["#reset-update-filters"], batch: ["#review-queue-batch"] }[state];
+          const absent = state === "filtered" ? ["#update-actions .primary"] : view === "list" ? ["#update-actions .primary", "#update-back"]
+            : view === "details" ? ["#update-filter", "#reset-update-filters"] : ["#update-back"];
+          for (const [variant, choice] of variants) {
+            await app.evaluate(`setAppearance(${JSON.stringify(choice)})`);
+            assert.deepEqual(await app.evaluate(`(() => {
+              ${visibleInsideSource}
+              const outside = [...document.querySelectorAll('[role="tabpanel"]:not([hidden]) .page-header button:not([hidden]), .nav-item, ${must.join(", ")}')]
+                .filter(node => !visibleInside(node)).map(node => node.id || node.textContent.trim());
+              return { reflow: document.documentElement.scrollWidth <= innerWidth, outside,
+                shownButHidden: ${JSON.stringify(absent)}.filter(selector => rendered(document.querySelector(selector))) };
+            })()`), { reflow: true, outside: [], shownButHidden: [] }, `The ${state} state (${view} view) breaks at ${width} px in ${variant}`);
+            if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
+              const { data } = await app.command("Page.captureScreenshot", { format: "png" });
+              await writeFile(join(work, `updates-${state}-${variant}-${width}${view === "details" ? "-details" : ""}.png`), data, "base64");
+            }
           }
         }
       }
-      await app.evaluate("window.updatesWs.show()");
+      await app.evaluate("updateResults.showList(false); window.updatesWs.show()");
     }
   } finally {
     await app.evaluate('setAppearance({ theme: "light", transparency: 45 })');
-    await app.command("Emulation.clearDeviceMetricsOverride", {});
+    await defaultViewport(app);
     await app.evaluate("window.updatesWs.cleanup()");
   }
 }
@@ -2485,7 +2522,7 @@ async function testSections(app) {
 //SECTIONS-MORE
     assert.deepEqual(await app.evaluate("window.sectionsTest.calls.filter(name => window.sectionsTest.forbidden.includes(name))"), []);
   } finally {
-    await app.command("Emulation.clearDeviceMetricsOverride", {});
+    await defaultViewport(app);
     await app.evaluate(`(() => {
       const state = window.sectionsTest;
       window.__TAURI__.core = state.core;
@@ -2511,6 +2548,571 @@ async function testSections(app) {
       delete window.sectionsTest;
     })()`);
     await until("Sections test left the app busy", () => app.evaluate("!busy"));
+  }
+}
+// The states the spec lists for sign-off, built from fixtures and looked at in light and dark at both sizes. Each key element has to be rendered
+// and inside (in its details view below 900 px); the pictures are written only on request. Nothing here sends a command or changes a driver:
+// the state is set in the page and put back. Runs inside the screenshot fixtures of testWebview.
+async function stateShots(app, name, { key, results }) {
+  const saved = await app.evaluate("readAppearance()");
+  try {
+    for (const [width, height] of [[1180, 756], [780, 560]]) {
+      await app.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+      for (const [variant, choice] of [["light", { theme: "light", transparency: 45 }], ["dark", { theme: "dark", transparency: 45 }]]) {
+        await app.evaluate(`setAppearance(${JSON.stringify(choice)})`);
+        if (results && width <= 900) await app.evaluate(`${results}.showDetails()`);
+        assert.deepEqual(await app.evaluate(`(() => {
+          ${visibleInsideSource}
+          const node = document.querySelector(${JSON.stringify(key)});
+          node?.scrollIntoView({ block: "nearest" });
+          return { reflow: document.documentElement.scrollWidth <= innerWidth, key: visibleInside(node) };
+        })()`), { reflow: true, key: true }, `State ${name} at ${width} px in ${variant}`);
+        if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
+          const { data } = await app.command("Page.captureScreenshot", { format: "png" });
+          await writeFile(join(work, `state-${name}-${variant}-${width}.png`), data, "base64");
+        }
+        if (results && width <= 900) await app.evaluate(`${results}.showList(false)`);
+      }
+    }
+  } finally {
+    await defaultViewport(app);
+    await app.evaluate(`setAppearance(${JSON.stringify(saved)})`);
+  }
+}
+
+async function testStateShots(app) {
+  // 1. Stale: the list of a previous check, marked as such. 2. Ambiguous: one update, several devices and packages.
+  await app.evaluate(`(() => {
+    window.stateSaved = { windowsCandidates, cachedUpdates, lastUpdateCheck, updateRules, tab: tabs.find(tab => tab.getAttribute("aria-selected") === "true") };
+    const stale = [1, 2].map(index => ({ key: "stale-" + index, title: "Intel - Net - 1.0.0." + index, provider: "Intel", driverClass: "Net",
+      matches: [{ instanceId: "STALE-" + index, kind: "HardwareId", deviceName: "Stale adapter " + index, hardwareIdentifier: "PCI_STALE" + index }] }));
+    cachedUpdates = { checkedAt: new Date(Date.now() - 300000).toISOString(), candidates: stale };
+    for (const candidate of stale) cachedCandidates.add(candidate);
+    windowsCandidates = null;
+    lastUpdateCheck = null;
+    updateRules = new Map();
+    selectTab(byId("updates-tab"), true);
+    displayUpdateResults();
+    updateActions();
+  })()`);
+  await stateShots(app, "stale", { key: "#update-list .badge" });
+  await app.evaluate(`(() => {
+    const target = key => ({ instanceId: "AMB-" + key, kind: "HardwareId", deviceName: "Ambiguous adapter", hardwareIdentifier: "PCI_AMB" + key });
+    windowsCandidates = [{ key: "amb", title: "Realtek - Net - 10.1.1.44", version: "10.1.1.44", provider: "Realtek", driverClass: "Net",
+      matches: [target("A"), target("B")], packages: [{ name: "a.cab", packageKey: "amb-a" }, { name: "b.cab", packageKey: "amb-b" }] }];
+    cachedUpdates = null;
+    lastUpdateCheck = new Date();
+    displayUpdateResults("amb");
+    updateActions();
+  })()`);
+  await stateShots(app, "ambiguous", { key: "#update-details select", results: "updateResults" });
+  await app.evaluate(`(() => {
+    ({ windowsCandidates, cachedUpdates, lastUpdateCheck, updateRules } = window.stateSaved);
+    displayUpdateResults();
+    updateActions();
+    selectTab(window.stateSaved.tab, true);
+    delete window.stateSaved;
+  })()`);
+  // 3. A package check that failed: the retry button. 4. The plan blocker «backup_not_created» of the fixture plan (rendered by the loop's fixtures).
+  await app.evaluate(`(() => {
+    selectTab(byId("packages-tab"), true);
+    setPackageRetry({ url: "https://example.invalid/driver.cab" });
+    setStatus("package-status", "Не удалось проверить пакет. Проверка прервана.", "warning");
+  })()`);
+  await stateShots(app, "package-failed", { key: "#retry-package" });
+  await app.evaluate(`(() => {
+    setPackageRetry(null);
+    setStatus("package-status", "Проверка завершена", "ok");
+    // The fixture plan again, as before the backup was made: its blocker says the backup of the current driver is missing.
+    const device = devices.find(item => item.isPresent && item.driverInfPath && item.driverVersion);
+    renderInstallationPlan(planControls, { inspectionId: "shot-inspection", currentInf: device.driverInfPath, currentProvider: device.driverProvider,
+      currentVersion: device.driverVersion, proposedInf: "shot.inf", proposedProvider: "Example Corp", proposedVersion: "9.9.9.1",
+      blockers: ["backup_not_created"], rollbackState: "source_available", matchKind: "hardware", filesVerified: true,
+      deviceName: device.name, instanceId: device.instanceId }, { inspectionId: "shot-inspection", infPath: "shot.inf", instanceId: device.instanceId }, true);
+  })()`);
+  await stateShots(app, "no-backup", { key: "#package-details .plan-blockers", results: "packageResults" });
+  // 5. Restart required after a change. 6. An interrupted queue item.
+  await app.evaluate(`(() => {
+    window.stateSaved = { lastDriverResult, hidden: byId("driver-result").hidden, queue: driverQueue, tab: tabs.find(tab => tab.getAttribute("aria-selected") === "true") };
+    lastDriverResult = { action: "update", outcome: "restart_required", device: "Fixture adapter", previousVersion: "1.0.0.1", selectedVersion: "2.0.0.2", historySaved: true };
+    renderDriverResult();
+    selectTab(byId("updates-tab"), true);
+  })()`);
+  await stateShots(app, "restart", { key: "#driver-result" });
+  await app.evaluate(`(() => {
+    const saved = window.stateSaved;
+    lastDriverResult = saved.lastDriverResult;
+    if (lastDriverResult) renderDriverResult();
+    byId("driver-result").hidden = saved.hidden;
+    driverQueue = [{ key: "state-interrupted", instanceId: "STATE-1", device: "Fixture adapter", title: "Драйвер", packageName: "state.cab", packageIndex: 0,
+      state: "interrupted", historyId: "d".repeat(32) }];
+    renderQueue();
+    selectTab(byId("queue-tab"), true);
+  })()`);
+  await stateShots(app, "interrupted", { key: "#queue-list > li" });
+  await app.evaluate(`(() => {
+    driverQueue = window.stateSaved.queue;
+    renderQueue();
+    selectTab(window.stateSaved.tab, true);
+    delete window.stateSaved;
+  })()`);
+}
+// What a screen reader gets (the browser's accessibility tree over CDP): every control that can take input has a name, no name carries a
+// Segoe Fluent private-use glyph, and ids and id references are consistent. `label` names the state in a failure.
+async function axAudit(app, label) {
+  await app.command("Accessibility.enable", {});
+  const { nodes } = await app.command("Accessibility.getFullAXTree", {});
+  const named = new Set(["button", "tab", "option", "textbox", "searchbox", "combobox", "checkbox", "radio", "slider", "link", "listbox"]);
+  const problems = [];
+  for (const node of nodes) {
+    if (node.ignored) continue;
+    const role = node.role?.value;
+    const name = node.name?.value ?? "";
+    if (named.has(role) && !name.trim()) problems.push(`${role} #${node.backendDOMNodeId} has no name`);
+    if (/[\ue000-\uf8ff]/u.test(name)) problems.push(`${role} "${name}" has a private-use glyph in its name`);
+  }
+  problems.push(...await app.evaluate(`(() => {
+    const out = [];
+    const ids = new Map();
+    for (const node of document.querySelectorAll("[id]")) ids.set(node.id, (ids.get(node.id) ?? 0) + 1);
+    for (const [id, count] of ids) if (count > 1) out.push("duplicate id " + id);
+    for (const attribute of ["aria-labelledby", "aria-describedby", "aria-controls", "popovertarget"]) {
+      // A hidden element is not in the accessibility tree; #device-history-view gets its heading when it is first shown.
+      for (const node of document.querySelectorAll("[" + attribute + "]")) {
+        if (node.closest("[hidden]")) continue;
+        for (const id of node.getAttribute(attribute).split(/\\s+/).filter(Boolean)) {
+          if (!document.getElementById(id)) out.push(attribute + " of " + (node.id || node.tagName) + " names a missing id " + id);
+        }
+      }
+    }
+    return out;
+  })()`));
+  assert.deepEqual(problems, [], `Accessibility audit (${label})`);
+}
+
+// The 1.5.0 slice 5 guards: the rail's accessible names, the Tab order with a 2 px ring on every stop, selection visible without focus, and no
+// motion outside prefers-reduced-motion: no-preference. Runs inside testCompactDetails, which owns the fixtures (a long update list).
+async function testAccessibility(app) {
+  const viewport = (width, height) => app.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+  const tab = async () => {
+    await app.command("Input.dispatchKeyEvent", { type: "keyDown", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 });
+    await app.command("Input.dispatchKeyEvent", { type: "keyUp", key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 });
+  };
+  const stop = () => app.evaluate(`(() => {
+    const node = document.activeElement;
+    // The theme radios are visually hidden; their thumbnail carries the ring.
+    const ringed = node.matches('.theme-option input') ? node.closest(".theme-option").querySelector(".theme-thumb") : node;
+    const style = getComputedStyle(ringed);
+    const rect = ringed.getBoundingClientRect();
+    return { id: node.id || node.className || node.tagName, focusVisible: node.matches(":focus-visible"), rendered: ringed.getClientRects().length > 0,
+      inside: rect.right > 0 && rect.bottom > 0 && rect.left < innerWidth && rect.top < innerHeight, outline: style.outlineStyle + " " + style.outlineWidth,
+      iconOnly: /^[\ue000-\uf8ff\s]*$/u.test(node.textContent) && !node.matches("input, select"), skip: node.matches(".skip-link"), end: node === document.body };
+  })()`);
+  // 2. Tab order: every stop of the loop shows a ring.
+  const walk = async label => {
+    await app.evaluate('document.querySelector(".skip-link").focus()');
+    const stops = [];
+    for (let count = 0; count < 100; count++) {
+      await tab();
+      const current = await stop();
+      if (current.skip || current.end) break;
+      stops.push(current);
+    }
+    assert(stops.length < 99, `${label}: the Tab loop never returned to the skip link`);
+    assert.deepEqual(stops.filter(item => !item.focusVisible || !item.rendered || !item.inside || item.outline !== "solid 2px"), [], `${label}: a stop has no 2 px ring`);
+    assert(stops.some(item => item.iconOnly), `${label}: no icon-only button among the stops`);
+    return stops.length;
+  };
+  await app.evaluate('selectTab(byId("updates-tab"), true); displayUpdateResults("cd-0")');
+  await viewport(1180, 756);
+  assert(await walk("updates at 1180") > 10);
+  await viewport(780, 560);
+  await until("The compact layout was not applied", () => app.evaluate("matchMedia('(max-width: 900px)').matches"));
+  await app.evaluate("updateResults.showList(false)");
+  await walk("updates list at 780");
+  await app.evaluate("updateResults.showDetails()");
+  await walk("updates details at 780");
+  await axAudit(app, "updates details at 780");
+  await app.evaluate("updateResults.showList(false)");
+  await axAudit(app, "updates list at 780");
+  // The rail: each item's name is its label.
+  const rail = await app.evaluate(`[...document.querySelectorAll(".nav-item")].map(item => [item.id, item.querySelector(".nav-label")?.textContent.trim() ?? null])`);
+  for (const [id, label] of rail) {
+    assert(label, `${id} has no label text`);
+    const { result } = await app.command("Runtime.evaluate", { expression: `byId("${id}")`, returnByValue: false });
+    const { nodes } = await app.command("Accessibility.getPartialAXTree", { objectId: result.objectId, fetchRelatives: false });
+    assert(nodes[0].name.value.startsWith(label), `The rail item ${id} is named "${nodes[0].name.value}", not "${label}"`);
+  }
+  // Selection stays visible without focus.
+  assert.deepEqual(await app.evaluate(`(() => {
+    const row = byId("update-list").querySelector('[aria-selected="true"]');
+    row.blur();
+    const style = getComputedStyle(row);
+    return { outline: style.outlineStyle, filled: style.backgroundColor !== "rgba(0, 0, 0, 0)" };
+  })()`), { outline: "none", filled: true });
+  // The theme popover.
+  await viewport(1180, 756);
+  await app.evaluate('byId("appearance").showPopover()');
+  await axAudit(app, "the appearance popover");
+  await app.evaluate('byId("appearance").hidePopover()');
+  // 3. Motion: every rule that moves lies inside prefers-reduced-motion: no-preference, and none runs under reduce.
+  const unguarded = await app.evaluate(`(() => {
+    const moving = ["transition", "transitionProperty", "transitionDuration", "animation", "animationName", "animationDuration", "scrollBehavior"];
+    const out = [];
+    const walk = (rules, guarded) => {
+      for (const rule of rules) {
+        if (rule.cssRules && rule.type !== CSSRule.KEYFRAMES_RULE) {
+          const isMedia = rule.type === CSSRule.MEDIA_RULE;
+          walk(rule.cssRules, guarded || (isMedia && /prefers-reduced-motion:\\s*no-preference/.test(rule.conditionText)));
+        }
+        if (!guarded && rule.style && moving.some(property => rule.style[property] && !["none", "0s", "auto", "initial"].includes(rule.style[property]))) {
+          out.push(rule.selectorText);
+        }
+      }
+    };
+    for (const sheet of document.styleSheets) walk(sheet.cssRules, false);
+    return out;
+  })()`);
+  assert.deepEqual(unguarded, [], "Motion outside prefers-reduced-motion: no-preference");
+  await app.command("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  try {
+    await viewport(780, 560);
+    assert.equal(await app.evaluate(`(async () => {
+      byId("appearance").showPopover();
+      byId("appearance").hidePopover();
+      updateResults.showDetails();
+      updateResults.showList();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      return document.getAnimations().length;
+    })()`, true), 0, "An animation runs under prefers-reduced-motion: reduce");
+  } finally {
+    await app.command("Emulation.setEmulatedMedia", { features: [] });
+  }
+  for (const file of ["ui/app.js", "ui/theme.js"]) {
+    const source = await readFile(file, "utf8");
+    assert(!/behavior:\s*["']smooth["']/.test(source) && !/\.animate\(/.test(source), `${file} moves things outside the CSS guard`);
+  }
+}
+// Compact list/details views (1.5.0 slice 5): below 900 px each split shows one side. Opening and closing the view is display only: the fake
+// invoke records every command and only set_update_rule and search_catalog (two fixtures below) may be called, no queue write may happen.
+async function testCompactDetails(app) {
+  await until("Compact details test needs an idle app", () => app.evaluate("!busy"));
+  const viewport = (width, height) => app.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+  const press = async (key, code, windowsVirtualKeyCode, extra = {}) => {
+    await app.command("Input.dispatchKeyEvent", { type: "keyDown", key, code, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode, ...extra });
+    await app.command("Input.dispatchKeyEvent", { type: "keyUp", key, code, windowsVirtualKeyCode, nativeVirtualKeyCode: windowsVirtualKeyCode, ...extra, text: undefined });
+  };
+  const keys = {
+    enter: () => press("Enter", "Enter", 13, { text: "\r" }),
+    ctrlF: () => press("f", "KeyF", 70, { modifiers: 2 }),
+    down: () => press("ArrowDown", "ArrowDown", 40)
+  };
+  // A real mouse click in the middle of the first node the expression returns.
+  const click = async expression => {
+    const point = await app.evaluate(`(() => { const node = (${expression}); node.scrollIntoView({ block: "nearest" });
+      const rect = node.getBoundingClientRect(); return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }; })()`);
+    await app.command("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    await app.command("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...point });
+    await app.command("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...point });
+  };
+  const axName = async expression => {
+    const { result } = await app.command("Runtime.evaluate", { expression, returnByValue: false });
+    const { nodes } = await app.command("Accessibility.getPartialAXTree", { objectId: result.objectId, fetchRelatives: false });
+    return nodes[0].name?.value;
+  };
+  const longId = "PCI\\VEN_8086&DEV_" + "A1B2C3D4".repeat(26);
+  await app.evaluate(`(() => {
+    const core = window.__TAURI__.core;
+    const setItem = Storage.prototype.setItem;
+    const saved = { windowsCandidates, devices, devicesById, selectedDeviceId, driverQueue, updateRules, queueBatch, updateDevice, showHiddenUpdates,
+      lastUpdateCheck, windowsSearchPartial, backupLibrary, packageReport, filter: updateFilter.value, deviceFilter: deviceFilter.value,
+      deviceState: deviceState.value, provider: updateProvider.value, sort: updateSort.value, backupFilter: backupFilter.value,
+      stored: localStorage.getItem(queueStorage), tab: tabs.find(tab => tab.getAttribute("aria-selected") === "true") };
+    const state = window.compactTest = { calls: [], writes: [], saved };
+    window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      state.calls.push(name);
+      if (name === "list_update_rules") return [];
+      if (name === "set_update_rule") return { key: args.key, action: args.action, until: null };
+      if (name === "search_catalog") return { queries: ["PCI_COMPACT"], query: null, rows: 0, total: null, maxPackage: 536870912, entries: [] };
+      throw Error("Unexpected command in the compact details test: " + name);
+    } };
+    Storage.prototype.setItem = function(key, value) {
+      if (this === localStorage && key === queueStorage) state.writes.push(value);
+      return setItem.call(this, key, value);
+    };
+    state.cleanup = () => {
+      Storage.prototype.setItem = setItem;
+      window.__TAURI__.core = core;
+      if (saved.stored === null) localStorage.removeItem(queueStorage);
+      else localStorage.setItem(queueStorage, saved.stored);
+      clearQueueBatch();
+      ({ windowsCandidates, devices, devicesById, selectedDeviceId, driverQueue, updateRules, updateDevice, showHiddenUpdates, lastUpdateCheck,
+        windowsSearchPartial, backupLibrary } = saved);
+      updateFilter.value = saved.filter;
+      deviceFilter.value = saved.deviceFilter;
+      deviceState.value = saved.deviceState;
+      updateProvider.value = saved.provider;
+      updateSort.value = saved.sort;
+      backupFilter.value = saved.backupFilter;
+      packageReport = null;
+      clearPackagePreview();
+      packageReport = saved.packageReport;
+      displayUpdateResults();
+      filterDevices();
+      filterBackupLibrary();
+      renderQueue();
+      updateActions();
+      selectTab(saved.tab, true);
+      for (const split of document.querySelectorAll(".split")) delete split.dataset.view;
+    };
+    const match = (instanceId, deviceName, kind = "HardwareId") => ({ instanceId, kind, deviceName, hardwareIdentifier: "PCI_VEN_" + instanceId });
+    const template = saved.devices[0];
+    const fixtureDevices = Array.from({ length: 30 }, (_, index) => ({ ...template, instanceId: "CD-" + index, name: "Compact device " + index,
+      className: "Net", driverVersion: "1.0.0." + index, isPresent: true, problemCode: 0, hardwareIds: ["PCI\\\\VEN_CD&DEV_" + index] }));
+    fixtureDevices.push({ ...template, instanceId: "CD-LONG", name: "Compact long id", className: "Net", driverVersion: "30.0.101.1191", isPresent: true,
+      problemCode: 0, hardwareIds: [${JSON.stringify(longId)}] });
+    const candidates = fixtureDevices.slice(0, 30).map((device, index) => ({ key: "cd-" + index, title: "Vendor - Net - 1.0.0." + index,
+      driverClass: "Net", provider: "Vendor", size: (index + 1) * 1000, matches: [match(device.instanceId, device.name)],
+      packages: [{ name: "cd" + index + ".cab", packageKey: "cd-" + index }] }));
+    const multi = { key: "cd-multi", title: "Realtek - Net - 10.1.1.44", version: "10.1.1.44", driverClass: "Net", provider: "Realtek", size: 1048576,
+      matches: [match("CD-MULTI-A", "Compact multi"), match("CD-MULTI-B", "Compact multi"), match("CD-MULTI-C", "Compact multi", "CompatibleId")],
+      packages: [{ name: "m1.cab", packageKey: "cd-m1" }, { name: "m2.cab", packageKey: "cd-m2" }] };
+    state.long = { key: "cd-long", title: "V".repeat(120), version: "31.0.101.5592", driverClass: "Net",
+      matches: [{ instanceId: "CD-LONG", kind: "HardwareId", deviceName: "Compact long id", hardwareIdentifier: ${JSON.stringify(longId)} }],
+      packages: [{ name: "long.cab", packageKey: "cd-long" }] };
+    candidates.push(multi, state.long);
+    queueBatch = null;
+    clearQueueBatch();
+    updateRules = new Map();
+    updateDevice = null;
+    showHiddenUpdates = false;
+    lastUpdateCheck = new Date();
+    windowsSearchPartial = false;
+    driverQueue = [];
+    devices = fixtureDevices;
+    devicesById = new Map([...fixtureDevices, ...["A", "B", "C"].map(key => ({ ...template, instanceId: "CD-MULTI-" + key, name: "Compact multi",
+      driverVersion: "1.0.0." + key.charCodeAt(0), isPresent: true }))].map(device => [device.instanceId, device]));
+    windowsCandidates = candidates;
+    updateFilter.value = "";
+    updateProvider.value = "";
+    updateSort.value = "";
+    deviceFilter.value = "";
+    deviceState.value = "all";
+    // Display fixtures for the package and backup splits: two INF files in a report, three copies of devices that are not in the list.
+    const driver = index => ({ infPath: "compact" + index + ".inf", driverProvider: "Example Corp", driverVersion: "9.9.9." + index, catalogName: "compact.cat",
+      filesVerified: false, verifiedFiles: 0, fileCount: 3, issues: [], candidates: [] });
+    packageReport = { name: "compact.zip", sha256: "f".repeat(64), inspectionId: "compact-inspection", drivers: [driver(1), driver(2)] };
+    packageResults.set(packageReport.drivers, "");
+    backupLibrary = ["a", "b", "c"].map(key => ({ instanceId: "ROOT-COMPACT-GONE-" + key, directory: "backup-compact-" + key, publishedInf: "oem1.inf",
+      driverVersion: "1.2.3." + key.charCodeAt(0), sha256: key.repeat(64), fileCount: 3, inbox: false, createdAt: "2026-02-01T00:00:00Z", sizeBytes: 1048576 }));
+    backupFilter.value = "";
+    selectTab(byId("devices-tab"), true);
+    filterDevices();
+    selectTab(byId("updates-tab"), true);
+    displayUpdateResults(candidates[0].key);
+    filterBackupLibrary();
+    updateActions();
+  })()`);
+  // What a split shows right now.
+  const snapshot = prefix => `(() => {
+    ${visibleInsideSource}
+    const list = byId("${prefix}-list");
+    const split = list.closest(".split");
+    const toolbar = split.parentElement.querySelector(":scope > .toolbar:has(input[type='search'])");
+    const selected = list.querySelector('[aria-selected="true"]');
+    const detail = split.querySelector(".detail-card");
+    return { view: split.dataset.view ?? null, list: rendered(list.closest(".list-card")), detail: rendered(detail), back: rendered(byId("${prefix}-back")),
+      toolbar: toolbar ? rendered(toolbar) : null, detailWidth: Math.round(detail.getBoundingClientRect().width), active: document.activeElement.id,
+      activeSelected: document.activeElement.getAttribute("aria-selected"), selected: selected?.querySelector("strong")?.textContent ?? null,
+      scroll: list.scrollTop };
+  })()`;
+  const prefixes = { update: "updates-tab", device: "devices-tab", package: "packages-tab", backup: "backups-tab" };
+  try {
+    await viewport(780, 560);
+    const commandsBefore = await app.evaluate("window.compactTest.calls.length");
+    // 1. The list view of each split: the list (and its toolbar) is shown, the details and «Назад» are not.
+    for (const [prefix, tab] of Object.entries(prefixes)) {
+      await app.evaluate(`selectTab(byId("${tab}"), true)`);
+      const shown = await app.evaluate(snapshot(prefix));
+      assert.deepEqual([shown.list, shown.detail, shown.back, shown.view ?? "list"], [true, false, false, "list"], `${prefix}: the list view is wrong: ${JSON.stringify(shown)}`);
+      if (shown.toolbar !== null) assert.equal(shown.toolbar, true, `${prefix}: the toolbar is not shown in the list view`);
+    }
+    // 2-4. Enter opens the details, Escape and «Назад» return to the same row and scroll. Updates and devices have long scrolling lists.
+    for (const [prefix, tab, scrolls] of [["update", "updates-tab", true], ["device", "devices-tab", true], ["package", "packages-tab", false],
+      ["backup", "backups-tab", false]]) {
+      await app.evaluate(`selectTab(byId("${tab}"), true)`);
+      // A row that is fully inside the list after scrolling it down.
+      const row = await app.evaluate(`(() => {
+        const list = byId("${prefix}-list");
+        if (${scrolls}) list.scrollTop = 400;
+        const box = list.getBoundingClientRect();
+        const rows = [...list.children].filter(row => !row.hidden);
+        const visible = rows.filter(row => { const r = row.getBoundingClientRect(); return r.top >= box.top && r.bottom <= box.bottom; });
+        const choice = visible.at(1) ?? visible[0];
+        choice.focus({ preventScroll: true });
+        window.compactTest.row = rows.indexOf(choice);
+        return { index: rows.indexOf(choice), scroll: list.scrollTop, title: choice.querySelector("strong").textContent, count: rows.length };
+      })()`);
+      if (scrolls) assert(row.scroll >= 400, `${prefix}: the list did not scroll (${row.scroll})`);
+      await keys.enter();
+      const opened = await app.evaluate(snapshot(prefix));
+      assert.equal(opened.view, "details", `${prefix}: Enter did not open the details: ${JSON.stringify(opened)}`);
+      assert.deepEqual([opened.list, opened.detail, opened.back, opened.toolbar], [false, true, true, opened.toolbar === null ? null : false]);
+      assert(opened.detailWidth >= 600, `${prefix}: the details are ${opened.detailWidth} px wide`);
+      assert.equal(opened.active, `${prefix}-back`);
+      assert.equal(await axName(`byId("${prefix}-back")`), "Назад к списку");
+      assert.equal(await app.evaluate(`byId("${prefix}-details").querySelector(".detail-title")?.textContent ?? null`),
+        prefix === "package" ? "Пакет драйвера" : row.title, `${prefix}: the details show another item`);
+      if (prefix === "update") assert.equal(await app.evaluate(`(() => { ${visibleInsideSource} return visibleInside(byId("update-actions").querySelector(".primary")); })()`), true);
+      await trustedEscape(app);
+      const closed = await app.evaluate(snapshot(prefix));
+      assert.deepEqual([closed.view, closed.list, closed.detail, closed.back, closed.activeSelected, closed.selected, closed.scroll],
+        ["list", true, false, false, "true", row.title, row.scroll], `${prefix}: Escape did not restore the row and scroll: ${JSON.stringify(closed)}`);
+      // A real click on another fully visible row, then «Назад» with the mouse.
+      await click(`(() => { const list = byId("${prefix}-list"); const box = list.getBoundingClientRect();
+        return [...list.children].filter(row => !row.hidden).filter(row => { const r = row.getBoundingClientRect(); return r.top >= box.top && r.bottom <= box.bottom; }).at(-1); })()`);
+      const clicked = await app.evaluate(snapshot(prefix));
+      assert.deepEqual([clicked.view, clicked.active], ["details", `${prefix}-back`], `${prefix}: a click did not open the details`);
+      const clickedTitle = await app.evaluate(`byId("${prefix}-details").querySelector(".detail-title")?.textContent ?? null`);
+      await click(`byId("${prefix}-back")`);
+      const back = await app.evaluate(snapshot(prefix));
+      assert.deepEqual([back.view, back.activeSelected, back.scroll], ["list", "true", row.scroll], `${prefix}: «Назад» did not restore the list: ${JSON.stringify(back)}`);
+      if (prefix !== "package") assert.equal(back.selected, clickedTitle);
+    }
+    assert.equal(await app.evaluate("window.compactTest.calls.length"), commandsBefore, "Opening and closing a details view ran a command");
+    // Escape does not leave the details while an operation runs; «Назад» still works.
+    await app.evaluate(`selectTab(byId("updates-tab"), true); byId("update-list").querySelector('[aria-selected="true"]').focus(); byId("update-list").querySelector('[aria-selected="true"]').click()`);
+    await app.evaluate("busy = true");
+    await trustedEscape(app);
+    assert.equal((await app.evaluate(snapshot("update"))).view, "details", "Escape left the details during an operation");
+    await app.evaluate("busy = false");
+    await trustedEscape(app);
+    assert.equal((await app.evaluate(snapshot("update"))).view, "list");
+    // 5. Arrow keys move the selection and keep the list view.
+    await app.evaluate(`byId("update-list").querySelector('[aria-selected="true"]').focus({ preventScroll: true })`);
+    const before = (await app.evaluate(snapshot("update"))).selected;
+    await keys.down();
+    const moved = await app.evaluate(snapshot("update"));
+    assert.deepEqual([moved.view, moved.selected !== before, moved.activeSelected], ["list", true, "true"]);
+    // 6. Batch mode: a check box toggles without opening; the batch tools stay under the list; an ambiguous pair opens the choice.
+    await app.evaluate(`byId("start-queue-batch").click()`);
+    assert.equal(await app.evaluate("queueBatch !== null"), true, "Batch mode did not start");
+    await click(`byId("update-list").children[3].querySelector(".row-check")`);
+    assert.deepEqual(await app.evaluate(`(() => {
+      ${visibleInsideSource}
+      return { view: byId("update-list").closest(".split").dataset.view, tools: visibleInside(byId("queue-batch-tools")),
+        review: visibleInside(byId("review-queue-batch")), count: byId("queue-batch-count").textContent };
+    })()`), { view: "list", tools: true, review: true, count: "Выбрано устройств · 1" });
+    await app.evaluate(`byId("update-list").scrollTop = byId("update-list").scrollHeight`);
+    await click(`[...byId("update-list").children].find(row => row.textContent.includes("Compact multi")).querySelector(".row-check")`);
+    assert.deepEqual(await app.evaluate(`(() => {
+      ${visibleInsideSource}
+      return { view: byId("update-list").closest(".split").dataset.view, focus: document.activeElement.id, choice: visibleInside(byId("queue-target")) };
+    })()`), { view: "details", focus: "queue-target", choice: true });
+    await axAudit(app, "updates in batch mode");
+    await app.evaluate(`byId("cancel-queue-batch").click()`);
+    // 7. Focus sites: each lands on a rendered element.
+    await app.evaluate(`selectTab(byId("updates-tab"), true); displayUpdateResults("cd-0"); byId("update-list").querySelector('[aria-selected="true"]').click()`);
+    assert.equal((await app.evaluate(snapshot("update"))).view, "details");
+    await keys.ctrlF();
+    assert.deepEqual(await app.evaluate(`({ view: byId("update-list").closest(".split").dataset.view, focus: document.activeElement.id,
+      shown: byId("update-filter").getClientRects().length > 0 })`), { view: "list", focus: "update-filter", shown: true });
+    await app.evaluate(`byId("update-list").querySelector('[aria-selected="true"]').click()`);
+    await app.evaluate(`byId("update-rule-toggle").click(); byId("update-rule-actions").querySelector("button").click()`);
+    await until("The rule action did not finish", () => app.evaluate("!busy"));
+    assert.deepEqual(await app.evaluate(`({ view: byId("update-list").closest(".split").dataset.view, focus: document.activeElement.id,
+      shown: byId("show-hidden-updates").getClientRects().length > 0, calls: window.compactTest.calls.filter(name => name === "set_update_rule").length })`),
+      { view: "list", focus: "show-hidden-updates", shown: true, calls: 1 });
+    await app.evaluate(`updateRules = new Map(); displayUpdateResults("cd-0")`);
+    await app.evaluate(`byId("update-list").querySelector('[aria-selected="true"]').click()`);
+    await app.evaluate(`updateFilter.value = "zzz-nothing"; updateFilter.dispatchEvent(new Event("input"))`);
+    assert.deepEqual(await app.evaluate(`({ view: byId("update-list").closest(".split").dataset.view, empty: byId("update-empty").getClientRects().length > 0,
+      focus: document.activeElement.id })`), { view: "list", empty: true, focus: "update-filter" });
+    await app.evaluate(`updateFilter.value = ""; updateFilter.dispatchEvent(new Event("input"))`);
+    // The catalog button of the sidebar draws its results in the device details.
+    await app.evaluate(`selectTab(byId("devices-tab"), true); deviceResults.showList(false); byId("device-list").children[0].click()`);
+    await app.evaluate(`byId("manage-catalog").click()`);
+    await until("The catalog search did not finish", () => app.evaluate("!busy"));
+    assert.deepEqual(await app.evaluate(`(() => { const results = byId("device-details").querySelector("[data-catalog-results]");
+      return { view: byId("device-list").closest(".split").dataset.view, results: !!results && results.getClientRects().length > 0 }; })()`),
+      { view: "details", results: true });
+    await app.evaluate(`deviceResults.showList(false)`);
+    // 8. The view follows the window: both sides at 1180, the side that holds the focus when it shrinks again.
+    await app.evaluate(`selectTab(byId("updates-tab"), true); byId("update-list").querySelector('[aria-selected="true"]').click()`);
+    await viewport(1180, 756);
+    await until("The wide layout was not applied", () => app.evaluate("!matchMedia('(max-width: 900px)').matches"));
+    const wide = await app.evaluate(snapshot("update"));
+    assert.deepEqual([wide.list, wide.detail, wide.back], [true, true, false]);
+    await app.evaluate(`byId("update-details").focus()`);
+    await viewport(780, 560);
+    await until("The compact layout was not applied", () => app.evaluate("matchMedia('(max-width: 900px)').matches"));
+    assert.equal((await app.evaluate(snapshot("update"))).view, "details");
+    await viewport(1180, 756);
+    await until("The wide layout was not applied", () => app.evaluate("!matchMedia('(max-width: 900px)').matches"));
+    await app.evaluate(`byId("update-list").querySelector('[aria-selected="true"]').focus()`);
+    await viewport(780, 560);
+    await until("The compact layout was not applied", () => app.evaluate("matchMedia('(max-width: 900px)').matches"));
+    assert.equal((await app.evaluate(snapshot("update"))).view, "list");
+    // 9. At 1180 Enter keeps the focus on the row, both sides stay, and Escape changes nothing.
+    await viewport(1180, 756);
+    await until("The wide layout was not applied", () => app.evaluate("!matchMedia('(max-width: 900px)').matches"));
+    await app.evaluate(`byId("update-list").querySelector('[aria-selected="true"]').focus()`);
+    const wideBefore = await app.evaluate(snapshot("update"));
+    await keys.enter();
+    await trustedEscape(app);
+    const wideAfter = await app.evaluate(snapshot("update"));
+    assert.deepEqual([wideAfter.view, wideAfter.list, wideAfter.detail, wideAfter.back, wideAfter.active],
+      [wideBefore.view, true, true, false, wideBefore.active]);
+    assert.equal(wideAfter.activeSelected, "true");
+    // 10. Long values: no sideways overflow in any layout, unknown metadata in words, versions side by side while they fit on one line each
+    // and stacked (each on one line) when the panel is narrower.
+    const longValues = async (width, height) => {
+      await viewport(width, height);
+      await until("The layout did not change", () => app.evaluate(`innerWidth === ${width}`));
+      return app.evaluate(`(() => {
+        const details = byId("update-details");
+        const installed = details.querySelector(".version-installed").getBoundingClientRect();
+        const available = details.querySelector(".version-available").getBoundingClientRect();
+        const line = node => parseFloat(getComputedStyle(node).lineHeight) || parseFloat(getComputedStyle(node).fontSize) * 1.3;
+        const range = document.createRange();
+        range.selectNodeContents(details.querySelector(".version-available"));
+        return { overflow: details.scrollWidth - details.clientWidth, facts: [...details.querySelectorAll(".update-facts dd")].map(node => node.textContent),
+          sideBySide: Math.abs(installed.top - available.top) < 2, stacked: available.top >= installed.bottom - 0.5,
+          oneLine: [".version-installed", ".version-available"].every(selector =>
+            details.querySelector(selector).getBoundingClientRect().height < 1.6 * line(details.querySelector(selector))),
+          texts: [details.querySelector(".version-installed").textContent.replaceAll("\u200b", ""), details.querySelector(".version-available").textContent],
+          textWidth: Math.round(range.getBoundingClientRect().width), panel: details.clientWidth };
+      })()`);
+    };
+    await viewport(780, 560);
+    await app.evaluate(`selectTab(byId("updates-tab"), true); displayUpdateResults("cd-long"); updateResults.showDetails();
+      byId("update-technical-toggle").click()`);
+    const unknown = ["Неизвестно", "Неизвестно", "Неизвестно"];
+    const compact = await longValues(780, 560);
+    assert.deepEqual([compact.overflow <= 0, compact.facts, compact.sideBySide, compact.oneLine], [true, unknown, true, true], JSON.stringify(compact));
+    const roomy = await longValues(1180, 756);
+    assert.deepEqual([roomy.overflow <= 0, roomy.facts, roomy.sideBySide, roomy.oneLine], [true, unknown, true, true], JSON.stringify(roomy));
+    const tight = await longValues(1000, 640);
+    assert.deepEqual([tight.overflow <= 0, tight.facts, tight.stacked, tight.oneLine], [true, unknown, true, true], JSON.stringify(tight));
+    assert.deepEqual(tight.texts, ["30.0.101.1191", "31.0.101.5592"]);
+    // The device with a 220-character id.
+    for (const [width, height] of [[780, 560], [1180, 756]]) {
+      await viewport(width, height);
+      await until("The layout did not change", () => app.evaluate(`innerWidth === ${width}`));
+      await app.evaluate(`selectTab(byId("devices-tab"), true); deviceResults.showList(false);
+        [...byId("device-list").children].find(row => row.textContent.includes("Compact long id")).click();
+        for (const summary of byId("device-details").querySelectorAll(".device-identifiers > summary")) summary.click()`);
+      assert.equal(await app.evaluate(`byId("device-details").scrollWidth <= byId("device-details").clientWidth`), true, `The long id overflows at ${width} px`);
+    }
+    await app.evaluate("deviceResults.showList(false); updateResults.showList(false)");
+    // 11. Nothing but the two fixtures' commands ran, and nothing was written to the queue.
+    const calls = await app.evaluate("window.compactTest.calls");
+    assert.deepEqual([...new Set(calls)].filter(name => !["set_update_rule", "search_catalog", "list_update_rules"].includes(name)), []);
+    assert.deepEqual(await app.evaluate("window.compactTest.writes"), [], "The compact view wrote the queue");
+    await testAccessibility(app);
+  } finally {
+    await app.evaluate(`busy = false; window.compactTest.cleanup(); delete window.compactTest`);
+    await defaultViewport(app);
   }
 }
 async function testWebview() {
@@ -2801,37 +3403,99 @@ async function testWebview() {
     backupFilter.value = "";
     filterBackupLibrary();
   })()`, true);
-  const bounds = `
-    document.documentElement.scrollWidth <= innerWidth &&
-    [...document.querySelectorAll(".page-header button, .nav-item, #update-actions .primary, #device-tools .button:not([hidden])")].every(button => {
-      const bounds = button.getBoundingClientRect();
-      return bounds.right <= innerWidth && bounds.bottom <= innerHeight;
-    })`;
+  // Each section's key element in the details view (null: the section has no list/details split) and the controller of its split.
+  const sectionViews = {
+    updates: { results: "updateResults", key: "#update-actions .primary", prefix: "update", toolbar: "#update-filter" },
+    devices: { results: "deviceResults", key: "#device-tools .button:not([hidden])", prefix: "device", toolbar: "#filter" },
+    packages: { results: "packageResults", key: "#package-details", prefix: "package" },
+    queue: {},
+    backups: { results: "backupResults", key: "#backup-details", prefix: "backup" }
+  };
+  // Problems of the current screen in one view: "wide" (both sides), or below 900 px "list" or "details". A hidden element no longer
+  // satisfies a bounds check: what the view must show has to be rendered and inside, what it hides must not be rendered.
+  const viewProblems = (section, view) => {
+    const { key, prefix, toolbar } = sectionViews[section];
+    // `each`: every match must be rendered and inside (there may be none); `must`: at least one match, all rendered and inside.
+    const each = ['[role="tabpanel"]:not([hidden]) .page-header button:not([hidden])', ".nav-item"];
+    const must = [];
+    const absent = [];
+    if (prefix) {
+      const [list, back] = [`#${prefix}-list`, `#${prefix}-back`];
+      if (view !== "details") must.push(list);
+      if (view !== "details" && toolbar) must.push(toolbar);
+      if (view !== "list") must.push(key);
+      if (view === "wide") absent.push(back);
+      if (view === "list") absent.push(back, key);
+      if (view === "details") {
+        must.push(back);
+        absent.push(list, ...(toolbar ? [toolbar] : []));
+      }
+    }
+    return `(() => {
+      ${visibleInsideSource}
+      const outside = selector => [...document.querySelectorAll(selector)].filter(node => !visibleInside(node)).map(node => node.id || node.textContent.trim().slice(0, 30));
+      return { reflow: document.documentElement.scrollWidth <= innerWidth,
+        outside: ${JSON.stringify(each)}.flatMap(outside),
+        missing: ${JSON.stringify(must)}.flatMap(selector => document.querySelector(selector) ? outside(selector) : [selector + " (missing)"]),
+        shownButHidden: ${JSON.stringify(absent)}.filter(selector => rendered(document.querySelector(selector))) };
+    })()`;
+  };
   try {
-    for (const [width, height] of [[1180, 756], [780, 576]]) {
+    for (const [width, height] of [[1180, 756], [780, 560]]) {
       await first.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
       for (const [variant, appearanceChoice] of appearanceVariants) {
         await first.evaluate(`setAppearance(${JSON.stringify(appearanceChoice)})`);
         for (const section of ["updates", "devices", "packages", "queue", "backups"]) {
           await first.evaluate(`selectTab(byId("${section}-tab"), true)`);
-          assert.equal(await first.evaluate(bounds), true, `Overflow in ${section} at ${width}px in ${variant}`);
+          const { results } = sectionViews[section];
+          for (const view of width > 900 || !results ? ["wide"] : ["list", "details"]) {
+            if (view === "details") await first.evaluate(`${results}.showDetails()`);
+            assert.deepEqual(await first.evaluate(viewProblems(section, view)), { reflow: true, outside: [], missing: [], shownButHidden: [] },
+              `${section} (${view} view) breaks at ${width} px in ${variant}`);
+            if (variant === "light") await axAudit(first, `${section} (${view} view) at ${width} px`);
 //DEBUGWIDE
-          if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
-            const { data } = await first.command("Page.captureScreenshot", { format: "png" });
-            await writeFile(join(work, `${section}-${variant}-${width}.png`), data, "base64");
-            if (section === "packages") {
-              // The long report, scrolled to its plan step and to its last step (the install action and the lines around it).
-              for (const [name, index] of [["plan", 1], ["install", -1]]) {
-                await first.evaluate(`[...byId("package-details").querySelectorAll(".step")].at(${index}).scrollIntoView({ block: "start" })`);
-                const shot = await first.command("Page.captureScreenshot", { format: "png" });
-                await writeFile(join(work, `packages-${name}-${variant}-${width}.png`), shot.data, "base64");
+            if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
+              const { data } = await first.command("Page.captureScreenshot", { format: "png" });
+              await writeFile(join(work, `${section}-${variant}-${width}${view === "details" ? "-details" : ""}.png`), data, "base64");
+              if (section === "packages" && view !== "list") {
+                // The long report, scrolled to its plan step and to its last step (the install action and the lines around it).
+                for (const [name, index] of [["plan", 1], ["install", -1]]) {
+                  await first.evaluate(`[...byId("package-details").querySelectorAll(".step")].at(${index}).scrollIntoView({ block: "start" })`);
+                  const shot = await first.command("Page.captureScreenshot", { format: "png" });
+                  await writeFile(join(work, `packages-${name}-${variant}-${width}.png`), shot.data, "base64");
+                }
+                await first.evaluate('byId("package-details").scrollTop = 0');
               }
-              await first.evaluate('byId("package-details").scrollTop = 0');
             }
           }
+          if (results) await first.evaluate(`${results}.showList(false)`);
         }
       }
     }
+    // The window sizes a 1080p screen offers at 125, 150 and 200 % scaling (logical work areas, the window clamps to them) and the minimum at
+    // 200 %. Windows scaling changes the logical size and the sharpness, not the CSS layout (measured with deviceScaleFactor 1 to 2).
+    // shortcut: scaling is checked as the work-area viewports and deviceScaleFactor, not with Windows display scaling; set 150 % once by hand before a release if the window code changes.
+    await first.evaluate('setAppearance({ theme: "light", transparency: 45 })');
+    for (const [width, height, scale] of [[1180, 756, 1.25], [1280, 672, 1.5], [960, 492, 2], [780, 560, 2]]) {
+      await first.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: scale, mobile: false });
+      await first.evaluate('selectTab(byId("updates-tab"), true)');
+      if (width <= 900) await first.evaluate("updateResults.showDetails()");
+      const { h, ...scaled } = await first.evaluate(`(() => {
+        ${visibleInsideSource}
+        return { reflow: document.documentElement.scrollWidth <= innerWidth,
+          outside: [...document.querySelectorAll('[role="tabpanel"]:not([hidden]) .page-header button:not([hidden]), .nav-item, #update-actions .primary')]
+            .filter(node => !visibleInside(node)).map(node => node.id || node.textContent.trim()),
+          primary: rendered(document.querySelector("#update-actions .primary")), details: byId("update-details").clientHeight >= 120, h: byId("update-details").clientHeight };
+      })()`);
+      if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
+        const { data } = await first.command("Page.captureScreenshot", { format: "png" });
+        await writeFile(join(work, `scaled-${width}x${height}@${scale}.png`), data, "base64");
+      }
+      assert.deepEqual(scaled, { reflow: true, outside: [], primary: true, details: true }, `Scaled window ${width}x${height} at ${scale}: the details are ${h} px high`);
+      if (width <= 900) await first.evaluate("updateResults.showList(false)");
+    }
+    await defaultViewport(first);
+    await testStateShots(first);
   } finally {
     await first.evaluate(`(() => {
       const saved = window.shotFixtures;
@@ -2852,6 +3516,8 @@ async function testWebview() {
   await first.command("Emulation.setDeviceMetricsOverride", { width: 520, height: 384, deviceScaleFactor: 1, mobile: false });
   await first.command("Emulation.setEmulatedMedia", { features: [{ name: "forced-colors", value: "active" }] });
   const narrow = await first.evaluate(`(() => {
+    // Below 900 px the action lives in the details view.
+    updateResults.showDetails();
     const activeTab = byId("updates-tab");
     const action = byId("update-actions").querySelector("button.primary");
     return {
@@ -2863,6 +3529,7 @@ async function testWebview() {
     };
   })()`);
   assert.deepEqual(narrow, { reflow: true, contrast: true, hasAction: true, segmented: true });
+  await first.evaluate("updateResults.showList(false)");
   const forcedPopover = await first.evaluate(`(() => {
     const popover = byId("appearance");
     popover.showPopover();
@@ -2878,8 +3545,65 @@ async function testWebview() {
     }
   })()`);
   assert.deepEqual(forcedPopover, { fits: true, thumbOutline: "solid", thumbBorder: true, popoverBorder: true });
+  // Forced colours in both palettes (the browser picks Windows' dark or light contrast colours from prefers-color-scheme) at the minimum
+  // size, in the list view and in the details view: buttons keep a visible border, selection and focus use Highlight, disabled buttons
+  // GrayText at full opacity, and «Назад» is there in the details view.
+  // shortcut: Windows contrast themes are emulated (CDP forced-colors with light and dark palettes), not a real Windows theme; look at one by eye before a release that changes colours.
+  await first.command("Emulation.setDeviceMetricsOverride", { width: 780, height: 560, deviceScaleFactor: 1, mobile: false });
+  for (const scheme of ["dark", "light"]) {
+    await first.command("Emulation.setEmulatedMedia", { features: [{ name: "forced-colors", value: "active" }, { name: "prefers-color-scheme", value: scheme }] });
+    await first.evaluate('selectTab(byId("updates-tab"), true)');
+    for (const view of ["list", "details"]) {
+      await first.evaluate(view === "details" ? "updateResults.showDetails()" : "updateResults.showList(false)");
+      // Keyboard modality, so that a script focus shows the focus ring.
+      await first.command("Input.dispatchKeyEvent", { type: "keyDown", key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 });
+      await first.command("Input.dispatchKeyEvent", { type: "keyUp", key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 });
+      const forced = await first.evaluate(`(() => {
+        const system = (name, property = "color") => {
+          const probe = document.createElement("span");
+          probe.style[property] = name;
+          document.body.append(probe);
+          const value = getComputedStyle(probe)[property];
+          probe.remove();
+          return value;
+        };
+        const row = byId("update-list").querySelector('.row[aria-selected="true"]');
+        const disabled = document.createElement("button");
+        disabled.className = "button";
+        disabled.disabled = true;
+        disabled.textContent = "Недоступно";
+        byId("updates").append(disabled);
+        const disabledStyle = getComputedStyle(disabled);
+        const disabledOut = [disabledStyle.color === system("GrayText"), disabledStyle.opacity === "1"];
+        disabled.remove();
+        const buttons = [...byId("updates").querySelectorAll(".button")].filter(button => button.getClientRects().length && !button.disabled);
+        let focusRing = null;
+        if (row && row.getClientRects().length) {
+          row.focus();
+          const style = getComputedStyle(row);
+          focusRing = [row.matches(":focus-visible"), style.outlineStyle, style.outlineColor === system("Highlight")];
+          row.blur();
+        }
+        const rowOut = row && row.getClientRects().length ? [getComputedStyle(row).borderTopColor === system("Highlight"),
+          getComputedStyle(row, "::before").backgroundColor === system("Highlight")] : null;
+        return {
+          forced: matchMedia("(forced-colors: active)").matches,
+          bordered: buttons.filter(button => { const style = getComputedStyle(button);
+            return style.borderTopStyle !== "solid" || style.borderTopColor === "rgba(0, 0, 0, 0)"; }).map(button => button.id || button.textContent),
+          selection: rowOut, focusRing, disabled: disabledOut, back: !!byId("update-back").getClientRects().length };
+      })()`);
+      assert.deepEqual(forced, { forced: true, bordered: [], selection: view === "list" ? [true, true] : null,
+        focusRing: view === "list" ? [true, "solid", true] : null, disabled: [true, true], back: view === "details" },
+        `Forced colours (${scheme}, ${view} view): ${JSON.stringify(forced)}`);
+      if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
+        const { data } = await first.command("Page.captureScreenshot", { format: "png" });
+        await writeFile(join(work, `forced-${scheme}-780-${view}.png`), data, "base64");
+      }
+    }
+  }
+  await first.evaluate("updateResults.showList(false)");
   await first.command("Emulation.setEmulatedMedia", { features: [] });
-  await first.command("Emulation.clearDeviceMetricsOverride", {});
+  await defaultViewport(first);
   if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") console.log(work);
   await first.evaluate(`setTimeout(async () => {
     const core = window.__TAURI__.core;
@@ -3054,6 +3778,7 @@ async function testWebview() {
   await testQueueIntakeAndPackageSelection(first);
   await testUpdatesWorkspace(first);
   await testSections(first);
+  await testCompactDetails(first);
   await first.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: false });
   try {
     await first.evaluate(`(() => {
@@ -3149,7 +3874,7 @@ async function testWebview() {
     })`), { action: "Проверить Windows Update", focus: "queue-next", status: "Поиск отменён.", cancelHidden: true });
   } finally {
     await first.evaluate("window.finishBlockerTest?.()");
-    await first.command("Emulation.clearDeviceMetricsOverride", {});
+    await defaultViewport(first);
   }
   const packageDetails = await first.evaluate(`(() => {
     const device = devices.find(item => item.isPresent && item.driverInfPath && item.driverVersion);

@@ -380,9 +380,29 @@ function appendMatches(parent, matches, emptyMessage = "Совпадений с 
   }
 }
 
+// The compact layout (styles.css, same query) shows one side of a list/detail split at a time: split.dataset.view is "list" or "details".
+// shortcut: in the compact view a finished package check shows the INF list; its report opens with Enter or a click, so open it automatically after a queue-driven check if users miss it.
+const compactView = matchMedia("(max-width: 900px)");
+
+// Focuses target; in the compact layout first shows the side of its split that holds it, so focus never lands on a hidden element.
+function focusAt(target, options) {
+  const split = target.closest(".split") ?? target.closest('[role="tabpanel"]')?.querySelector(".split");
+  if (split) split.dataset.view = target.closest(".detail-card") ? "details" : "list";
+  target.focus(options);
+}
+
 function resultList(prefix, describe, show, cacheRows = false) {
   const list = byId(prefix + "-list");
   const empty = byId(prefix + "-empty");
+  const split = list.closest(".split");
+  const back = element("button", "button secondary back-to-list", "Назад");
+  back.id = prefix + "-back";
+  back.type = "button";
+  back.dataset.icon = "\uE72B";
+  back.setAttribute("aria-label", "Назад к списку");
+  back.title = "Назад к списку (Esc)";
+  back.setAttribute("aria-keyshortcuts", "Escape");
+  split.querySelector(".detail-card").prepend(back);
   let rows = [];
   let buttons = [];
   let selected = -1;
@@ -414,9 +434,23 @@ function resultList(prefix, describe, show, cacheRows = false) {
     }
   }
 
+  function showDetails() {
+    split.dataset.view = "details";
+    if (compactView.matches) back.focus();
+  }
+
+  function showList(focusRow = true) {
+    split.dataset.view = "list";
+    if (focusRow && compactView.matches) buttons[selected]?.focus({ preventScroll: true });
+  }
+
+  back.addEventListener("click", () => showList());
+  // A click or Enter opens the details in the compact layout; the check box of a batch row only toggles. Arrow keys never open.
   list.addEventListener("click", event => {
     const index = buttons.indexOf(event.target.closest(".row"));
-    if (index >= 0) choose(index);
+    if (index < 0) return;
+    choose(index);
+    if (compactView.matches && !event.target.closest(".row-check")) showDetails();
   });
   list.addEventListener("keydown", event => {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || !rows.length) return;
@@ -428,8 +462,13 @@ function resultList(prefix, describe, show, cacheRows = false) {
   });
 
   return {
+    showDetails,
+    showList,
     set(items, message, selection = items.indexOf(rows[selected]), all = items) {
       const hadFocus = list.contains(document.activeElement);
+      // The empty text and the search field are in the list view; focus that was in the details moves there too.
+      const leavesDetails = !items.length && compactView.matches && split.querySelector(".detail-card").contains(document.activeElement);
+      if (!items.length) split.dataset.view = "list";
       mark(buttons[selected], false);
       selected = -1;
       if (!cacheRows || source !== all) {
@@ -483,7 +522,7 @@ function resultList(prefix, describe, show, cacheRows = false) {
       empty.hidden = items.length > 0;
       empty.textContent = message;
       choose(Math.max(0, Math.min(selection, items.length - 1)), hadFocus);
-      if (hadFocus && !items.length) {
+      if ((hadFocus || leavesDetails) && !items.length) {
         // A card-local lookup is not enough: the search field now sits in the toolbar of the same panel, and a hidden section can hold an enabled one.
         const filter = [...list.closest('[role="tabpanel"]').querySelectorAll('input[type="search"]:enabled')]
           .find(input => !input.closest("[hidden]"));
@@ -778,7 +817,7 @@ function askDeleteBackup(backup, opener) {
 
 function focusBackupList() {
   const list = byId("backup-list");
-  (list.hidden ? backupFilter : list.querySelector('[aria-selected="true"]') ?? backupFilter).focus();
+  focusAt(list.hidden ? backupFilter : list.querySelector('[aria-selected="true"]') ?? backupFilter);
 }
 
 // Device panels that already show their saved copies read them again, so a deleted copy does not stay offered there.
@@ -1437,7 +1476,9 @@ function appendUpdateRuleActions(parent, candidate, hidden = false) {
     button.dataset.updateAction = "";
     button.disabled = busy;
     actions.append(button);
-    button.addEventListener("click", () => operation(async () => {
+    button.addEventListener("click", async () => {
+      let done = false;
+      await operation(async () => {
       if (action) {
         const saved = await invoke("set_update_rule", { key: candidate.key, action });
         updateRules.set(saved.key, saved);
@@ -1450,9 +1491,12 @@ function appendUpdateRuleActions(parent, candidate, hidden = false) {
       renderQueue();
       setStatus("update-status", action === "hide" ? "Обновление скрыто."
         : action === "snooze" ? "Обновление отложено на неделю." : "Правило удалено.", "ok");
-      byId("show-hidden-updates").focus();
+      done = true;
     }, error => setStatus("update-status",
-      parts(" ", "Не удалось изменить правило обновления.", errorDetails(error)), "error")));
+      parts(" ", "Не удалось изменить правило обновления.", errorDetails(error)), "error"));
+      // After the operation: the button is disabled while it runs, and a disabled button takes no focus.
+      if (done) focusAt(byId("show-hidden-updates"));
+    });
   }
   return actions;
 }
@@ -1857,7 +1901,7 @@ function toggleBatchCandidate(candidate) {
     if (targets.length !== 1 || candidate.packages?.length !== 1 || updateRules.has(candidate.key)) {
       setStatus("queue-batch-status", "Выберите устройство и файл пакета на панели справа.");
       const choice = [byId("queue-target"), byId("update-package")].find(select => select?.value === "") ?? byId("queue-batch-pair");
-      choice.focus();
+      focusAt(choice);
       return;
     }
     const item = queueUpdateItem(candidate, 0, targets[0]);
@@ -2288,7 +2332,7 @@ function restoreRecoveryLocation(goBack) {
     for (const [pane, scrollTop] of origin.tabScroll) pane.scrollTop = scrollTop;
     const trigger = origin.trigger?.isConnected ? origin.trigger
       : queueRows.get(origin.queueItem)?.querySelector("[data-queue-recovery]");
-    (trigger && !trigger.disabled ? trigger : origin.tab).focus({ preventScroll: true });
+    focusAt(trigger && !trigger.disabled ? trigger : origin.tab, { preventScroll: true });
     window.scrollTo(0, origin.windowScroll);
   }
 }
@@ -3751,17 +3795,19 @@ byId("manage-catalog").addEventListener("click", () => {
   selectTab(byId("devices-tab"));
   const catalog = byId("open-catalog");
   if (!catalog.hidden) {
+    // The catalog results are drawn in the device details, so show them in the compact layout.
+    deviceResults.showDetails();
     catalog.click();
     return;
   }
-  deviceFilter.focus();
+  focusAt(deviceFilter);
   setStatus("inventory-status", "Выберите устройство с ИД оборудования и снова нажмите «Каталог Microsoft». Для другого ПК откройте «Пакеты» → «Поиск по профилю устройства».", "warning");
 });
 byId("open-device-updates").addEventListener("click", openDeviceUpdates);
 byId("clear-update-device").addEventListener("click", () => {
   updateDevice = null;
   displayUpdateResults();
-  updateFilter.focus();
+  focusAt(updateFilter);
 });
 deviceFilter.addEventListener("input", filterDevices);
 deviceState.addEventListener("change", filterDevices);
@@ -3821,7 +3867,7 @@ byId("reset-update-filters").addEventListener("click", () => {
   updateFilter.value = "";
   updateProvider.value = "";
   displayUpdateResults();
-  updateFilter.focus();
+  focusAt(updateFilter);
 });
 // Registered after updateResults, so the clicked row is already the selected one (shownUpdate).
 byId("update-list").addEventListener("click", event => {
@@ -3839,7 +3885,7 @@ byId("start-queue-batch").addEventListener("click", () => {
   queueBatch = { results: windowsCandidates, devices: devicesById, pairs: new Map(), choices: new WeakMap() };
   setStatus("queue-batch-status", "");
   displayUpdateResults();
-  (byId("update-list").querySelector('[aria-selected="true"]') ?? updateFilter).focus();
+  focusAt(byId("update-list").querySelector('[aria-selected="true"]') ?? updateFilter);
 });
 byId("cancel-queue-batch").addEventListener("click", () => {
   clearQueueBatch();
@@ -3904,6 +3950,14 @@ byId("package-form").addEventListener("submit", event => {
   inspectPackage(url.href);
 });
 
+// Entering the compact layout keeps the side that holds the focus; leaving it needs nothing, the CSS ignores data-view then.
+compactView.addEventListener("change", event => {
+  if (!event.matches) return;
+  for (const split of document.querySelectorAll(".split")) {
+    split.dataset.view = split.querySelector(".detail-card").contains(document.activeElement) ? "details" : "list";
+  }
+});
+
 document.addEventListener("keydown", event => {
   if (event.defaultPrevented || event.isComposing || event.getModifierState("AltGraph")) return;
   const key = event.key.toLowerCase();
@@ -3921,7 +3975,7 @@ document.addEventListener("keydown", event => {
       field = deviceFilter;
     }
     if (!field.disabled) {
-      field.focus();
+      focusAt(field);
       field.select();
     } else if (tab.id === "updates-tab" && !byId("search-updates").disabled) {
       byId("search-updates").focus();
@@ -3930,12 +3984,19 @@ document.addEventListener("keydown", event => {
     event.preventDefault();
     saveReport();
   } else if (key === "escape" && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && !busy &&
-    !document.querySelector("dialog[open], :popover-open") && !event.target.closest?.("input, select, textarea") &&
-    !byId("return-from-recovery").hidden) {
-    // The only Escape layer of the shell: dialogs, popovers and search fields handle Escape themselves, and during a
-    // long operation Escape reads as "cancel", so it must not silently leave the page.
-    event.preventDefault();
-    restoreRecoveryLocation(true);
+    !document.querySelector("dialog[open], :popover-open") && !event.target.closest?.("input, select, textarea")) {
+    // The Escape layers of the shell: dialogs, popovers and search fields handle Escape themselves, and during a
+    // long operation Escape reads as "cancel", so it must not silently leave the page. First the compact details view
+    // (its «Назад» button is rendered only then), then the recovery history.
+    const back = [...document.querySelectorAll('[role="tabpanel"]:not([hidden]) .split[data-view="details"] .back-to-list')]
+      .find(button => button.getClientRects().length);
+    if (back) {
+      event.preventDefault();
+      back.click();
+    } else if (!byId("return-from-recovery").hidden) {
+      event.preventDefault();
+      restoreRecoveryLocation(true);
+    }
   }
 });
 

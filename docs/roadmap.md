@@ -139,6 +139,11 @@ that each keep `tests/queue-webview.mjs` green (update its selectors with the la
    «Назад»), 100–200 % scaling, 4.5:1 text and 3:1 control contrast in all three themes (both transparency limits), 2 px focus outline,
    Windows contrast themes, reduced motion. Verify with screenshots from the WebView test harness on fixtures (stale results, ambiguous
    matches, verification failure, no backup, restart prompt, interrupted queue); never with a real driver change.
+   **Done 2026-12-12 (slice 5, not released).** Below 900 px all four list/detail pairs show the list or the details (`«Назад»`, Enter, Escape);
+   the window clamps to the work area (`prevent_overflow`, minimum shrinks, re-clamped on a scale change); the two versions stack in a narrow
+   panel; disabled buttons keep full opacity in forced colours; the UI test gained the harness viewport, `visibleInside`, the accessibility-tree
+   audit, Tab-ring and motion guards, forced colours in both palettes and the state pictures. Contrast themes are emulated, not a real Windows
+   theme, and 150 % scaling is checked by viewport, not by Windows (each has a `// shortcut:`).
 
 ## Later, only with sandbox proof
 - **DriverStore cleanup**: list old versions of OEM packages not bound to any device and remove them (`pnputil /delete-driver` or

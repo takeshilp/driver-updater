@@ -504,6 +504,15 @@ input[type="search"] { padding-left: 38px; }
 .version-compare strong { display: block; font-size: 18px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .version-compare > div:last-child { text-align: end; }
 .version-available { color: var(--accent); }
+/* The container is #update-details, not the whole .detail-card: style containment would restart the step counters of the package report. */
+#update-details { container-type: inline-size; }
+/* Side by side the two values need about 300 px (measured: "31.0.101.5592" is 113 px at 18 px semibold, plus the arrow, gaps and 16 px
+   padding); stack them at 320 px and below, with a margin for a wider fallback font, before they wrap. */
+@container (max-width: 320px) {
+  .version-compare { grid-template-columns: minmax(0, 1fr); }
+  .version-compare > div:last-child { text-align: start; }
+  .version-arrow { rotate: 90deg; justify-self: start; }
+}
 .version-arrow { color: var(--muted); font: 16px "Segoe Fluent Icons", "Segoe MDL2 Assets"; }
 .update-facts .field, .facts .field { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 42px; margin: 0; border-bottom: 1px solid var(--line); }
 .update-facts .field dd, .facts .field dd { text-align: end; min-width: 0; }
@@ -711,16 +720,31 @@ input[type="search"] { padding-left: 38px; }
   .update-actions .button { min-height: 34px; padding: 4px 8px; }
   .update-actions .button[data-icon]::before { margin-inline-end: 4px; }
 }
+/* shortcut: below 520 px of height (a 1080p screen at 200 % scaling offers 492; the window minimum shrinks to the screen) the meta line under the page title is hidden so the details panel keeps room; show it again if such short windows turn out to matter. */
+@media (max-height: 520px) {
+  .page-meta { display: none; }
+}
 @media (max-width: 650px) {
   body { height: auto; min-height: 100dvh; }
   .sidebar { position: sticky; top: 0; height: 100dvh; align-self: start; }
   .window-bar { position: sticky; top: 0; z-index: 1; background: var(--bg-opaque); }
   .app { height: auto; }
-  .split, #updates .split { grid-template-columns: minmax(0, 1fr); }
   .list-card { min-height: 250px; }
-  .detail-card { min-height: 160px; }
   .result-list { max-height: 42dvh; }
   .footer { flex-wrap: wrap; }
+}
+/* Compact layout: one side of each list/detail split at a time. app.js sets data-view="details" on the split (same 900 px as
+   compactView there); a split with no data-view shows its list. The wide layout ignores the attribute. */
+.button.back-to-list { display: none; }
+@media (max-width: 900px) {
+  .split, #updates .split { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .split:not([data-view="details"]) > .detail-card { display: none; }
+  .split[data-view="details"] > .list-card, :has(> .split[data-view="details"]) > .toolbar:has(input[type="search"]) { display: none; }
+  .split[data-view="details"] .button.back-to-list { display: inline-flex; align-self: flex-start; }
+  /* Batch mode: the list view keeps the panel's batch tools (count, «Просмотреть набор», «Отменить выбор») under the list. */
+  .split:not([data-view="details"]):has(#queue-batch-tools:not([hidden])) { grid-template-rows: minmax(0, 1fr) auto; }
+  .split:not([data-view="details"]) > .detail-card:has(#queue-batch-tools:not([hidden])) { display: flex; }
+  .split:not([data-view="details"]) > .detail-card:has(#queue-batch-tools:not([hidden])) > :not(#queue-batch-tools) { display: none; }
 }
 @media (forced-colors: active) {
   .queue-list > li[aria-current="step"], .queue-next-context { border-inline-start-color: Highlight; }
@@ -729,4 +753,6 @@ input[type="search"] { padding-left: 38px; }
   .segmented, .segmented .button[aria-pressed="true"] { border-color: Highlight; }
   .theme-option:has(:checked) .theme-thumb { outline-color: Highlight; border-color: Highlight; }
   :focus-visible { outline-color: Highlight; }
+  /* The browser already paints a disabled button GrayText; the 45 % opacity would fade it further. */
+  button:is(:disabled, [aria-disabled="true"]) { opacity: 1; }
 }

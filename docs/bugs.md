@@ -130,15 +130,34 @@ Verified ones only: symptom -> cause -> fix -> how it was verified. Codex-era fi
   `contain: style|strict|content`, and expects 1, 2, 3, 4; with the bug put back it reported `1, 2, restarted, restarted`. Note: Chromium's
   `getComputedStyle(h3, "::before").content` returns `counter(step)`, not the number, so the test cannot read the numbers directly.
 
-## The UI test timed out at random places: an overlay hook crashed WebView2 (2026-12-12, worked around in the test)
-- Symptom: about 1 run in 6 failed with "WebView Runtime.evaluate timed out", even on trivial synchronous expressions, at different steps
-  (often ~2.5 s after the first window of the two-window test was killed). Reruns passed.
+## The UI test timed out at random places: an overlay hook crashed WebView2 (2026-12-12, machine issue, not fixed)
+- Symptom: some runs failed with "WebView Runtime.evaluate timed out", even on trivial synchronous expressions, at different steps (often
+  ~2.5 s after the first window of the two-window test was killed). Reruns passed. Failures come in bursts: 8 of 46 runs on one tree, then 0 of
+  55 on the next, with no code link.
 - Cause: RivaTuner Statistics Server 7.3.5 (shipped with MSI Afterburner, running on the dev machine) injects `RTSSHooks64.dll` into
-  `msedgewebview2.exe`; its DXGI hook read an unloaded `dxgi.dll` and crashed the WebView2 browser process (0xc0000005). The CDP socket closed
-  and the test kept sending into it until its 10 s timeout. Every failing run left `webview\EBWebView\Crashpad\watson_metadata` with
-  `ModuleName=RTSSHooks64.dll; ProcessType=browser`; passing runs left none (8 of 8 failures over 46 runs, plus 4 older `.local\queue-webview-*`
-  folders with the same record).
-- Fix: the test starts WebView2 with `--disable-gpu` (30 of 30 runs passed, no crash records; without it 3 of 20 failed again), and a command
-  on a closed socket now fails at once with "WebView2 closed its debugging socket …" instead of a timeout.
-- Open: the app itself has no such flag, so a user running RTSS might see the same WebView2 crash; not checked with a visible window or a normal
-  close. An RTSS profile for `msedgewebview2.exe` with detection level None should avoid it (not tried on this machine).
+  `msedgewebview2.exe`; its DXGI hook reads an unloaded `dxgi.dll` and crashes the WebView2 browser process (0xc0000005). The CDP socket closes.
+  Every failing run left `webview\EBWebView\Crashpad\watson_metadata` with `ModuleName=RTSSHooks64.dll; ProcessType=browser`; passing runs left
+  none (13 minidumps, one signature).
+- What did not help: `--disable-gpu` in `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`. A first series passed 30 of 30, but an alternating A/B run
+  gave 1 of 25 failures with it and 0 of 25 without; the flag was removed again.
+- What the test does now: a command on a closed CDP socket fails at once with "WebView2 closed its debugging socket …" instead of a 10 s timeout.
+  On this machine such a failure is the overlay crash; rerun.
+- Real fix (owner's machine, not tried): an RTSS profile for `msedgewebview2.exe` with detection level None, or close RTSS during test runs.
+- Open: the app itself may hit the same crash for a user running RTSS; not checked with a visible window or a normal close.
+
+## The title bar could start above the screen when the window did not fit (2026-12-12, fixed in the 1.5.0 redesign slice 5, not reproduced)
+- Symptom (derived, not seen on a real screen): at 150 % scaling on a 1920x1080 screen the logical work area is 1280x672 (1366x720 at 100 % on a
+  1366x768 screen), smaller than the 1180x800 window; the window opened with a negative top, so the 38 px custom title bar, the only drag region,
+  was off screen.
+- Cause: tauri-runtime-wry 2.12.5 `center()` computes `(work area - window size) / 2` on the primary monitor; only `prevent_overflow()` shrinks the
+  size to the work area, and the builder did not call it. The fixed 780x560 minimum could also exceed a 200 % work area (960x492).
+- Fix: `main.rs` calls `.prevent_overflow()` and passes `min_window_size(work area, scale)` as the minimum, re-applied on `ScaleFactorChanged`.
+- Verified: unit test `min_window_size_fits_the_work_area` and the Tauri source above. Not reproduced: changing this PC's display scale is off limits,
+  so no window was opened on a small work area.
+
+## Focus after hiding an update went nowhere (2026-12-12, fixed in the 1.5.0 redesign slice 5)
+- Symptom: after «Скрыть» or «Отложить» in the update details the focus was lost (the page body).
+- Cause: the handler called `show-hidden-updates.focus()` inside `operation()`, which disables that button (with the rest) while `busy`; a disabled
+  button takes no focus.
+- Fix: the focus call runs after `await operation(...)`, only when the action succeeded.
+- Verified: `testCompactDetails` step 7 (hide rule from the details view) expects the focus on `#show-hidden-updates`.
