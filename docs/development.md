@@ -57,7 +57,8 @@ dialog): `cargo test --manifest-path src-tauri/Cargo.toml live_catalog -- --igno
    so run it on an unlocked desktop and leave the mouse alone for a minute); on a failure `gh release edit v<previous> --latest`.
 - History: 0.8.1 (2026-12-03) was the last public release until 1.2.4 (2026-12-11); 0.8.2 to 1.2.3 were built locally only. 1.2.5 (2026-12-11)
   is the first release without the .NET bridge. 1.3.0 (2026-12-12): catalog search, cached results, policy notes, save all drivers;
-  TestUpgrade from 0.2.0, 0.7.0, 0.8.1 and 1.2.5 passed.
+  TestUpgrade from 0.2.0, 0.7.0, 0.8.1 and 1.2.5 passed. 1.4.0 (2026-12-12): backup library, devices without a driver first, backups of
+  Include/compatible-id drivers; TestUpgrade from 0.2.0, 0.7.0, 0.8.1 and 1.3.0 passed.
 
 ## CI
 `.github/workflows/windows.yml`: `node --check ui/app.js`, `dev.ps1 Test`, `dev.ps1 Clippy`, custom-protocol build, `node tests/queue-webview.mjs`.

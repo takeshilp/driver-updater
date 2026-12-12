@@ -66,6 +66,8 @@ Released 2026-12-12 with items 1 (without the background refresh), 2, 3 and 1.4.
    shown: only on a click or Enter on the tab, not on arrow keys, and not for a cache younger than about an hour.
 
 ## 1.4.0 — backups
+Released 2026-12-12 with items 1 to 4 (item 1 shipped earlier in 1.3.0).
+
 1. **Back up all third-party drivers** (dev). One action: for each present device on an OEM driver (`oem*.inf`), call the existing unelevated
    `backup_current` once per device (a copy is bound to one instance id, so a shared package is copied once per device it serves; here 5 packages,
    ~3 MB), skipping devices that already have a confirmed copy of the same package, with progress and cancel; skip in-box drivers; report what was
