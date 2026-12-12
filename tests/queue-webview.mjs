@@ -153,7 +153,7 @@ async function attach(exclude, child) {
       clearTimeout(timer);
       socket.removeEventListener("message", receive);
     };
-    const timer = setTimeout(() => { done(); reject(Error(`WebView ${method} timed out`)); }, 10000);
+    const timer = setTimeout(() => { done(); reject(Error(`WebView ${method} timed out: ${String(params?.expression ?? "").trim().slice(0, 160)}`)); }, 10000);
     const receive = event => {
       const response = JSON.parse(event.data);
       if (response.id !== request) return;
