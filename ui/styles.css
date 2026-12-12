@@ -349,6 +349,7 @@ h3 { font-size: 15px; }
 .button.primary { color: var(--primary-label); background: linear-gradient(145deg, var(--primary-start), var(--primary) 78%); border-color: transparent; }
 .button.primary:not(:disabled):hover { background: var(--primary); }
 .catalog-button { align-self: flex-start; min-height: 34px; }
+#device-tools { border-top: 1px solid var(--line); padding-top: 12px; }
 .card { border: 1px solid var(--line); border-radius: 17px; background: var(--surface); min-width: 0; }
 .tile, .icon { font: 18px "Segoe Fluent Icons", "Segoe MDL2 Assets"; }
 .tile {
@@ -369,7 +370,13 @@ h3 { font-size: 15px; }
 #backup-all-result { flex: 0 1 auto; max-block-size: 45%; }
 #backup-all-progress { inline-size: 10rem; accent-color: var(--accent); }
 .recent-change-list { list-style: none; margin: 0; padding: 0; }
-.recent-change-list .detail-item { overflow-wrap: anywhere; }
+.recent-change-list .detail-item { overflow-wrap: anywhere; padding: 10px 12px; margin-bottom: 8px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
+.recent-change-list .status[data-tone]::before { font: 14px "Segoe Fluent Icons", "Segoe MDL2 Assets"; margin-inline-end: 6px; }
+.recent-change-list .status[data-tone="ok"]::before { content: "\E73E" / ""; }
+.recent-change-list .status[data-tone="warning"]::before { content: "\E7BA" / ""; }
+.recent-change-list .status[data-tone="error"]::before { content: "\E711" / ""; }
+.recovery-status:has(> progress[hidden]):has(> .status:empty) { display: none; }
+#backup-details .button { margin-top: 8px; }
 .offline-package-flow summary { width: fit-content; color: var(--muted); font-weight: 600; cursor: pointer; }
 .offline-package-flow ol { margin: 4px 0 0; padding-inline-start: 22px; }
 .offline-set-content { display: grid; gap: 6px; margin-block-start: 6px; }
@@ -498,8 +505,10 @@ input[type="search"] { padding-left: 38px; }
 .version-compare > div:last-child { text-align: end; }
 .version-available { color: var(--accent); }
 .version-arrow { color: var(--muted); font: 16px "Segoe Fluent Icons", "Segoe MDL2 Assets"; }
-.update-facts .field { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 42px; margin: 0; border-bottom: 1px solid var(--line); }
-.update-facts .field dd { text-align: end; }
+.update-facts .field, .facts .field { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 42px; margin: 0; border-bottom: 1px solid var(--line); }
+.update-facts .field dd, .facts .field dd { text-align: end; min-width: 0; }
+.facts .field dt { flex: 0 1 auto; margin: 0; }
+.facts .field { padding-block: 6px; }
 .trailing { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .row-mark, .row-check { color: var(--muted); font: 14px "Segoe Fluent Icons", "Segoe MDL2 Assets"; }
 .row-check { display: grid; place-items: center; inline-size: 24px; block-size: 24px; font-size: 18px; cursor: pointer; }
@@ -507,12 +516,15 @@ input[type="search"] { padding-left: 38px; }
 #updates .split { grid-template-columns: minmax(0, 1fr) min(414px, 47%); gap: 22px; }
 #updates .list-card { background: transparent; border: 0; padding: 0; }
 #updates .detail-card { padding: 24px 24px 20px; border-radius: 16px; }
-#update-list .row { min-height: 72px; padding: 12px 14px; gap: 12px; position: relative; }
+.result-list .row { position: relative; gap: 12px; padding: 12px 14px; }
+#update-list .row { min-height: 72px; }
+/* Dense lists (about 370 devices on a typical PC) get 56 px rows; Обновления keeps the 72 px the spec sets. */
+#device-list .row, #backup-list .row, #package-list .row { min-height: 56px; padding-block: 8px; }
 /* shortcut: one tile tint for every class, not the mockup's per-class colours; add per-class tokens to the three themes and contrastReport if the owner wants them. */
-#update-list .row .tile { width: 36px; height: 36px; flex-basis: 36px; background: var(--hover); color: var(--accent); border-radius: 10px; }
-#update-list .row .body strong { font-size: 15px; font-weight: 600; }
-#update-list .row[aria-selected="true"] { border-color: transparent; }
-#update-list .row[aria-selected="true"]::before {
+.result-list .row .tile { width: 36px; height: 36px; flex-basis: 36px; background: var(--hover); color: var(--accent); border-radius: 10px; }
+.result-list .row .body strong { font-size: 15px; font-weight: 600; }
+.result-list .row[aria-selected="true"] { border-color: transparent; }
+.result-list .row[aria-selected="true"]::before {
   content: "";
   position: absolute;
   inset-inline-start: 0;
@@ -562,7 +574,17 @@ input[type="search"] { padding-left: 38px; }
 .plan-form + .status:not(:empty) { margin-top: 8px; }
 .plan-result:not(:empty) { margin-top: 10px; }
 .plan-result .status:not(:empty) { margin: 6px 0; }
-.plan-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.plan-comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; padding: 14px 16px; margin-bottom: 8px; border: 1px solid var(--line); border-radius: 12px; background: var(--raised); }
+.plan-compare { container-type: inline-size; }
+.plan-comparison > .detail-group { position: relative; margin: 0; min-width: 0; }
+.plan-comparison h3 { overflow-wrap: anywhere; }
+@container (max-width: 320px) {
+  .plan-comparison { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+  .plan-comparison > .detail-group:first-child::after { inset: auto auto -24px 0; transform: rotate(90deg); }
+}
+.plan-comparison > .detail-group:first-child::after { content: "\E72A" / ""; position: absolute; inset-inline-end: -24px; top: 2px; color: var(--muted); font: 16px "Segoe Fluent Icons", "Segoe MDL2 Assets"; }
+.plan-comparison > .detail-group:last-child .field:last-child dd { color: var(--accent); font-weight: 600; }
+.package-sources { display: grid; gap: 10px; padding: 15px 16px; }
 .plan-blockers { margin: 0; padding-left: 19px; }
 .plan-blockers li + li { margin-top: 4px; }
 .package-tools form { flex: 1 1 390px; display: flex; gap: 8px; align-items: center; }
@@ -571,21 +593,77 @@ input[type="search"] { padding-left: 38px; }
 #package-progress { display: grid; gap: 3px; }
 #package-download-progress { inline-size: min(100%, 24rem); accent-color: var(--accent); }
 .queue-card { flex: 1; }
-.queue-list { list-style-position: inside; margin: 0; }
-.queue-next-context { padding: 8px 10px; background: var(--raised); border-radius: 8px; overflow-wrap: anywhere; }
+.queue-list { list-style: none; margin: 0; counter-reset: queue; }
+/* The current step: the next item to prepare, with the accent stripe the row below it repeats. */
+.queue-next-context { padding: 10px 14px; background: var(--raised); border-radius: 10px; border-inline-start: 3px solid var(--accent); overflow-wrap: anywhere; }
+.queue-next-context strong { font-size: 15px; }
 .queue-next-context .label:empty { display: none; }
-.queue-row-heading { display: inline-flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
-.queue-list > li[aria-current="step"] { border-inline-start: 2px solid var(--accent); padding-inline-start: 6px; }
+.queue-row-heading { display: inline-flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.queue-row-heading .tile { width: 32px; height: 32px; font-size: 15px; background: var(--hover); color: var(--accent); border-radius: 9px; }
+.queue-row-heading strong { font-size: 15px; }
+.queue-list > li[aria-current="step"] { border-inline-start: 3px solid var(--accent); padding-inline-start: 12px; }
+.queue-list > li[aria-current="step"]::before { background: var(--accent-soft); color: var(--accent); }
 .recovery-option { margin-bottom: 8px; }
 .recovery-option > .label { margin-bottom: 5px; }
 .recovery-preview { border-inline-start: 2px solid var(--control-line); padding-inline-start: 8px; margin-block: 8px; }
 .recovery-preview > dl { margin-top: 6px; }
-.queue-list > li { padding: 8px; overflow-wrap: anywhere; }
-.queue-list > li + li { border-top: 1px solid var(--line); }
-.queue-list > li > .tools { justify-content: space-between; margin: 3px 0 0 16px; }
-.queue-list > li > dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px; margin: 8px 0 0 16px; }
-.queue-list > li > .status, .queue-list > li > .plan-blockers { margin: 4px 0 0 16px; }
+.queue-list > li {
+  counter-increment: queue;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: 8px 12px;
+  margin-bottom: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--raised);
+  overflow-wrap: anywhere;
+}
+.queue-list > li::before {
+  content: counter(queue) / "";
+  grid-column: 1;
+  grid-row: 1;
+  display: grid;
+  place-items: center;
+  inline-size: 28px;
+  block-size: 28px;
+  border-radius: 50%;
+  background: var(--hover);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.queue-list > li > * { grid-column: 2; margin: 0; }
+.queue-list > li > .tools { justify-content: space-between; }
+.queue-list > li > dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px; }
 .queue-list .button { min-height: 32px; }
+.button.danger { color: var(--error); }
+.segmented { display: inline-flex; padding: 2px; gap: 2px; border: 1px solid var(--control-line); border-radius: 10px; background: var(--raised); }
+.segmented .button { border-color: transparent; background: transparent; min-height: 34px; }
+.segmented .button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+/* Install steps are numbered by CSS only, so the numbers stay out of textContent and the accessible name. */
+#package-details { counter-reset: step; }
+.step { counter-increment: step; }
+.step > h3::before {
+  content: counter(step) / "";
+  display: inline-grid;
+  place-items: center;
+  inline-size: 22px;
+  block-size: 22px;
+  margin-inline-end: 8px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+.consequences { margin: 8px 0; padding-inline-start: 18px; color: var(--muted); font-size: 13px; }
+.consequences li + li { margin-top: 2px; }
+.point-hint { margin: 2px 0 8px; }
+.empty:has(+ .empty-action:not([hidden])) { flex: 0 0 auto; }
+.list-card:has(> .empty-action:not([hidden])) { justify-content: center; }
+.empty-action { align-self: center; }
 .status:empty { display: none; }
 .status[data-tone="ok"] { color: var(--success); }
 .status[data-tone="busy"] { color: var(--accent); }
@@ -645,9 +723,10 @@ input[type="search"] { padding-left: 38px; }
   .footer { flex-wrap: wrap; }
 }
 @media (forced-colors: active) {
-  .queue-list > li[aria-current="step"] { border-inline-start-color: Highlight; }
-  .nav-item[aria-selected="true"], .row[aria-selected="true"], #update-list .row[aria-selected="true"] { border-color: Highlight; }
-  #update-list .row[aria-selected="true"]::before { forced-color-adjust: none; background: Highlight; }
+  .queue-list > li[aria-current="step"], .queue-next-context { border-inline-start-color: Highlight; }
+  .nav-item[aria-selected="true"], .row[aria-selected="true"], .result-list .row[aria-selected="true"] { border-color: Highlight; }
+  .result-list .row[aria-selected="true"]::before { forced-color-adjust: none; background: Highlight; }
+  .segmented, .segmented .button[aria-pressed="true"] { border-color: Highlight; }
   .theme-option:has(:checked) .theme-thumb { outline-color: Highlight; border-color: Highlight; }
   :focus-visible { outline-color: Highlight; }
 }

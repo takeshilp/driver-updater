@@ -1544,6 +1544,17 @@ function contrastReport() {
       for (const layers of [[], ["--sidebar"], ["--surface"], ["--raised"], ["--accent-soft"], ["--overlay"]]) check("--accent", layers, 3);
       // Update rows: the tile tint under the glyph, and the stripe and checkbox on a selected row.
       for (const layers of [["--hover"], ["--surface", "--hover"], ["--accent-soft", "--hover"]]) check("--accent", layers, 3);
+      // Sections (slice 4): destructive buttons on cards and dialogs, status text on cards, the segmented switch, journal rows.
+      for (const layers of [["--surface", "--raised"], ["--overlay", "--raised"]]) check("--error", layers, 4.5);
+      check("--text", ["--overlay", "--raised"], 4.5);
+      check("--warning", ["--surface", "--warning-soft"], 4.5);
+      check("--warning", ["--surface", "--accent-soft", "--warning-soft"], 4.5);
+      for (const fg of ["--success", "--warning"]) check(fg, ["--surface", "--raised"], 4.5);
+      check("--accent", ["--overlay", "--raised"], 3);
+      check("--accent", ["--surface", "--raised", "--accent-soft"], 4.5);
+      check("--text", ["--surface", "--raised", "--hover"], 4.5);
+      check("--muted", ["--surface", "--raised", "--hover"], 4.5);
+      check("--accent", ["--surface", "--raised", "--hover"], 3);
       scope.remove();
     }
   } finally {
@@ -2165,6 +2176,335 @@ async function testUpdatesWorkspace(app) {
     await app.evaluate("window.updatesWs.cleanup()");
   }
 }
+// The other sections in the new shell (1.5.0 slice 4): device rows and panel, install steps, queue, recovery. Display only: no command of
+// section 3 of the plan (the six that change drivers or backups) may be invoked, and none is clicked.
+async function testSections(app) {
+  await until("Sections test needs an idle app", () => app.evaluate("!busy"));
+  await app.command("Emulation.setDeviceMetricsOverride", { width: 1180, height: 800, deviceScaleFactor: 1, mobile: false });
+  await app.evaluate(`(() => {
+    const core = window.__TAURI__.core;
+    const forbidden = ["apply_driver_update", "restore_driver_backup", "rollback_driver_with_windows", "create_driver_backup",
+      "delete_driver_backup", "backup_all_drivers"];
+    const state = window.sectionsTest = { core, calls: [], forbidden,
+      saved: { devices, devicesById, selectedDeviceId, inventory, driverQueue, backupLibrary, recentDriverChanges, lastDriverResult,
+        queuePlans: new Map(queuePlans), deviceFilter: deviceFilter.value, deviceState: deviceState.value,
+        backupFilter: backupFilter.value, journalFilter: byId("recent-change-filter").value,
+        journalAttention: byId("recent-change-attention").checked, result: sessionStorage.getItem(driverResultStorage),
+        resultHidden: byId("driver-result").hidden, tab: tabs.find(tab => tab.getAttribute("aria-selected") === "true") } };
+    window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      state.calls.push(name);
+      if (forbidden.includes(name)) throw Error("Unexpected command in the sections test: " + name);
+      if (state.stubs?.[name]) return state.stubs[name](args);
+      return core.invoke(name, args);
+    } };
+  })()`);
+  try {
+    // 1-2. Device rows and panel.
+    const devicesOut = await app.evaluate(`(() => {
+      const template = devices[0];
+      devices = [
+        { ...template, instanceId: "SEC-NET", name: "Section network", className: "Net", driverVersion: "9.8.7.6", isPresent: true,
+          problemCode: 0, hardwareIds: ["PCI\\\\VEN_SEC&DEV_1"] },
+        { ...template, instanceId: "SEC-BAD", name: "Section missing", className: "Net", driverVersion: "", isPresent: true,
+          problemCode: 28, hardwareIds: [] }
+      ].sort(deviceOrder);
+      devicesById = new Map(devices.map(device => [device.instanceId.toUpperCase(), device]));
+      deviceFilter.value = "";
+      deviceState.value = "all";
+      selectTab(byId("devices-tab"), true);
+      filterDevices();
+      const out = {};
+      out.rows = [...byId("device-list").children].map(row => ({ title: row.querySelector("strong").textContent,
+        label: row.querySelector(".label").textContent, trailing: row.querySelector(".trailing")?.textContent ?? null,
+        badge: row.querySelector(".badge")?.textContent ?? null, height: row.getBoundingClientRect().height }));
+      const details = byId("device-details");
+      const tools = byId("device-tools");
+      const panel = () => ({ first: details.firstElementChild.className, title: details.querySelector(".detail-hero h3").textContent,
+        label: details.querySelector(".detail-hero .label").textContent,
+        status: details.querySelector(".detail-hero .status")?.textContent ?? null,
+        tone: details.querySelector(".detail-hero .status")?.dataset.tone ?? null,
+        firstGroup: details.querySelector(".detail-group").firstElementChild.textContent,
+        groupClasses: [...details.querySelectorAll(".detail-group")].slice(0, 2).map(group => group.className),
+        tile: details.querySelector(".detail-hero .tile").getAttribute("aria-hidden"),
+        toolsNext: tools.previousElementSibling === details });
+      byId("device-list").children[0].click();
+      out.missing = panel();
+      byId("device-list").children[1].click();
+      out.connected = panel();
+      out.tools = { hidden: tools.hidden, below: tools.getBoundingClientRect().top >= details.getBoundingClientRect().bottom - 1,
+        buttons: [...tools.querySelectorAll(".button:not([hidden])")].map(button => button.textContent) };
+      return out;
+    })()`);
+    assert.deepEqual(devicesOut.rows.map(({ height, ...row }) => row), [
+      { title: "Section missing", label: "Сетевой драйвер", trailing: null, badge: "Драйвер отсутствует" },
+      { title: "Section network", label: "Сетевой драйвер", trailing: "9.8.7.6", badge: null }]);
+    for (const row of devicesOut.rows) assert(row.height >= 55.5, `A device row is ${row.height} px high`);
+    assert.deepEqual(devicesOut.missing, { first: "detail-hero", title: "Section missing", label: "Сетевой драйвер",
+      status: "Драйвер отсутствует", tone: "warning", firstGroup: "Драйвер", groupClasses: ["detail-group facts", "detail-group facts"],
+      tile: "true", toolsNext: true });
+    assert.deepEqual({ ...devicesOut.connected, groupClasses: undefined }, { first: "detail-hero", title: "Section network",
+      label: "Сетевой драйвер", status: null, tone: null, firstGroup: "Драйвер", groupClasses: undefined, tile: "true", toolsNext: true });
+    assert.deepEqual(devicesOut.tools, { hidden: false, below: true, buttons: ["Найти в каталоге Microsoft"] });
+    // 3. A failed first scan offers a retry; a successful read-only scan hides it again.
+    const retryOut = await app.evaluate(`(async () => {
+      const retry = byId("retry-scan");
+      const before = { hidden: retry.hidden };
+      inventory = null;
+      showInventoryError(Error("x"));
+      const shown = { hidden: retry.hidden, empty: byId("device-empty").textContent, enabled: !retry.disabled };
+      retry.focus();
+      await refreshInventory();
+      return { before, shown, after: { hidden: retry.hidden, focus: document.activeElement.id, hasInventory: !!inventory } };
+    })()`, true);
+    assert.deepEqual(retryOut, { before: { hidden: true },
+      shown: { hidden: false, empty: "Не удалось получить список устройств", enabled: true },
+      after: { hidden: true, focus: "filter", hasInventory: true } });
+    // 4. The package report is a numbered sequence of steps, in the spec's order (CSS counters, so the numbers are not in the text).
+    const stepHeadings = 'JSON.stringify([...byId("package-details").querySelectorAll(".step > h3")].map(heading => heading.textContent))';
+    const steps1 = await app.evaluate(`(() => {
+      window.sectionsTest.stubs = {
+        list_driver_backups: () => [{ instanceId: "SEC-NET", directory: "sec-backup", sha256: "ab".repeat(32), publishedInf: "oem1.inf",
+          driverVersion: "1.0.0.0", fileCount: 2, inbox: false, createdAt: "2026-02-01T00:00:00Z", sizeBytes: 10 }],
+        verify_driver_backup: () => ({ sha256: "ab".repeat(32), restoreSupported: true, originalHashChecked: true, publishedInf: "oem1.inf",
+          driverVersion: "1.0.0.0", fileCount: 2, inbox: false })
+      };
+      const driver = { infPath: "sections.inf", driverProvider: "Section vendor", driverVersion: "3.0.0.0", catalogName: "sections.cat",
+        filesVerified: true, verifiedFiles: 2, fileCount: 2, issues: [],
+        candidates: [{ instanceId: "SEC-NET", name: "Section network", matchedId: "PCI\\\\VEN_SEC&DEV_1", matchKind: "hardware" }] };
+      packageReport = { name: "sections.zip", sha256: "sec-sha", inspectionId: "sections-inspection", drivers: [driver] };
+      selectTab(byId("packages-tab"), true);
+      packageResults.set([driver], "");
+      const details = byId("package-details");
+      const first = details.querySelector(".step");
+      return { steps: ${stepHeadings}, hero: details.firstElementChild.className,
+        matchesInFirst: [...first.querySelectorAll("h3")].some(heading => heading.textContent === "Совпадения с устройствами"),
+        integrity: first.textContent.includes("Целостность пакета подтверждает только проверка по каталогу CAT."),
+        facts: first.classList.contains("facts"), bundle: details.textContent.includes("Перенос пакета"),
+        row: { label: byId("package-list").firstElementChild.querySelector(".label").textContent,
+          trailing: byId("package-list").firstElementChild.querySelector(".trailing").textContent,
+          height: byId("package-list").firstElementChild.getBoundingClientRect().height } };
+    })()`);
+    assert.deepEqual(steps1, { steps: JSON.stringify(["Проверка пакета", "План установки"]), hero: "detail-hero", matchesInFirst: true,
+      integrity: true, facts: true, bundle: true, row: { label: "sections.inf • Section vendor", trailing: "3.0.0.0", height: steps1.row.height } });
+    assert(steps1.row.height >= 55.5, `A package row is ${steps1.row.height} px high`);
+    const steps2 = await app.evaluate(`(() => {
+      const selection = { inspectionId: "sections-inspection", infPath: "sections.inf", instanceId: "SEC-NET" };
+      renderInstallationPlan(planControls, { inspectionId: "sections-inspection", currentInf: "oem1.inf", currentProvider: "Section vendor",
+        currentVersion: "1.0.0.0", proposedInf: "sections.inf", proposedProvider: "Section vendor", proposedVersion: "3.0.0.0",
+        blockers: ["backup_not_created"], rollbackState: "source_available", matchKind: "hardware", filesVerified: true,
+        deviceName: "Section network", instanceId: "SEC-NET" }, selection, true);
+      const output = planControls.output;
+      const before = getComputedStyle(byId("package-details").querySelector(".step > h3"), "::before");
+      const arrow = getComputedStyle(output.querySelector(".plan-comparison > .detail-group"), "::after");
+      return { steps: ${stepHeadings}, number: before.content, arrow: arrow.content,
+        facts: !!output.querySelector(".facts dl"), comparison: [...output.querySelectorAll(".plan-comparison h3")].map(item => item.textContent) };
+    })()`);
+    assert.equal(steps2.steps, JSON.stringify(["Проверка пакета", "План установки", "Резервная копия текущего драйвера"]));
+    assert.notEqual(steps2.number, "none");
+    assert.notEqual(steps2.arrow, "none");
+    assert.equal(steps2.facts, true);
+    assert.deepEqual(steps2.comparison, ["Текущий драйвер", "Предлагаемый драйвер"]);
+    // The copy is reused and verified through read-only stubs; «Установка» is the last step and nothing installs.
+    await app.evaluate('[...planControls.output.querySelectorAll("button")].find(button => button.textContent === "Использовать последнюю копию").click()');
+    await until("The saved copy was not shown", () => app.evaluate(`!busy && [...planControls.output.querySelectorAll("button")]
+      .some(button => button.textContent === "Проверить копию для отката")`));
+    await app.evaluate('[...planControls.output.querySelectorAll("button")].find(button => button.textContent === "Проверить копию для отката").click()');
+    await until("The copy was not verified", () => app.evaluate(`!busy && [...planControls.output.querySelectorAll("button")]
+      .some(button => button.textContent === "Установить обновление")`));
+    const steps3 = await app.evaluate(`(() => {
+      const install = [...byId("package-details").querySelectorAll(".step")].at(-1);
+      const action = [...install.querySelectorAll("button")].find(button => button.textContent === "Установить обновление");
+      // The CSS counter runs 1, 2, 3, 4 in tree order only while nothing between #package-details and a step restarts it. Computed style
+      // cannot return a counter's value, so check the scope: no counter-reset, no size container, no style containment on any ancestor.
+      const details = byId("package-details");
+      const numbers = [...details.querySelectorAll(".step")].map((step, index) => {
+        for (let node = step.parentElement; node && node !== details; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          if (style.counterReset !== "none" || style.containerType !== "normal" || /style|strict|content/.test(style.contain)) return "restarted";
+        }
+        return getComputedStyle(step).counterIncrement === "step 1" && getComputedStyle(details).counterReset === "step 0" ? String(index + 1) : "unnumbered";
+      });
+      return { steps: ${stepHeadings}, numbers, inPlan: planControls.output.contains(install), actionHost: action.parentElement === install,
+        enabled: !action.disabled, next: action.nextElementSibling.className, consequences: install.querySelectorAll(".consequences li").length };
+    })()`);
+    assert.deepEqual(steps3, { steps: JSON.stringify(["Проверка пакета", "План установки", "Резервная копия текущего драйвера", "Установка"]),
+      numbers: ["1", "2", "3", "4"], inPlan: true, actionHost: true, enabled: true, next: "status", consequences: 3 });
+    await app.evaluate("clearPackagePreview()");
+    // 5. The notes around a driver change: position and wording; the action itself is never clicked.
+    const notes = await app.evaluate(`(() => {
+      const out = {};
+      const host = command => {
+        const section = document.createElement("section");
+        document.body.append(section);
+        appendDriverChangeAction(section, { selection: { inspectionId: "sections-inspection", instanceId: "SEC-NET" } }, command);
+        const result = { kinds: [...section.children].map(child => child.tagName.toLowerCase() + "." + child.className),
+          lines: [...section.querySelectorAll(".consequences li")].map(item => item.textContent),
+          hint: section.querySelector(".point-hint")?.textContent, firstCheckbox: section.querySelector("input")?.type,
+          firstButton: section.querySelector("button").textContent, status: section.querySelector("button").nextElementSibling.className };
+        section.remove();
+        return result;
+      };
+      out.update = host("apply_driver_update");
+      out.restore = host("restore_driver_backup");
+      out.system = host("rollback_driver_with_windows");
+      return out;
+    })()`);
+    const privileges = "Windows запросит права администратора, затем приложение покажет окно подтверждения с текущим драйвером. Ответ «Нет» оставит драйвер без изменений.";
+    const restart = "Может понадобиться перезагрузка Windows.";
+    const pointHint = "Точка восстановления Windows — снимок системных файлов и параметров. Это не резервная копия драйвера.";
+    assert.deepEqual(notes.update, { kinds: ["ul.consequences", "label.label", "p.label point-hint", "button.button primary", "p.status"],
+      lines: ["Перед установкой сохранён источник для отката этого драйвера.", privileges, restart], hint: pointHint,
+      firstCheckbox: "checkbox", firstButton: "Установить обновление", status: "status" });
+    assert.deepEqual(notes.restore, { kinds: ["label.label", "p.label point-hint", "button.button primary", "p.status"], lines: [],
+      hint: pointHint, firstCheckbox: "checkbox", firstButton: "Восстановить драйвер", status: "status" });
+    assert.deepEqual(notes.system, { kinds: ["ul.consequences", "label.label", "p.label point-hint", "button.button", "p.status"],
+      lines: [privileges, restart], hint: pointHint, firstCheckbox: "checkbox", firstButton: "Откатить средствами Windows", status: "status" });
+    // 6. The result banner says the rollback source was saved only for an update.
+    const banner = await app.evaluate(`(() => {
+      const base = { outcome: "cancelled", instanceId: "SEC-NET", device: "Section network", historySaved: true,
+        previousVersion: "1.0.0.0", selectedVersion: "3.0.0.0" };
+      const line = "Источник для отката сохранён до установки.";
+      saveDriverResult({ ...base, action: "update" });
+      const update = byId("driver-result-details").textContent.includes(line);
+      saveDriverResult({ ...base, action: "restore" });
+      const restore = byId("driver-result-details").textContent.includes(line);
+      saveDriverResult({ ...base, action: "system_rollback" });
+      return { update, restore, rollback: byId("driver-result-details").textContent.includes(line) };
+    })()`);
+    assert.deepEqual(banner, { update: true, restore: false, rollback: false });
+    // 7. Queue: the badge counts drivers still to install, rows keep one strong and gain a tile, the empty state offers the way to Обновления.
+    const queueOut = await app.evaluate(`(() => {
+      const item = (key, state) => ({ key, instanceId: "SEC-" + key, device: "Section " + key, title: "Section driver",
+        packageName: key + ".cab", packageIndex: 0, state });
+      selectTab(byId("queue-tab"), true);
+      driverQueue = [item("A", "installed"), item("B", "pending"), item("C", "review")];
+      renderQueue();
+      const list = byId("queue-list");
+      const out = { nav: byId("queue-tab").querySelector(".nav-count").textContent, count: byId("queue-count").textContent,
+        rows: [...list.children].map(row => [row.querySelectorAll("strong").length, row.querySelectorAll(".tile").length,
+          row.querySelector(".tile").getAttribute("aria-hidden"), getComputedStyle(row, "::before").content !== "none"]),
+        emptyActionHidden: byId("queue-open-updates").hidden };
+      driverQueue = [];
+      renderQueue();
+      const open = byId("queue-open-updates");
+      out.empty = { visible: !open.hidden && open.getClientRects().length > 0, text: open.textContent, message: byId("queue-empty").textContent };
+      open.focus();
+      open.click();
+      out.after = { selected: byId("updates-tab").getAttribute("aria-selected"), focus: document.activeElement.id };
+      return out;
+    })()`);
+    assert.deepEqual(queueOut, { nav: "2", count: "Установлено 1 из 3", rows: [[1, 1, "true", true], [1, 1, "true", true], [1, 1, "true", true]],
+      emptyActionHidden: true, empty: { visible: true, text: "Перейти к обновлениям", message: "Добавьте драйверы из результатов Windows Update." },
+      after: { selected: "true", focus: "updates-tab" } });
+    // 8. Recovery: the segmented switch, resets for both filters, the destructive deletion buttons.
+    const recoveryOut = await app.evaluate(`(async () => {
+      const wait = () => new Promise(resolve => setTimeout(resolve, 0));
+      const dirty = recentDriverChangesDirty;
+      const out = {};
+      try {
+        selectTab(byId("backups-tab"), true);
+        while (busy) await new Promise(resolve => setTimeout(resolve, 20));
+        setRecoveryView(false);
+        const entry = (key, version) => ({ instanceId: "ROOT-SEC-" + key, directory: "backup-sec-" + key, publishedInf: "oem" + key.length + ".inf",
+          driverVersion: version, sha256: key.repeat(32).slice(0, 64), fileCount: 2, inbox: false, createdAt: "2026-02-01T00:00:00Z", sizeBytes: 2048 });
+        backupLibrary = [entry("A", "2.0.0.0"), entry("B", "3.1.0.0")];
+        updateActions();
+        backupFilter.value = "";
+        filterBackupLibrary();
+        const reset = byId("reset-backup-filters");
+        const rows = () => [...byId("backup-list").children].filter(row => !row.hidden);
+        out.library = { rows: rows().map(row => [row.querySelector(".label").textContent.includes("2 КиБ"), row.querySelector(".trailing").textContent,
+          row.getBoundingClientRect().height >= 55.5]), resetHidden: reset.hidden };
+        backupFilter.value = "zzz";
+        filterBackupLibrary();
+        out.filtered = { empty: byId("backup-empty").textContent, resetVisible: !reset.hidden && reset.getClientRects().length > 0 };
+        reset.focus();
+        reset.click();
+        out.reset = { value: backupFilter.value, rows: rows().length, focus: document.activeElement.id, hidden: reset.hidden };
+        rows()[0].click();
+        await wait();
+        const error = document.createElement("span");
+        error.style.color = "var(--error)";
+        document.body.append(error);
+        const errorColour = getComputedStyle(error).color;
+        error.remove();
+        const remove = [...byId("backup-details").querySelectorAll("button")].find(button => button.textContent === "Удалить копию");
+        out.danger = { details: remove.classList.contains("danger") && getComputedStyle(remove).color === errorColour,
+          dialog: byId("confirm-backup-delete").classList.contains("danger") && getComputedStyle(byId("confirm-backup-delete")).color === errorColour,
+          hero: byId("backup-details").firstElementChild.className, last: byId("backup-details").lastElementChild === remove,
+          facts: byId("backup-details").querySelector(".facts dt") !== null };
+        // The segmented switch.
+        const journalButton = byId("show-recent-changes");
+        recentDriverChangesDirty = false;
+        journalButton.click();
+        out.segmented = { pressed: journalButton.getAttribute("aria-pressed"), other: byId("show-backup-library").getAttribute("aria-pressed"),
+          libraryHidden: byId("backup-library").hidden, border: getComputedStyle(journalButton).borderTopColor,
+          group: journalButton.parentElement.getAttribute("aria-label") };
+        const change = (outcome, previous) => ({ instanceId: "SEC-NET", historyId: outcome[0].repeat(32), action: "update", outcome,
+          previousVersion: previous, selectedVersion: "3.0.0.0", time: "2026-02-01T00:00:00Z" });
+        recentDriverChanges = [change("applied", "1.0.0.0"), change("failed", "2.0.0.0")];
+        filterRecentDriverChanges();
+        const filter = byId("recent-change-filter");
+        const journalReset = byId("reset-journal-filters");
+        const journalRows = () => byId("recent-change-list").children.length;
+        out.journal = { rows: journalRows(), resetHidden: journalReset.hidden,
+          glyph: getComputedStyle(byId("recent-change-list").querySelector(".status"), "::before").content !== "none" };
+        filter.value = "zzz";
+        filterRecentDriverChanges();
+        out.journalFiltered = { empty: byId("recent-change-empty").textContent, rows: journalRows(), resetVisible: !journalReset.hidden };
+        byId("recent-change-attention").checked = true;
+        journalReset.focus();
+        journalReset.click();
+        out.journalReset = { filter: filter.value, attention: byId("recent-change-attention").checked, rows: journalRows(),
+          focus: document.activeElement.id, hidden: journalReset.hidden };
+        return out;
+      } finally {
+        recentDriverChangesDirty = dirty;
+        backupFilter.value = "";
+        setRecoveryView(false);
+      }
+    })()`, true);
+    assert.deepEqual(recoveryOut, {
+      library: { rows: [[true, "2.0.0.0", true], [true, "3.1.0.0", true]], resetHidden: true },
+      filtered: { empty: "По запросу ничего не найдено.", resetVisible: true },
+      reset: { value: "", rows: 2, focus: "backup-filter", hidden: true },
+      danger: { details: true, dialog: true, hero: "detail-hero", last: true, facts: true },
+      segmented: { pressed: "true", other: "false", libraryHidden: true, border: recoveryOut.segmented.border, group: "Показать" },
+      journal: { rows: 2, resetHidden: true, glyph: true },
+      journalFiltered: { empty: "По заданным условиям записей нет.", rows: 0, resetVisible: true },
+      journalReset: { filter: "", attention: false, rows: 2, focus: "recent-change-filter", hidden: true } });
+    assert.notEqual(recoveryOut.segmented.border, "rgba(0, 0, 0, 0)", "The pressed segmented button has no visible border");
+//SECTIONS-MORE
+    assert.deepEqual(await app.evaluate("window.sectionsTest.calls.filter(name => window.sectionsTest.forbidden.includes(name))"), []);
+  } finally {
+    await app.command("Emulation.clearDeviceMetricsOverride", {});
+    await app.evaluate(`(() => {
+      const state = window.sectionsTest;
+      window.__TAURI__.core = state.core;
+      const saved = state.saved;
+      ({ devices, devicesById, selectedDeviceId, inventory, driverQueue, backupLibrary, recentDriverChanges, lastDriverResult } = saved);
+      queuePlans.clear();
+      for (const [item, plan] of saved.queuePlans) queuePlans.set(item, plan);
+      deviceFilter.value = saved.deviceFilter;
+      deviceState.value = saved.deviceState;
+      backupFilter.value = saved.backupFilter;
+      byId("recent-change-filter").value = saved.journalFilter;
+      byId("recent-change-attention").checked = saved.journalAttention;
+      if (saved.result === null) sessionStorage.removeItem(driverResultStorage);
+      else sessionStorage.setItem(driverResultStorage, saved.result);
+      clearPackagePreview();
+      filterDevices();
+      filterBackupLibrary();
+      filterRecentDriverChanges();
+      renderQueue();
+      if (lastDriverResult) renderDriverResult();
+      byId("driver-result").hidden = saved.resultHidden;
+      selectTab(saved.tab, true);
+      delete window.sectionsTest;
+    })()`);
+    await until("Sections test left the app busy", () => app.evaluate("!busy"));
+  }
+}
 async function testWebview() {
   const writer = launch();
   const first = await attach();
@@ -2406,28 +2746,99 @@ async function testWebview() {
   assert.deepEqual(catalog, { fallback: "Открыть в каталоге Microsoft", canRetry: true });
   const appearanceVariants = [["light", { theme: "light", transparency: 45 }], ["dark", { theme: "dark", transparency: 45 }],
     ["transparent10", { theme: "transparent", transparency: 10 }], ["transparent65", { theme: "transparent", transparency: 65 }]];
-  for (const [width, height] of [[1180, 756], [780, 576]]) {
-    await first.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
-    for (const [variant, appearanceChoice] of appearanceVariants) {
-      await first.evaluate(`setAppearance(${JSON.stringify(appearanceChoice)})`);
-      assert.equal(await first.evaluate(`
-        document.documentElement.scrollWidth <= innerWidth &&
-        [...document.querySelectorAll(".page-header button, .nav-item, #update-actions .primary")].every(button => {
-          const bounds = button.getBoundingClientRect();
-          return bounds.right <= innerWidth && bounds.bottom <= innerHeight;
-        })
-      `), true, `Header overflow at ${width}px in ${variant}`);
-      if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
-        const { data } = await first.command("Page.captureScreenshot", { format: "png" });
-        await writeFile(join(work, `updates-${variant}-${width}.png`), data, "base64");
-        if (variant === "light") {
-          await first.evaluate('selectTab(byId("devices-tab"), true)');
-          const devices = await first.command("Page.captureScreenshot", { format: "png" });
-          await writeFile(join(work, `devices-${width}.png`), devices.data, "base64");
-          await first.evaluate('selectTab(byId("updates-tab"), true)');
+  // Display-only fixtures so every section shows its content in the loop below: a package with its plan, a verified copy and the install step,
+  // a queue with one plan block, three saved copies. Nothing is saved or installed (the six driver commands throw); the finally block restores.
+  await first.evaluate(`(async () => {
+    const core = window.__TAURI__.core;
+    const device = devices.find(item => item.isPresent && item.driverInfPath && item.driverVersion);
+    const backup = (key, version, instanceId = device.instanceId) => ({ instanceId, directory: "backup-shot-" + key, publishedInf: device.driverInfPath,
+      driverVersion: version, sha256: key.repeat(32).slice(0, 64), fileCount: 12, inbox: false, createdAt: "2026-02-01T00:00:00Z", sizeBytes: 3145728 });
+    const forbidden = ["apply_driver_update", "restore_driver_backup", "rollback_driver_with_windows", "create_driver_backup",
+      "delete_driver_backup", "backup_all_drivers"];
+    window.shotFixtures = { core, driverQueue, backupLibrary, queuePlans: new Map(queuePlans) };
+    window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      if (forbidden.includes(name)) throw Error("Unexpected command in the screenshot fixtures: " + name);
+      if (name === "list_driver_backups" && args.instanceId === device.instanceId) return [backup("a", device.driverVersion)];
+      if (name === "verify_driver_backup") return { sha256: "a".repeat(64), restoreSupported: true, originalHashChecked: true,
+        publishedInf: device.driverInfPath, driverVersion: device.driverVersion, fileCount: 12, inbox: false };
+      return core.invoke(name, args);
+    } };
+    const wait = async () => { while (busy) await new Promise(resolve => setTimeout(resolve, 20)); };
+    const press = text => [...planControls.output.querySelectorAll("button")].find(button => button.textContent === text).click();
+    const driver = { infPath: "shot.inf", driverProvider: "Example Corp", driverVersion: "9.9.9.1", catalogName: "shot.cat", filesVerified: true,
+      verifiedFiles: 12, fileCount: 12, issues: [],
+      candidates: [{ instanceId: device.instanceId, name: device.name, matchedId: (device.hardwareIds ?? [])[0], matchKind: "hardware" }] };
+    setPackageRetry(null);
+    setStatus("package-status", "Проверка завершена", "ok");
+    packageReport = { name: "shot.zip", sha256: "f".repeat(64), inspectionId: "shot-inspection", drivers: [driver] };
+    packageResults.set([driver], "");
+    renderInstallationPlan(planControls, { inspectionId: "shot-inspection", currentInf: device.driverInfPath, currentProvider: device.driverProvider,
+      currentVersion: device.driverVersion, proposedInf: "shot.inf", proposedProvider: "Example Corp", proposedVersion: "9.9.9.1",
+      blockers: ["backup_not_created"], rollbackState: "source_available", matchKind: "hardware", filesVerified: true,
+      deviceName: device.name, instanceId: device.instanceId }, { inspectionId: "shot-inspection", infPath: "shot.inf", instanceId: device.instanceId }, true);
+    press("Использовать последнюю копию");
+    await wait();
+    press("Проверить копию для отката");
+    await wait();
+    const item = (key, state) => ({ key, instanceId: device.instanceId, device: deviceName(device.name), title: "Драйвер", packageName: key + ".cab",
+      packageIndex: 0, state });
+    driverQueue = [item("shot-a", "installed"), item("shot-b", "pending"), item("shot-c", "review")];
+    queuePlans.clear();
+    queuePlans.set(driverQueue[1], { preview: { currentVersion: device.driverVersion, proposedVersion: "9.9.9.1", rollbackState: "source_available",
+      blockers: ["backup_not_created"] }, hasBackup: false, backupReadFailed: false });
+    renderQueue();
+    setRecoveryView(false);
+    backupLibrary = [backup("a", device.driverVersion), backup("b", "1.2.3.4"), backup("c", "7.8.9.0", "ROOT-SHOT-GONE")];
+    updateActions();
+    backupFilter.value = "";
+    filterBackupLibrary();
+  })()`, true);
+  const bounds = `
+    document.documentElement.scrollWidth <= innerWidth &&
+    [...document.querySelectorAll(".page-header button, .nav-item, #update-actions .primary, #device-tools .button:not([hidden])")].every(button => {
+      const bounds = button.getBoundingClientRect();
+      return bounds.right <= innerWidth && bounds.bottom <= innerHeight;
+    })`;
+  try {
+    for (const [width, height] of [[1180, 756], [780, 576]]) {
+      await first.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+      for (const [variant, appearanceChoice] of appearanceVariants) {
+        await first.evaluate(`setAppearance(${JSON.stringify(appearanceChoice)})`);
+        for (const section of ["updates", "devices", "packages", "queue", "backups"]) {
+          await first.evaluate(`selectTab(byId("${section}-tab"), true)`);
+          assert.equal(await first.evaluate(bounds), true, `Overflow in ${section} at ${width}px in ${variant}`);
+//DEBUGWIDE
+          if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
+            const { data } = await first.command("Page.captureScreenshot", { format: "png" });
+            await writeFile(join(work, `${section}-${variant}-${width}.png`), data, "base64");
+            if (section === "packages") {
+              // The long report, scrolled to its plan step and to its last step (the install action and the lines around it).
+              for (const [name, index] of [["plan", 1], ["install", -1]]) {
+                await first.evaluate(`[...byId("package-details").querySelectorAll(".step")].at(${index}).scrollIntoView({ block: "start" })`);
+                const shot = await first.command("Page.captureScreenshot", { format: "png" });
+                await writeFile(join(work, `packages-${name}-${variant}-${width}.png`), shot.data, "base64");
+              }
+              await first.evaluate('byId("package-details").scrollTop = 0');
+            }
+          }
         }
       }
     }
+  } finally {
+    await first.evaluate(`(() => {
+      const saved = window.shotFixtures;
+      window.__TAURI__.core = saved.core;
+      driverQueue = saved.driverQueue;
+      queuePlans.clear();
+      for (const [item, plan] of saved.queuePlans) queuePlans.set(item, plan);
+      backupLibrary = saved.backupLibrary;
+      clearPackagePreview();
+      filterBackupLibrary();
+      renderQueue();
+      updateActions();
+      selectTab(byId("updates-tab"), true);
+      delete window.shotFixtures;
+    })()`);
   }
   await first.evaluate('setAppearance({ theme: "light", transparency: 45 })');
   await first.command("Emulation.setDeviceMetricsOverride", { width: 520, height: 384, deviceScaleFactor: 1, mobile: false });
@@ -2439,10 +2850,11 @@ async function testWebview() {
       reflow: document.documentElement.scrollWidth <= innerWidth,
       contrast: matchMedia("(forced-colors: active)").matches &&
         getComputedStyle(activeTab).borderTopColor !== "rgba(0, 0, 0, 0)",
-      hasAction: !!action?.getClientRects().length
+      hasAction: !!action?.getClientRects().length,
+      segmented: getComputedStyle(byId("show-backup-library")).borderTopColor !== "rgba(0, 0, 0, 0)"
     };
   })()`);
-  assert.deepEqual(narrow, { reflow: true, contrast: true, hasAction: true });
+  assert.deepEqual(narrow, { reflow: true, contrast: true, hasAction: true, segmented: true });
   const forcedPopover = await first.evaluate(`(() => {
     const popover = byId("appearance");
     popover.showPopover();
@@ -2633,6 +3045,7 @@ async function testWebview() {
   await testBackupLibraryDelete(first);
   await testQueueIntakeAndPackageSelection(first);
   await testUpdatesWorkspace(first);
+  await testSections(first);
   await first.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: false });
   try {
     await first.evaluate(`(() => {

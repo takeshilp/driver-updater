@@ -297,7 +297,9 @@ function renderDriverResult() {
   setStatus("driver-result-message", parts(" · ", driverActionLabels[action], message), tone);
   byId("driver-result-details").textContent = parts(" · ", device, versions,
     historySaved === false ? "Историю записать не удалось." : "",
-    restorePointNote(lastDriverResult.restorePointAsked, outcome, lastDriverResult.restorePoint)?.[0]);
+    restorePointNote(lastDriverResult.restorePointAsked, outcome, lastDriverResult.restorePoint)?.[0],
+    // apply_driver_update is only offered after a verified backup, so the line follows from the action alone.
+    action === "update" ? "Источник для отката сохранён до установки." : "");
   byId("driver-result").hidden = false;
 }
 
@@ -504,7 +506,9 @@ function deviceStatus(device) {
 
 const deviceResults = resultList("device", device => ({
   title: deviceName(device.name),
-  subtitle: parts(" • ", driverTypes[keyOf(device.className)] ?? device.className, device.driverVersion),
+  // shortcut: rows show the driver-type label (driverTypes), not Windows' localized class name ("Сетевые адаптеры"); read SetupDiGetClassDescription in inventory.rs if the owner wants the mockup's names.
+  subtitle: driverTypes[keyOf(device.className)] ?? device.className,
+  trailing: device.driverVersion,
   icon: iconByClass[device.className?.toUpperCase()] || "\uE950",
   badge: deviceStatus(device),
   warning: device.isPresent && device.problemCode > 0
@@ -524,8 +528,21 @@ const deviceResults = resultList("device", device => ({
     details.append(element("p", "empty", "Выберите устройство в списке"));
     return;
   }
-  details.append(element("h3", "detail-title", deviceName(device.name)));
+  const hero = element("div", "detail-hero");
+  const tile = element("span", "tile", iconByClass[device.className?.toUpperCase()] || "\uE950");
+  tile.setAttribute("aria-hidden", "true");
+  const heading = element("div", "");
+  heading.append(element("h3", "detail-title", deviceName(device.name)),
+    element("p", "label", driverTypes[keyOf(device.className)] ?? device.className));
+  if (deviceStatus(device)) {
+    const state = element("p", "status", deviceStatus(device));
+    if (device.isPresent && device.problemCode > 0) state.dataset.tone = "warning";
+    heading.append(state);
+  }
+  hero.append(tile, heading);
+  details.append(hero);
   const driverGroup = detailGroup(details, "Драйвер");
+  driverGroup.classList.add("facts");
   appendFields(driverGroup, [
     ["Поставщик", device.driverProvider], ["Версия", device.driverVersion],
     ["Дата", dateOnly(device.driverDate)], ["Файл INF", device.driverInfPath]
@@ -533,7 +550,9 @@ const deviceResults = resultList("device", device => ({
   if (catalogResults.has(device.instanceId)) {
     driverGroup.after(renderCatalogResults(device, { search: catalogResults.get(device.instanceId) }));
   }
-  appendFields(detailGroup(details, "Устройство"), [
+  const deviceGroup = detailGroup(details, "Устройство");
+  deviceGroup.classList.add("facts");
+  appendFields(deviceGroup, [
     ["Состояние", deviceStatus(device) || (device.problemCode === 0 ? "Подключено" : "Подключено, код состояния недоступен")],
     ["Производитель", device.manufacturer], ["Класс", device.className],
     ["Служба", device.service], ["GUID класса", device.classGuid],
@@ -646,7 +665,8 @@ const backupResults = resultList("backup", backup => {
   const device = backupDevice(backup);
   return {
     title: deviceName(device?.name) || "Устройство вне списка",
-    subtitle: parts(" • ", backup.publishedInf, backup.driverVersion, backupDate(backup.createdAt), backupSize(backup)),
+    subtitle: parts(" • ", backup.publishedInf, backupDate(backup.createdAt), backupSize(backup)),
+    trailing: backup.driverVersion,
     icon: "\uE8B7",
     badge: device?.isPresent ? "" : "Не подключено"
   };
@@ -659,9 +679,16 @@ const backupResults = resultList("backup", backup => {
     return;
   }
   const device = backupDevice(backup);
-  details.append(element("h3", "detail-title", deviceName(device?.name) || "Устройство вне списка"));
-  appendBackupFields(details, backup);
-  appendFields(details, [["Экземпляр устройства", backup.instanceId]]);
+  const hero = element("div", "detail-hero");
+  const tile = element("span", "tile", "\uE8B7");
+  tile.setAttribute("aria-hidden", "true");
+  const heading = element("div", "");
+  heading.append(element("h3", "detail-title", deviceName(device?.name) || "Устройство вне списка"));
+  hero.append(tile, heading);
+  const facts = element("div", "facts");
+  details.append(hero, facts);
+  appendBackupFields(facts, backup);
+  appendFields(facts, [["Экземпляр устройства", backup.instanceId]]);
   if (!device?.isPresent) {
     details.append(element("p", "status", inventory
       ? "Подключите устройство и обновите список устройств, чтобы проверить совместимость."
@@ -678,6 +705,10 @@ const backupResults = resultList("backup", backup => {
 
 function filterBackupLibrary() {
   const query = backupFilter.value.trim().toLocaleLowerCase("ru");
+  const reset = byId("reset-backup-filters");
+  const focusedReset = reset === document.activeElement;
+  reset.hidden = !query;
+  if (focusedReset && reset.hidden) backupFilter.focus();
   const visible = (backupLibrary ?? []).filter(backup => {
     if (!query) return true;
     const name = backupDevice(backup)?.name;
@@ -720,7 +751,7 @@ function isNewestBackup(backup) {
 }
 
 function backupDeleteButton(backup) {
-  const button = element("button", "button", "Удалить копию");
+  const button = element("button", "button danger", "Удалить копию");
   button.type = "button";
   button.dataset.driverAction = "";
   button.disabled = busy;
@@ -905,6 +936,10 @@ function filterRecentDriverChanges() {
   const filter = byId("recent-change-filter");
   const query = filter.value.trim().toLocaleLowerCase("ru");
   const attentionOnly = byId("recent-change-attention").checked;
+  const reset = byId("reset-journal-filters");
+  const focusedReset = reset === document.activeElement;
+  reset.hidden = !query && !attentionOnly;
+  if (focusedReset && reset.hidden) filter.focus({ preventScroll: true });
   const attention = ["started", "restart_required", "partial", "failed", "unchanged", "no_backup"];
   const queueNames = new Map(driverQueue.map(item => [item.instanceId.toUpperCase(), item.device]));
   const focused = list.contains(document.activeElement) && document.activeElement.dataset.recentChangeOpen;
@@ -1200,7 +1235,7 @@ const updateResults = resultList("update", candidate => {
   availableBox.append(element("span", "label", "Доступна"), available);
   // Windows Update gives no version of its own; the one in the title is a hint, said so.
   if (!candidate.version && label.listedVersion) availableBox.append(element("span", "label version-source", "по названию в Windows Update"));
-  const arrow = element("span", "version-arrow", "");
+  const arrow = element("span", "version-arrow", "\uE72A");
   arrow.setAttribute("aria-hidden", "true");
   compare.append(installedBox, arrow, availableBox);
   const showInstalled = match => setVersion(installed, installedVersion(candidate, match));
@@ -1225,12 +1260,12 @@ const updateResults = resultList("update", candidate => {
   }
   const links = element("div", "detail-links");
   const hideable = !cached && !rule && !queueBatch && candidate.key;
-  const ruleToggle = hideable ? linkButton("update-rule-toggle", "Скрыть или отложить", "") : null;
+  const ruleToggle = hideable ? linkButton("update-rule-toggle", "Скрыть или отложить", "\uE823") : null;
   if (ruleToggle) {
     ruleToggle.dataset.updateAction = "";
     ruleToggle.disabled = busy;
   }
-  const technicalToggle = linkButton("update-technical-toggle", "Сведения", "");
+  const technicalToggle = linkButton("update-technical-toggle", "Сведения", "\uE946");
   links.append(...[ruleToggle, technicalToggle].filter(Boolean));
   details.append(links);
   if (ruleToggle) bindRegion(ruleToggle, appendUpdateRuleActions(details, candidate, true));
@@ -2264,14 +2299,18 @@ function renderQueue() {
   const fragment = document.createDocumentFragment();
   list.hidden = !driverQueue.length;
   byId("queue-empty").hidden = !list.hidden;
+  byId("queue-open-updates").hidden = !list.hidden;
   const installed = driverQueue.filter(item => item.state === "installed").length;
   byId("queue-count").textContent = driverQueue.length
     ? `Установлено ${numberFormat.format(installed)} из ${numberFormat.format(driverQueue.length)}` : "";
-  byId("queue-tab").querySelector(".nav-count").textContent = driverQueue.length ? numberFormat.format(driverQueue.length) : "";
+  const pending = driverQueue.length - installed;
+  byId("queue-tab").querySelector(".nav-count").textContent = pending ? numberFormat.format(pending) : "";
   for (const [position, item] of driverQueue.entries()) {
     const row = element("li", "");
     const header = element("div", "queue-row-heading");
-    header.append(element("strong", "", item.device), element("span",
+    const tile = element("span", "tile", iconByClass[devicesById.get(item.instanceId.toUpperCase())?.className?.toUpperCase()] || "\uE950");
+    tile.setAttribute("aria-hidden", "true");
+    header.append(tile, element("strong", "", item.device), element("span",
       ["restart", "review", "interrupted"].includes(item.state) ? "badge warning" : "badge", queueStates[item.state]));
     row.append(header);
     const details = element("div", "tools");
@@ -2447,6 +2486,7 @@ function appendInstallationPlan(parent, report, driver, matches) {
   if (!distinct.size || !report.inspectionId) return;
 
   const section = detailGroup(parent, "План установки");
+  section.classList.add("step");
   const form = element("form", "plan-form");
   const label = element("label", "label", "Устройство для установки");
   label.htmlFor = "plan-device";
@@ -2509,10 +2549,15 @@ function renderInstallationPlan(controls, plan, selection, packageVerified) {
   appendFields(detailGroup(comparison, "Предлагаемый драйвер"), [
     ["INF", plan.proposedInf], ["Поставщик", plan.proposedProvider], ["Версия", plan.proposedVersion]
   ]);
-  output.append(comparison);
+  // The wrapper is the size container: container-type implies style containment, which would restart the step counter inside the plan output.
+  const compare = element("div", "plan-compare");
+  compare.append(comparison);
+  output.append(compare);
 
   const matchReason = matchReasons[keyOf(plan.matchKind)];
-  appendFields(output, [
+  const facts = element("div", "facts");
+  output.append(facts);
+  appendFields(facts, [
     ["Устройство", parts("\n", plan.deviceName, plan.instanceId)],
     ["Совпадение", parts(" • ", matchReason, plan.matchedId)],
     ["Раздел INF", (plan.installSections ?? []).join(", ")],
@@ -2556,6 +2601,7 @@ function renderInstallationPlan(controls, plan, selection, packageVerified) {
 
 function appendDriverBackup(controls, args, missingBackup, eligible, inbox, proposedVersion) {
   const section = detailGroup(controls.output, inbox ? "Встроенный драйвер для отката" : "Резервная копия текущего драйвера");
+  section.classList.add("step");
   const create = element("button", "button", inbox ? "Сохранить запись для отката" : "Создать резервную копию");
   create.type = "button";
   create.dataset.driverAction = "";
@@ -2594,7 +2640,9 @@ function appendDriverBackup(controls, args, missingBackup, eligible, inbox, prop
       directory: backup.directory, expectedSha256: backup.sha256, instanceId: args.instanceId
     }, isCurrent, null, (result, verification) => {
       if (eligible && verification.restoreSupported) {
-        appendDriverChangeAction(result, { selection: {
+        const install = detailGroup(result, "Установка");
+        install.classList.add("step");
+        appendDriverChangeAction(install, { selection: {
           ...args, backupDirectory: backup.directory, backupSha256: verification.sha256
         } }, "apply_driver_update", undefined, proposedVersion);
       }
@@ -2723,7 +2771,16 @@ function appendDriverChangeAction(parent, args, command, onNoBackup, selectedVer
     }
   });
   pointLabel.append(pointBox, " Создать точку восстановления Windows");
-  parent.append(pointLabel, button, status);
+  // Display only: what the native confirmation will ask, and what a restore point is not.
+  const hint = element("p", "label point-hint", "Точка восстановления Windows — снимок системных файлов и параметров. Это не резервная копия драйвера.");
+  if (update || system) {
+    const consequences = element("ul", "consequences");
+    if (update) consequences.append(element("li", "", "Перед установкой сохранён источник для отката этого драйвера."));
+    consequences.append(element("li", "", "Windows запросит права администратора, затем приложение покажет окно подтверждения с текущим драйвером. Ответ «Нет» оставит драйвер без изменений."),
+      element("li", "", "Может понадобиться перезагрузка Windows."));
+    parent.append(consequences);
+  }
+  parent.append(pointLabel, hint, button, status);
 
   button.addEventListener("click", async () => {
     if (!button.isConnected) return;
@@ -2849,7 +2906,8 @@ function appendDriverChangeAction(parent, args, command, onNoBackup, selectedVer
 
 const packageResults = resultList("package", driver => ({
   title: packageLabel(driver),
-  subtitle: parts(" • ", driver.infPath, shortName(driver.driverProvider), driver.driverVersion),
+  subtitle: parts(" • ", driver.infPath, shortName(driver.driverProvider)),
+  trailing: driver.driverVersion,
   icon: "\uE8B7",
   badge: driver.issues?.length ? "Замечания" : "",
   warning: Boolean(driver.issues?.length)
@@ -2862,30 +2920,39 @@ const packageResults = resultList("package", driver => ({
     details.append(element("p", "empty", "Выберите INF, ZIP или CAB для проверки"));
     return;
   }
-  details.append(element("h3", "detail-title", driver ? packageLabel(driver) : packageReport.name));
+  const hero = element("div", "detail-hero");
+  const tile = element("span", "tile", "\uE8B7");
+  tile.setAttribute("aria-hidden", "true");
+  const heading = element("div", "");
+  heading.append(element("h3", "detail-title", driver ? packageLabel(driver) : packageReport.name));
+  hero.append(tile, heading);
+  details.append(hero);
   if (driver) {
-    appendFields(details, [
+    const check = detailGroup(details, "Проверка пакета");
+    check.classList.add("step", "facts");
+    appendFields(check, [
       ["Файл INF", driver.infPath], ["Поставщик", driver.driverProvider], ["Версия", driver.driverVersion],
       ["Каталог CAT", driver.catalogName || "Не указан"],
       ["Сверено файлов с каталогом", verifiedCounts(driver)],
       ["Проверка содержимого", driver.filesVerified ? "Файлы подтверждены каталогом" : "Файлы подтверждены не полностью"]
     ]);
-    if (driver.issues?.length) appendFields(detailGroup(details, "Замечания"), driver.issues.map(issueTitle));
+    if (driver.issues?.length) appendFields(detailGroup(check, "Замечания"), driver.issues.map(issueTitle));
     const matches = (driver.candidates ?? []).map(candidate => ({
       instanceId: candidate.instanceId,
       deviceName: candidate.name,
       hardwareIdentifier: candidate.matchedId,
       kind: candidate.matchKind
     }));
+    appendMatches(check, matches,
+      (driver.issues ?? []).some(issue => ["invalidinf", "devicematchunavailable"].includes(keyOf(issue.code)))
+        ? "Сопоставить INF с устройствами не удалось." : undefined);
+    check.append(element("p", "label", "Совпадение ИД показывает, что INF подходит устройству. Целостность пакета подтверждает только проверка по каталогу CAT."));
     if (driver.filesVerified && !driver.issues?.length) {
       appendBundleExport(details, packageReport, driver);
     } else {
       details.append(element("p", "label", "Установка недоступна, пока пакет не пройдёт полную проверку."));
     }
     appendInstallationPlan(details, packageReport, driver, matches);
-    appendMatches(details, matches,
-      (driver.issues ?? []).some(issue => ["invalidinf", "devicematchunavailable"].includes(keyOf(issue.code)))
-        ? "Сопоставить INF с устройствами не удалось." : undefined);
   }
   appendFields(detailGroup(details, "Исходный пакет"), [["Имя", packageReport.name], ["SHA-256", packageReport.sha256]]);
 });
@@ -3016,6 +3083,7 @@ function updatePlanActions() {
 
 function updateActions() {
   byId("scan").disabled = busy;
+  byId("retry-scan").disabled = busy;
   byId("search-updates").disabled = busy;
   byId("check-app-update").disabled = busy || appDownloadActive;
   byId("open-device-profile").disabled = busy;
@@ -3028,6 +3096,7 @@ function updateActions() {
     else button.removeAttribute("aria-disabled");
   }
   backupFilter.disabled = busy || !backupLibrary;
+  byId("reset-backup-filters").disabled = backupFilter.disabled;
   byId("clear-update-device").disabled = busy;
   byId("driver-result-recovery").disabled = busy;
   updateDeviceAction();
@@ -3119,6 +3188,10 @@ async function refreshInventory(message = "Сканирование заверш
   setStatus("inventory-status", "Сканирование устройств…", "busy");
   if (!inventory) byId("device-empty").textContent = "Чтение списка устройств Windows…";
   inventory = await invoke("scan_inventory");
+  const retry = byId("retry-scan");
+  const retryFocused = document.activeElement === retry;
+  retry.hidden = true;
+  if (retryFocused) deviceFilter.focus();
   catalogResults.clear();
   byId("device-details").querySelector("[data-catalog-results]")?.remove();
   devices = [...inventory.devices].sort(deviceOrder);
@@ -3148,6 +3221,7 @@ function showInventoryError(error) {
   byId("computer").textContent = "Модель неизвестна";
   byId("system").textContent = "Версия неизвестна";
   byId("device-empty").textContent = "Не удалось получить список устройств";
+  byId("retry-scan").hidden = false;
   setStatus("update-status", "Список устройств недоступен.");
   setStatus("package-status", "Список устройств недоступен.");
   setStatus("inventory-status", parts(" ", "Не удалось получить список устройств.", errorDetails(error)), "error");
@@ -3562,6 +3636,7 @@ async function inspectPackage(url, update, queueItem = null, offlineIndex) {
         detail === packageFinishing ? "warning" : "");
       if (update || offline) setPackageRetry({ url, update, queueItem, offlineIndex });
     } else {
+      // shortcut: a package failure names its step only through the backend's message (download vs check); track the last progress phase in renderPackageProgress if the owner wants the failed step marked.
       setStatus("package-status", parts(" ", "Не удалось проверить пакет.", detail), "error");
       if (offline) setPackageRetry({ url, update, queueItem, offlineIndex });
     }
@@ -3695,6 +3770,8 @@ resetDeviceFilters.addEventListener("click", () => {
   deviceState.value = "all";
   filterDevices();
 });
+byId("retry-scan").addEventListener("click", () => scan());
+byId("queue-open-updates").addEventListener("click", () => selectTab(byId("updates-tab"), true));
 byId("search-updates").addEventListener("click", () => searchUpdates());
 byId("retry-update-search").addEventListener("click", () => searchUpdates());
 byId("queue-next").addEventListener("click", prepareNextInQueue);
@@ -3718,6 +3795,17 @@ byId("backup-delete-dialog").addEventListener("close", () => {
   else focusBackupList();
 });
 backupFilter.addEventListener("input", filterBackupLibrary);
+byId("reset-backup-filters").addEventListener("click", () => {
+  backupFilter.value = "";
+  filterBackupLibrary();
+  backupFilter.focus();
+});
+byId("reset-journal-filters").addEventListener("click", () => {
+  byId("recent-change-filter").value = "";
+  byId("recent-change-attention").checked = false;
+  filterRecentDriverChanges();
+  byId("recent-change-filter").focus();
+});
 byId("queue-cancel-search").addEventListener("click", cancelSearch);
 byId("return-to-queue").addEventListener("click", () => selectTab(byId("queue-tab"), true));
 byId("driver-result-recovery").addEventListener("click", event => {

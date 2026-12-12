@@ -120,3 +120,12 @@ Verified ones only: symptom -> cause -> fix -> how it was verified. Codex-era fi
   half-deleted copy cannot appear through this path. If a rename ever succeeds and `remove_dir_all` then fails, the copy is already unlisted and the
   folder `.deleting-<id>` is removed by the next sole start (`leftovers`).
 - Also verified: `remove_dir_all` removes a junction inside a copy as a link and leaves its target intact (`delete_does_not_follow_junctions_inside`).
+
+## Install steps were numbered 1, 2, 1, 2 in the package report (2026-12-12, fixed in the 1.5.0 redesign slice 4)
+- Symptom: in «Пакеты» the steps «Резервная копия…» and «Установка» showed 1 and 2 after «Проверка пакета» 1 and «План установки» 2.
+- Cause: `container-type: inline-size` on `.plan-result` (added for a container query) turns on style containment, and style containment
+  scopes CSS counters: the `step` counter restarted inside the container.
+- Fix: the container moved to a new wrapper `.plan-compare` that holds only the version comparison, with no steps inside.
+- Verified: `testSections` checks that no ancestor of a `.step` up to `#package-details` resets the counter or has `container-type` or
+  `contain: style|strict|content`, and expects 1, 2, 3, 4; with the bug put back it reported `1, 2, restarted, restarted`. Note: Chromium's
+  `getComputedStyle(h3, "::before").content` returns `counter(step)`, not the number, so the test cannot read the numbers directly.

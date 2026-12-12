@@ -85,6 +85,17 @@ why in the statement note; `renderQueue()` ends with `refreshShownUpdate?.()` so
 (`toggleBatchCandidate`, one eligible device and one file), otherwise the choice is made on the panel. The review dialog still confirms the add.
 Icons on buttons are CSS (`data-icon` + `::before`).
 
+The other sections (slice 4): device, package and backup rows are `resultList` rows with `trailing` (the version) at 56 px (`.result-list .row`
+holds the shared look, `#update-list .row` only the 72 px height); the device row label is the driver-type text. The device, package and backup
+panels start with `.detail-hero` and put their field lists in `.facts`; the device actions `#device-tools` sit below `#device-details` in the
+card. The package page has a «Источник пакета» card (URL form, offline flow, offline set) and the status row directly under it. The package
+report is, in order: hero, «Проверка пакета» (fields, «Замечания», matches, the integrity line), «Перенос пакета» or the unavailable line,
+«План установки», «Резервная копия…», «Установка» (only after a verified copy); the `.step` sections are numbered by a CSS counter on
+`#package-details`, so the numbers are not in `textContent`. `appendDriverChangeAction` adds display nodes only: `ul.consequences` before the
+restore-point label, `p.point-hint` between the label and the button. The queue rows are cards numbered by a CSS counter; the nav badge counts
+items not yet installed. Recovery: `.segmented` holds the two `aria-pressed` view buttons (not a tablist, so `const tabs` stays the sidebar);
+`#reset-backup-filters` and `#reset-journal-filters` follow the devices' reset pattern. `.button.danger` is the destructive text colour (`--error`).
+
 ## Binding chain
 Every destructive call is bound to what the user saw: an inspection id (random, per inspection) and `Arc` identity of the package report, the
 inventory snapshot it was checked against, and the queue plan id. A stale id returns `STALE_INSPECTION` / `STALE_QUEUE_PLAN`. Before a change the

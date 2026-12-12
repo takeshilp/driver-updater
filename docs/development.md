@@ -15,7 +15,7 @@
 |---|---|---|
 | Unit | `.\dev.ps1 Test` | ~1 min cold; 108 pass, 9 ignored (2026-12-12) |
 | Lint | `.\dev.ps1 Clippy` | `-D warnings`, also in CI |
-| UI | build with `--features tauri/custom-protocol`, then `node tests/queue-webview.mjs` | Launches the debug exe hidden with a CDP port, fakes Tauri calls for destructive paths, ~5 s. Leaves `.local/queue-webview-*`. `DRIVERUPDATER_UI_SCREENSHOTS=1` also writes `updates-<light|dark|transparent10|transparent65>-<width>.png`, `updates-<batch|filtered>-<variant>-<width>.png`, `devices-<width>.png` (1180x756, 780x576), `appearance-1180.png` (popover open) and `recovery.png` into that folder; page capture works on the hidden window (measured 2026-12-12) |
+| UI | build with `--features tauri/custom-protocol`, then `node tests/queue-webview.mjs` | Launches the debug exe hidden with a CDP port, fakes Tauri calls for destructive paths, ~5 s. Leaves `.local/queue-webview-*`. `DRIVERUPDATER_UI_SCREENSHOTS=1` also writes `<updates|devices|packages|queue|backups>-<light|dark|transparent10|transparent65>-<width>.png`, `packages-<plan|install>-<variant>-<width>.png` (the report scrolled to a step), `updates-<batch|filtered>-<variant>-<width>.png` (1180x756, 780x576), `appearance-1180.png` (popover open) and `recovery.png` into that folder; page capture works on the hidden window (measured 2026-12-12) |
 | Driver install/rollback | `.\dev.ps1 TestBinding [-OemFixture <dir> -UpdateFixture <cab/zip>] [-IncludeFixture <dir>]` | Windows Sandbox only, synthetic device; leaves `.local/sandbox-binding-*`. With `-OemFixture` it also makes a real restore point (`docs/restore-point.md`); host timeout 300 s. With `-IncludeFixture` it also runs `restores_an_include_package_bound_by_a_compatible_id` (log `include.log`); timeout 480 s |
 | Restart recovery | `.\dev.ps1 TestRestart` | Windows Sandbox |
 | Portable self-update | `.\dev.ps1 Publish`, then `TestPortable` / `TestLocalUpgrade -FromVersion x.y.z` / `TestUpgrade` | Needs signed release assets in `.local/release/<version>` |
@@ -73,6 +73,13 @@ Then `cargo fmt --check`. Every step passes since run 48834639423 (the UI test's
 - Icons on buttons: `data-icon="&#xE72C;"` plus `.button[data-icon]::before` (CSS only, so `textContent` writes keep working and the glyph is not in
   the accessible name; measured on WebView2 158). A control that must stay disabled while `updateActions()` re-enables the rest carries
   `data-unavailable` (as the device loop's `data-too-large`).
+- Markup the tests rely on (slice 4): exactly one `strong` per `#queue-list` row (the profile migration test reads it); the first `.detail-group` of
+  `#device-details` is «Драйвер» with its `h3` first (the catalog results go after it); no `role="tab"` outside the sidebar (`const tabs`, Ctrl+F and
+  `selectTab` read them all); every `data-driver-action` control stays inside `#devices`, `#backup-details` or the plan output (`updateActions()`
+  and `updatePlanActions()` disable only those while `busy`), `data-bundle-action` inside `#package-details`; in `appendDriverChangeAction` the
+  restore-point box is the first checkbox, the action the first button and the status its `nextElementSibling`. New buttons in the sections call
+  only `scan()`, `selectTab()` or reset a filter; a handler that invokes a driver or backup command is never touched for a display change.
+  `testSections` records every command and fails on any of the six that change drivers or backups.
 - `.local/` (ignored) holds caches, test leftovers and the signing key. It had grown to 33 GB (26 GB `rust-target`); cleaned to 2.7 GB on 2026-12-11.
   Test leftovers (`queue-webview-*`, `sandbox-*`, `*-smoke*`, `vm-*`) and `rust-target` can go any time. Keep `signing/` (the key), `release/`
   (signed releases for upgrade tests), `update-oem-fixture/` (the OEM package for `TestBinding`), `cargo/` (offline builds).

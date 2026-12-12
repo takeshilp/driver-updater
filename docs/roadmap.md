@@ -126,6 +126,11 @@ that each keep `tests/queue-webview.mjs` green (update its selectors with the la
 3. **The other sections in the new shell** (dev). Устройства, Пакеты, Очередь, Восстановление (Резервные копии, Журнал операций) and the
    verification → plan → confirmation → execution → result steps as the spec's table describes; the empty, filtered-empty and failure
    states with their own wording and «Сбросить фильтры» / «Повторить поиск».
+   **Done 2026-12-12 (slice 4, not released).** UI only: no command, argument, confirmation or stored format changed. Device, package and backup
+   rows share the update rows' look at 56 px; the device actions moved to the bottom of the card; the package report is numbered steps (CSS
+   counters) with explanatory lines around «Установить обновление»; the queue badge counts only drivers still to install; the recovery switch is a
+   segmented control; «Сбросить фильтры» in both backup lists, «Повторить сканирование» and «Перейти к обновлениям» in the empty states. Not
+   done: a live stepper, Windows' localized class names in device rows, a marked failed step of a package check (each has a `// shortcut:`).
 4. **Appearance** (dev; storedFormat: a new preference). The palette button in the title bar and the «Оформление» popover; themes
    Светлая (default), Тёмная, Прозрачная as CSS variables from the spec's colour table; «Прозрачность фона» 10–65 % in steps of 5, default
    45 %, kept when leaving the theme; saved in the app's own preferences (`localStorage`, as the queue and the restore point choice are).
