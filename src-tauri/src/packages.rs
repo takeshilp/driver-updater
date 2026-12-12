@@ -352,6 +352,22 @@ fn inspect_inf_files(
             None => report.issue("missing_file", Some(display.into_owned()), None),
         };
     }
+    for name in layout.optional {
+        check_cancel(cancel)?;
+        let display = name.to_string_lossy();
+        if display.eq_ignore_ascii_case(inf_name)
+            || catalog_name
+                .as_ref()
+                .is_some_and(|catalog| display.eq_ignore_ascii_case(catalog))
+        {
+            continue;
+        }
+        // Not copied on this machine (another architecture or OS): absent is fine, but a present file is hashed and catalog-checked.
+        if let Some(path) = materialize(root, direct_source, &name, &mut remaining, cancel)? {
+            report.file_count += 1;
+            members.push(path);
+        }
+    }
     for member in members.iter().chain(catalog.iter()) {
         report.files.push(FileEvidence {
             path: member
@@ -558,6 +574,11 @@ pub fn copy_backup_files(
     Ok(())
 }
 
+/// True when `file` is a member of the signed `catalog` (used to spot signed files of a driver-store folder that the evidence lacks).
+pub(crate) fn catalog_member(catalog: &Path, file: &Path) -> bool {
+    inf::CatalogTrust::new().is_ok_and(|trust| trust.verify_member(catalog, file).is_ok())
+}
+
 pub(crate) fn digest_file(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
     let (sha256, _) = read_digest(
         &mut File::open(path).map_err(error)?,
@@ -665,4 +686,94 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
 
 fn error(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    const OTHER_PLATFORMS: &str = include_str!("../fixtures/inf/other-platforms.inf");
+    const REQUIRED: [&str; 4] = [
+        "CH341PORTSA64.DLL",
+        "CH341PT.DLL",
+        "CH341PTA64.DLL",
+        "CH341S64.SYS",
+    ];
+    const OPTIONAL: [&str; 3] = ["CH341M64.SYS", "CH341PORTS.DLL", "CH341SER.SYS"];
+
+    /// Inspects `ch341ser.inf` next to the listed (empty) files. The package is unsigned, so `missing_catalog` is expected.
+    fn inspect_with(files: &[&str]) -> DriverReport {
+        let directory = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let inf = directory.path().join("ch341ser.inf");
+        fs::write(&inf, OTHER_PLATFORMS.replace("\r\n", "\n")).unwrap();
+        for name in files {
+            fs::write(directory.path().join(name), name.as_bytes()).unwrap();
+        }
+        let snapshot = InventorySnapshot {
+            computer: crate::inventory::ComputerProfile {
+                manufacturer: None,
+                model: None,
+                system_sku: None,
+                windows_version: String::new(),
+                architecture: String::new(),
+            },
+            devices: Vec::new(),
+            captured_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let mut report = inspect(&inf, work.path(), &snapshot).unwrap();
+        report.drivers.pop().unwrap()
+    }
+
+    fn sorted_paths(driver: &DriverReport) -> Vec<String> {
+        let mut paths: Vec<_> = driver.files.iter().map(|file| file.path.clone()).collect();
+        paths.sort();
+        paths
+    }
+
+    fn expected(names: &[&[&str]]) -> Vec<String> {
+        let mut paths = vec!["ch341ser.inf".to_string()];
+        paths.extend(
+            names
+                .iter()
+                .flat_map(|list| list.iter())
+                .map(|name| name.to_string()),
+        );
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn optional_sources_are_verified_when_present_and_skipped_when_absent() {
+        let all: Vec<_> = REQUIRED.iter().chain(OPTIONAL.iter()).copied().collect();
+        let driver = inspect_with(&all);
+        // Every listed file is present: the evidence is what the old rules produced (INF plus every SourceDisksFiles entry).
+        assert_eq!(sorted_paths(&driver), expected(&[&REQUIRED, &OPTIONAL]));
+        assert_eq!(driver.file_count, 8);
+        assert!(
+            driver
+                .issues
+                .iter()
+                .all(|issue| issue.code != "missing_file")
+        );
+
+        let driver = inspect_with(&REQUIRED);
+        assert_eq!(sorted_paths(&driver), expected(&[&REQUIRED]));
+        assert_eq!(driver.file_count, 5);
+        assert!(
+            driver
+                .issues
+                .iter()
+                .all(|issue| issue.code != "missing_file")
+        );
+
+        let driver = inspect_with(&["CH341PORTSA64.DLL", "CH341PT.DLL", "CH341PTA64.DLL"]);
+        assert!(
+            driver
+                .issues
+                .iter()
+                .any(|issue| issue.code == "missing_file"
+                    && issue.item.as_deref() == Some("CH341S64.SYS"))
+        );
+    }
 }

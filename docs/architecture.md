@@ -14,6 +14,13 @@
   checks and binding are unchanged. HTML is untrusted text; fixtures of real pages are in `src-tauri/fixtures/catalog/`.
 - `packages.rs` + `packages/`: `inf.rs` (INF parse, catalog check with `WinVerifyTrust`/`CryptCATAdmin`), `archive.rs` (CAB/ZIP extraction, path safety),
   `download.rs` (resumable downloads with limits and cancel), `bundle.rs` (portable single-driver ZIP), `offline.rs` (offline sets: 2+ drivers, size limits).
+  INF layout rules (`Inf::layout`, 1.4.0): only the install sections Windows runs on this machine count (the sections `models()` resolves, the
+  resolved `ClassInstall32`, their `.CoInstallers/.HW/.Services/.Interfaces/.Wdf/.Components/.Software/.Filters` and the install-interface sections
+  named by `AddInterface` field 3). `Include` may name only a regular `%windir%\INF\*.inf` that `SetupVerifyInfFileW` scores `SIGNERSCORE_INBOX`;
+  `Needs` only sections of those included INFs, never one the INF defines itself; an empty copy section is harmless, an undefined one is not;
+  `CopyINF`/`CopyFilesOnly` stay refused. `Layout.payload` = `SourceDisksFiles` entries those sections copy (required, catalog-verified);
+  `Layout.optional` = the other entries (verified when present, skipped when absent). Files of included INFs are never read from the package.
+  `packages::catalog_member` asks the package catalog about a single file (used by the backup completeness guard).
 - `installation.rs`: plan (`InstallationPreview`, `allows_update`), current binding check, package fingerprint, backup of the current driver.
 - `installation/backup_all.rs`: "Save all drivers" (`backup_all_drivers` / `cancel_backup_all`, progress over a `Channel`, `ChangeGuard` for the whole
   batch). One ordinary backup per present device on an `oemN.inf` driver, made by the unchanged `backup_current` path (`backup_current_cancellable`
@@ -51,7 +58,14 @@ current driver (INF and version) is checked again against a fresh scan. One chan
 `packages/` (downloads and extractions), `backups/` (current driver copies with `manifest.json` and `manifest.sha256`), `history/` (journal),
 `update-rules`, `updates-cache.json` (display only), `webview/` (WebView2 profile). History events may carry `restorePoint` (display only).
 Backup folders: `backups/backup-<alnum>/` (listed), `backups/.pending-<rand>` (a copy being written; renamed to `backup-<rand>` as the last step),
-`backups/.deleting-<id>` (a copy being deleted). Pre-1.4.0 mutex note: windows of versions before 1.4.0 hold no instance mutex.
+`backups/.deleting-<id>` (a copy being deleted).
+Backup `manifest.json` (schema 2, hash in `manifest.sha256`) carries `matchingDeviceId` since 1.4.0: the ID Windows matched for the driver
+(`DEVPKEY_Device_MatchingDeviceId`, a hardware or a compatible ID; `null` when unknown). A copy without the key reads as `None` and binds by a
+hardware ID only; an older app version ignores the key and refuses a compatible-ID copy. `installation::binds` is the one rule used by backup,
+restore verification, the elevated child (`recovery.rs` `apply`) and reconcile (`history::matches_driver`): a candidate binds when its INF lists a
+hardware ID of the device or exactly the recorded matching ID. In the elevated child a compatible-ID candidate is accepted only when
+`SetupCopyOEMInfW` found the package already in the driver store (`StagedOem::existing`), so a manifest cannot bring a new package in through a
+generic compatible ID. Updates still need a hardware match (`preview` blocks `compatible_id_only`). Pre-1.4.0 mutex note: windows of versions before 1.4.0 hold no instance mutex.
 
 Start-up sweep (1.4.0): `main()` claims the global mutex `Global\DriverUpdater.Instance` and keeps it until the process ends; only the first window
 (`sole`) sweeps. Before the window exists (so this process has no scratch of its own) `setup` lists the direct children `backups/.pending-*`,

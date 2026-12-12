@@ -537,7 +537,7 @@ fn boot_id() -> Option<String> {
     Some(hex::encode(Sha256::digest(xml.get(..used as usize)?)))
 }
 
-fn matches_driver(
+pub(super) fn matches_driver(
     work: &Path,
     snapshot: &InventorySnapshot,
     device: &Device,
@@ -575,9 +575,13 @@ fn matches_driver(
                                 .class_guid
                                 .as_deref()
                                 .is_some_and(|class| super::same_class(class, &device.class_guid))
+                            // The device is on the driver now, so the live matching ID is the truth (a compatible-ID restore).
                             && driver.candidates.iter().any(|target| {
-                                target.match_kind == "hardware"
-                                    && target.instance_id.eq_ignore_ascii_case(&device.instance_id)
+                                super::binds(
+                                    target,
+                                    &device.instance_id,
+                                    device.matching_device_id.as_deref(),
+                                )
                             })
                             && super::package_fingerprint(driver)
                                 .is_ok_and(|actual| actual == *fingerprint)
@@ -1121,6 +1125,7 @@ mod tests {
                 problem_code: Some(0),
                 parent_instance_id: None,
                 service: None,
+                matching_device_id: None,
             }],
         };
         let boot = OnceCell::from(Some("after".into()));

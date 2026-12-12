@@ -98,6 +98,12 @@ Released 2026-12-12 with items 1 (without the background refresh), 2, 3 and 1.4.
    check refuses. Both block backups and therefore updates (see `bugs.md`, 2026-12-12). Plan which layouts can be verified safely (included
    INFs only from `%windir%\INF`, signed by Windows) and whether a compatible-id binding may be backed up when Windows itself chose it, without
    weakening the binding chain; Fable critic.
+   **Done 2026-12-12 (not released; host run: 48 of 50 saved, was 19; sandbox run passed)** (`packages/inf.rs`, `installation::binds`, see `bugs.md` and
+   `architecture.md`): only the sections Windows runs here are checked, in-box `Include`/`Needs` are accepted, unused `SourceDisksFiles` entries are
+   optional, a backup refuses a store folder with a signed file the evidence lacks, and a compatible-id binding is saved (manifest
+   `matchingDeviceId`) and restored when the package is still in the driver store. Left out (each a `// shortcut:`): `CopyINF`/`CopyFilesOnly`
+   stay refused (only the NVIDIA display driver here); an update package that lists other-architecture files is refused late in `apply()`; an
+   update matched only by a compatible id is still blocked by `preview`; a compatible-id restore after the package was deleted is refused.
 
 ## 1.5.0 — redesign (owner's spec, 2026-12-12)
 Spec: `docs/design/redesign.md`; mockups `docs/design/light.png`, `dark.png`, `transparent.png`, `appearance.png` (the Driver Updater part of

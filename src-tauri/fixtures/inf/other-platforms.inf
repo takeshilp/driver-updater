@@ -1,0 +1,89 @@
+[Version]
+Signature   = "$Chicago$"
+Class       = Ports
+ClassGuid   = {4D36E978-E325-11CE-BFC1-08002BE10318}
+Provider    = %WinChipHead%
+DriverVer   = 09/16/2024, 3.9.2024.09
+CatalogFile = CH341SER.CAT
+
+[Manufacturer]
+%WinChipHead% = WinChipHead,NT,NTamd64,NTia64,NTARM64
+
+[WinChipHead]
+%CH340SER.DeviceDesc% = CH341SER_Install, USB\VID_1A86&PID_7523
+[WinChipHead.NT]
+%CH340SER.DeviceDesc% = CH341SER_Install.NT, USB\VID_1A86&PID_7523
+[WinChipHead.NTamd64]
+%CH340SER.DeviceDesc% = CH341SER_Inst.NTamd64, USB\VID_1A86&PID_7523
+[WinChipHead.NTia64]
+%CH340SER.DeviceDesc% = CH341SER_Inst.NTia64, USB\VID_1A86&PID_7523
+[WinChipHead.NTARM64]
+%CH340SER.DeviceDesc% = CH341SER_Inst.NTARM64, USB\VID_1A86&PID_7523
+
+[CH341SER_Install]
+CopyFiles = CH341SER.CopyFiles.SYS, CH341SER.CopyFiles.DLL
+[CH341SER_Install.NT]
+CopyFiles = CH341SER.NT.CopyFiles.SYS, CH341SER.CopyFiles.DLL
+[CH341SER_Inst.NTamd64]
+CopyFiles = CH341SER.NT.CopyFiles.SYSA64, CH341SER.CopyFiles.DLLA64, CH341SER.CopyFiles.WOWDLL
+[CH341SER_Inst.NTamd64.HW]
+AddReg    = CH341SER.NT.HW.AddReg
+[CH341SER_Inst.NTia64]
+CopyFiles = CH341SER.NT.CopyFiles.SYSI64,CH341SER.CopyFiles.DLLA64
+[CH341SER_Inst.NTARM64]
+CopyFiles = CH341SER.NT.CopyFiles.SYSM64,CH341SER.CopyFiles.DLLA64, CH341SER.CopyFiles.WOWDLL
+[CH341S98_Install]
+CopyFiles = CH341S98.CopyFiles.VXD, CH341SER.CopyFiles.SYS
+
+[CH341SER.CopyFiles.SYS]
+CH341S98.SYS, , , 2
+[CH341SER.NT.CopyFiles.SYS]
+CH341SER.SYS, , , 2
+[CH341SER.NT.CopyFiles.SYSA64]
+CH341S64.SYS, , , 2
+[CH341SER.NT.CopyFiles.SYSI64]
+[CH341SER.NT.CopyFiles.SYSM64]
+CH341M64.SYS, , , 2
+[CH341S98.CopyFiles.VXD]
+CH341SER.VXD, , , 2
+[CH341SER.CopyFiles.DLL]
+CH341PT.DLL, , , 2
+CH341PORTS.DLL, , , 2
+[CH341SER.CopyFiles.DLLA64]
+CH341PTA64.DLL, , , 2
+CH341PORTSA64.DLL, , , 2
+[CH341SER.CopyFiles.WOWDLL]
+CH341PT.DLL, , , 2
+[CH341SER.NT.HW.AddReg]
+
+[CH341SER_Inst.NTamd64.Services]
+AddService = CH341SER_A64, 2, CH341SER.ServiceA64
+[CH341SER.ServiceA64]
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %10%\System32\Drivers\CH341S64.SYS
+
+[DestinationDirs]
+DefaultDestDir      = 10, System32\Drivers
+CH341SER.CopyFiles.DLL = 11
+CH341SER.CopyFiles.DLLA64 = 11
+CH341SER.CopyFiles.WOWDLL = 10,SysWOW64
+
+[SourceDisksFiles]
+CH341M64.SYS  = 1
+CH341PT.DLL   = 1
+CH341PTA64.DLL= 1
+CH341SER.SYS  = 1
+CH341S64.SYS  = 1
+CH341PORTS.DLL   = 1
+CH341PORTSA64.DLL  = 1
+[SourceDisksNames]
+1 = %DISK_NAME%, , ,
+[SourceDisksNames.amd64]
+1 = %DISK_NAME%, , ,
+
+[Strings]
+WinChipHead      = "wch.cn"
+CH340SER.DeviceDesc = "USB-SERIAL CH340"
+DISK_NAME = "CH341 Serial Installation Disk"

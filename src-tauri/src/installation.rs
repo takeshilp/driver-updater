@@ -193,6 +193,18 @@ fn rollback_state(
     }
 }
 
+/// The candidate binds the device: its INF lists one of the device's hardware IDs, or exactly the ID Windows matched when it chose
+/// the driver (`DEVPKEY_Device_MatchingDeviceId`; AMD chipset and some audio drivers are matched through a compatible ID).
+pub(crate) fn binds(
+    candidate: &crate::packages::DeviceMatch,
+    instance_id: &str,
+    matching_id: Option<&str>,
+) -> bool {
+    candidate.instance_id.eq_ignore_ascii_case(instance_id)
+        && (candidate.match_kind == "hardware"
+            || matching_id.is_some_and(|id| candidate.matched_id.eq_ignore_ascii_case(id)))
+}
+
 /// True for a driver-store published name such as `oem13.inf` (case-insensitive).
 pub(crate) fn is_oem_inf(name: &str) -> bool {
     name.to_ascii_lowercase()
@@ -324,6 +336,39 @@ fn folder_bytes(folder: &Path) -> Result<u64, String> {
     Ok(total)
 }
 
+/// True when `folder` holds a regular file that `listed` does not name but `is_member` accepts (a signed file the evidence lacks).
+/// Other files (the PNF, runtime leftovers) are not signed by the catalog and pass.
+fn has_unlisted_signed_file(
+    folder: &Path,
+    listed: &[crate::packages::FileEvidence],
+    is_member: impl Fn(&Path) -> bool,
+) -> Result<bool, String> {
+    let listed: std::collections::HashSet<_> = listed
+        .iter()
+        .map(|file| file.path.replace('/', "\\").to_lowercase())
+        .collect();
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).map_err(backup_read_error)? {
+            let path = entry.map_err(backup_read_error)?.path();
+            let metadata = crate::packages::checked_metadata(&path)?
+                .ok_or("Файл пакета исчез во время проверки состава.")?;
+            if metadata.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let relative = path.strip_prefix(folder).unwrap_or(&path);
+            if metadata.is_file()
+                && !listed.contains(&relative.to_string_lossy().to_lowercase())
+                && is_member(&path)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn free_bytes(work: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -395,8 +440,7 @@ pub(crate) fn backup_current_cancellable(
                 .as_deref()
                 .is_some_and(|id| same_class(id, &device.class_guid))
             || !driver.candidates.iter().any(|candidate| {
-                candidate.match_kind == "hardware"
-                    && candidate.instance_id.eq_ignore_ascii_case(instance_id)
+                binds(candidate, instance_id, device.matching_device_id.as_deref())
             })
         {
             return Err("Пакет текущего драйвера не прошёл проверку файлов, класса, аппаратного ID или версии. Копия не сохранена.".into());
@@ -406,6 +450,13 @@ pub(crate) fn backup_current_cancellable(
         let catalog = driver
             .catalog_name
             .ok_or("В текущем пакете отсутствует CAT.")?;
+        // The evidence is what the INF's own sections copy; if Windows staged another signed file, the copy would be incomplete.
+        let catalog_path = source_folder.join(&catalog);
+        if has_unlisted_signed_file(source_folder, &driver.files, |file| {
+            crate::packages::catalog_member(&catalog_path, file)
+        })? {
+            return Err("Пакет в хранилище Windows содержит подписанные файлы, которых нет в проверенном составе. Копия не сохранена.".into());
+        }
         (None, catalog, driver.files)
     };
     let after = crate::inventory::scan()?;
@@ -413,6 +464,7 @@ pub(crate) fn backup_current_cancellable(
     if !same_class(&now.class_guid, &device.class_guid)
         || now.hardware_ids != device.hardware_ids
         || now.driver_provider != device.driver_provider
+        || now.matching_device_id != device.matching_device_id
         || oem_source(expected_inf).as_ref() != Some(&source)
     {
         return Err(
@@ -427,6 +479,7 @@ pub(crate) fn backup_current_cancellable(
         "instanceId": device.instance_id,
         "classGuid": device.class_guid,
         "hardwareIds": device.hardware_ids,
+        "matchingDeviceId": device.matching_device_id,
         "publishedInf": expected_inf,
         "driverVersion": expected_version,
         "driverProvider": device.driver_provider,
@@ -512,6 +565,9 @@ struct BackupManifest {
     instance_id: String,
     class_guid: String,
     hardware_ids: Vec<String>,
+    /// Older copies have no such key: they bind by a hardware ID only.
+    #[serde(default)]
+    matching_device_id: Option<String>,
     published_inf: String,
     driver_version: String,
     inf: String,
@@ -833,9 +889,10 @@ fn inspect_recovery_package(
             .class_guid
             .as_deref()
             .is_some_and(|guid| same_class(guid, &manifest.class_guid))
-        || !driver.candidates.iter().any(|target| {
-            target.match_kind == "hardware" && target.instance_id.eq_ignore_ascii_case(instance_id)
-        })
+        || !driver
+            .candidates
+            .iter()
+            .any(|target| binds(target, instance_id, manifest.matching_device_id.as_deref()))
     {
         return Err("Windows не подтвердила подпись или совместимость файла INF из копии.".into());
     }
@@ -890,6 +947,82 @@ mod tests {
         assert!(parse_version("1.10.0.0") > parse_version("1.9.0.0"));
         assert_eq!(parse_version("1.1.0"), None);
         assert_eq!(parse_version("1.1.0.65536"), None);
+    }
+
+    #[test]
+    fn a_signed_store_file_missing_from_the_evidence_refuses_the_backup() {
+        let folder = tempfile::tempdir().unwrap();
+        for name in ["a.inf", "a.cat", "extra.sys", "a.PNF"] {
+            std::fs::write(folder.path().join(name), name).unwrap();
+        }
+        std::fs::create_dir(folder.path().join("sub")).unwrap();
+        std::fs::write(folder.path().join("sub").join("deep.dll"), "x").unwrap();
+        let evidence = |paths: &[&str]| -> Vec<crate::packages::FileEvidence> {
+            paths
+                .iter()
+                .map(|path| crate::packages::FileEvidence {
+                    path: path.to_string(),
+                    sha256: String::new(),
+                })
+                .collect()
+        };
+        let name_of = |file: &Path| file.file_name().unwrap().to_string_lossy().into_owned();
+        let listed = evidence(&["A.INF", "a.cat", "EXTRA.sys", "a.PNF", "sub\\Deep.dll"]);
+        // Everything is in the evidence: nothing to refuse, whatever the catalog says.
+        assert!(!has_unlisted_signed_file(folder.path(), &listed, |_| true).unwrap());
+        // `extra.sys` and the subfolder file are missing from the evidence: refused when the catalog signs one, ignored when it does not.
+        let short = evidence(&["a.inf", "a.cat", "a.PNF"]);
+        assert!(
+            has_unlisted_signed_file(folder.path(), &short, |file| name_of(file) == "extra.sys")
+                .unwrap()
+        );
+        assert!(
+            has_unlisted_signed_file(folder.path(), &short, |file| name_of(file) == "deep.dll")
+                .unwrap()
+        );
+        assert!(!has_unlisted_signed_file(folder.path(), &short, |_| false).unwrap());
+    }
+
+    #[test]
+    fn binding_accepts_hardware_or_the_id_windows_matched() {
+        let candidate = |instance: &str, kind: &'static str, id: &str| DeviceMatch {
+            instance_id: instance.into(),
+            name: String::new(),
+            matched_id: id.into(),
+            install_sections: Vec::new(),
+            match_kind: kind,
+        };
+        let hardware = candidate("PCI\\DEV\\1", "hardware", "PCI\\VEN_1&DEV_2&SUBSYS_3");
+        let compatible = candidate("PCI\\DEV\\1", "compatible", "PCI\\VEN_1&DEV_2");
+        // A hardware candidate binds whatever the manifest recorded (old copies record nothing).
+        assert!(binds(&hardware, "pci\\dev\\1", None));
+        assert!(binds(&hardware, "PCI\\DEV\\1", Some("PCI\\OTHER")));
+        // A compatible candidate binds only for exactly the recorded ID.
+        assert!(binds(&compatible, "PCI\\DEV\\1", Some("pci\\ven_1&dev_2")));
+        assert!(!binds(&compatible, "PCI\\DEV\\1", Some("PCI\\VEN_1")));
+        assert!(!binds(&compatible, "PCI\\DEV\\1", None));
+        // Another device never binds.
+        assert!(!binds(&hardware, "PCI\\DEV\\2", None));
+        assert!(!binds(&compatible, "PCI\\DEV\\2", Some("PCI\\VEN_1&DEV_2")));
+    }
+
+    #[test]
+    fn manifest_without_matching_device_id_reads_as_none() {
+        let manifest = |extra: &str| {
+            format!(
+                r#"{{"schemaVersion":2,"createdAt":"2026-12-12T10:00:00Z","instanceId":"PCI\\X","classGuid":"{{0}}",
+                "hardwareIds":["PCI\\X"],{extra}"publishedInf":"oem1.inf","driverVersion":"1.0.0.0","inf":"a.inf","catalog":"a.cat",
+                "files":[],"inbox":null}}"#
+            )
+        };
+        let old: BackupManifest = serde_json::from_str(&manifest("")).unwrap();
+        assert_eq!(old.matching_device_id, None);
+        let new: BackupManifest =
+            serde_json::from_str(&manifest(r#""matchingDeviceId":"PCI\\VEN_1","#)).unwrap();
+        assert_eq!(new.matching_device_id.as_deref(), Some("PCI\\VEN_1"));
+        let null: BackupManifest =
+            serde_json::from_str(&manifest(r#""matchingDeviceId":null,"#)).unwrap();
+        assert_eq!(null.matching_device_id, None);
     }
 
     #[test]

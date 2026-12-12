@@ -19,22 +19,7 @@ const REPLACEMENT: &str = "usbport.inf";
 #[test]
 #[ignore = "changes only a synthetic device in disposable Windows Sandbox"]
 fn installs_and_rolls_back_a_single_virtual_device() {
-    assert_eq!(
-        std::env::var("DRIVERUPDATER_SANDBOX_BINDING").as_deref(),
-        Ok("1"),
-        "Run through dev.ps1 TestBinding"
-    );
-    let mut account = [0u16; 256];
-    let mut len = account.len() as u32;
-    check(
-        unsafe { GetUserNameW(account.as_mut_ptr(), &mut len) },
-        "Read account",
-    );
-    assert_eq!(
-        String::from_utf16_lossy(&account[..(len as usize - 1)]),
-        "WDAGUtilityAccount",
-        "Run this test only in Windows Sandbox"
-    );
+    require_sandbox();
 
     check_recovery_scratch();
 
@@ -90,6 +75,283 @@ fn installs_and_rolls_back_a_single_virtual_device() {
     if fixture_inf.is_file() {
         restore_oem_backup(fixture_inf, &before);
     }
+}
+
+fn require_sandbox() {
+    assert_eq!(
+        std::env::var("DRIVERUPDATER_SANDBOX_BINDING").as_deref(),
+        Ok("1"),
+        "Run through dev.ps1 TestBinding"
+    );
+    let mut account = [0u16; 256];
+    let mut len = account.len() as u32;
+    check(
+        unsafe { GetUserNameW(account.as_mut_ptr(), &mut len) },
+        "Read account",
+    );
+    assert_eq!(
+        String::from_utf16_lossy(&account[..(len as usize - 1)]),
+        "WDAGUtilityAccount",
+        "Run this test only in Windows Sandbox"
+    );
+}
+
+/// A package whose INF includes `ks.inf`/`wdmaudio.inf`, bound to a device by a compatible ID: backed up, updated through the real
+/// elevated path, restored from the compatible-ID copy (the package is still in the driver store), and refused once the package is gone.
+/// The fixture is two signed packages copied from a PC (Steam Streaming Speakers and Microphone, root-enumerated virtual audio) into
+/// `C:\BindingTest\include\{speakers,microphone}` by `Invoke-SandboxBinding.ps1 -IncludeFixture`; without that folder the test does nothing.
+/// The first run is also the feasibility check: portcls must start the driver on the root device in the guest. If the outcome is
+/// `Partial`/`RestartRequired` with a problem code in the log, switch the fixture pair (e.g. Virtual Desktop Audio `vdvad.inf`), never the
+/// assertion.
+#[test]
+#[ignore = "changes only a synthetic device in disposable Windows Sandbox"]
+fn restores_an_include_package_bound_by_a_compatible_id() {
+    use super::history;
+    use super::restore_process::{DriverRequest, RestoreOutcome, RestoreRequest};
+    require_sandbox();
+    let root = Path::new(r"C:\BindingTest\include");
+    if !root.is_dir() {
+        println!("No include fixture in the guest: skipped.");
+        return;
+    }
+    let speakers_inf = root.join(r"speakers\SteamStreamingSpeakers.inf");
+    let microphone_inf = root.join(r"microphone\SteamStreamingMicrophone.inf");
+    assert!(speakers_inf.is_file() && microphone_inf.is_file());
+    let executable = Path::new(r"C:\BindingTest\driver-updater.exe");
+
+    let before = bindings();
+    assert!(before.len() >= 15, "Sandbox baseline is incomplete");
+    // The real INFs carry `[DeviceInstall32] AddDevice = ROOT\...\0000`: installing a package makes Windows create that root device.
+    let added: Vec<String> = [&speakers_inf, &microphone_inf]
+        .into_iter()
+        .flat_map(|inf| added_devices(inf))
+        .collect();
+    println!("Root devices the fixture INFs add: {added:?}.");
+    assert!(!before.keys().any(|id| added.contains(id)));
+    // Hardware ID of the speakers INF, compatible ID of the microphone INF: the microphone package binds through the compatible ID.
+    let mut fixture = Fixture::with_compatible_ids(
+        GUID::from_u128(0x4d36e96c_e325_11ce_bfc1_08002be10318),
+        "ROOT\\SteamStreamingSpeakers\0\0",
+        Some("ROOT\\SteamStreamingMicrophone\0\0"),
+    );
+    // Only the microphone is staged now: the update below stages the speakers itself and removes them again if it fails.
+    let microphone = stage(&microphone_inf).unwrap();
+    fixture.install(&microphone);
+    let compatible = wait_for_binding(&fixture.id, &microphone);
+    let live = |id: &str| {
+        inventory::scan()
+            .unwrap()
+            .devices
+            .into_iter()
+            .find(|device| device.instance_id.eq_ignore_ascii_case(id))
+            .unwrap()
+    };
+    let device = live(&fixture.id);
+    println!(
+        "Compatible-ID binding: matching id {:?}, problem code {:?}.",
+        device.matching_device_id, device.problem_code
+    );
+    assert!(
+        device
+            .matching_device_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(r"ROOT\SteamStreamingMicrophone"))
+    );
+
+    let work = tempfile::tempdir().unwrap();
+    let backup = super::backup_current(work.path(), &fixture.id, &microphone, &compatible.1)
+        .expect("the compatible-ID backup must be saved");
+    let directory = Path::new(&backup.directory);
+    let verified = super::verify_backup(work.path(), directory, None, &fixture.id).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.join("manifest.json")).unwrap()).unwrap();
+    assert!(
+        manifest["matchingDeviceId"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(r"ROOT\SteamStreamingMicrophone"))
+    );
+
+    // Update to the speakers (hardware match, Include) and restore the microphone copy through the elevated child: the restore finds the
+    // microphone package already in the driver store and accepts the compatible-ID evidence.
+    assert!(super::oem_source(&microphone).is_some());
+    let snapshot = inventory::scan().unwrap();
+    let report =
+        packages::inspect(&microphone_inf, &work.path().join("packages"), &snapshot).unwrap();
+    let [driver] = report.drivers.as_slice() else {
+        panic!("expected one driver in the microphone fixture");
+    };
+    let bundle = work.path().join("original.zip");
+    report.export_driver(driver, &bundle).unwrap();
+    let original_bundle = (driver.inf_path.clone(), bundle);
+    drop(report);
+    exercise_oem_update(
+        &speakers_inf,
+        &original_bundle,
+        work.path(),
+        &backup,
+        &fixture.id,
+        &compatible,
+        None,
+        &added,
+    );
+    // Both packages may have made their root device; they hold the packages, so they go before the packages do.
+    remove_devices(&added);
+    assert_eq!(wait_for_binding(&fixture.id, &microphone), compatible);
+    let snapshot = inventory::scan().unwrap();
+    let device = live(&fixture.id);
+    assert!(history::matches_driver(
+        work.path(),
+        &snapshot,
+        &device,
+        &microphone,
+        &verified.expected_driver
+    ));
+    println!(
+        "Compatible-ID restore verified: {}@{}.",
+        compatible.0, compatible.1
+    );
+
+    // The speakers package (Include + hardware match) is backed up through the ordinary path.
+    let speakers = stage(&speakers_inf).unwrap();
+    println!("Staged {speakers}; installing it on {}.", fixture.id);
+    fixture.install(&speakers);
+    let installed = wait_for_binding(&fixture.id, &speakers);
+    println!("Installed {installed:?}; backing it up.");
+    let speakers_backup =
+        super::backup_current(work.path(), &fixture.id, &speakers, &installed.1).unwrap();
+    super::verify_backup(
+        work.path(),
+        Path::new(&speakers_backup.directory),
+        None,
+        &fixture.id,
+    )
+    .unwrap();
+
+    // With the microphone package gone from the store, the compatible-ID copy must not bring it back.
+    println!("Speakers backup verified; removing {microphone} from the store.");
+    uninstall_oem(&microphone);
+    println!("Removed {microphone}; restoring the compatible-ID copy must fail.");
+    assert!(super::oem_source(&microphone).is_none());
+    let request = RestoreRequest {
+        history_id: None,
+        restore_point: false,
+        work: work.path().to_owned(),
+        instance_id: fixture.id.clone(),
+        current_inf: speakers.clone(),
+        current_version: installed.1.clone(),
+        action: DriverRequest::Backup {
+            directory: directory.to_owned(),
+            sha256: backup.sha256.clone().unwrap(),
+            update: None,
+        },
+    };
+    let child = request.spawn(executable).unwrap().unwrap();
+    reply_to_restore_dialog(child.id(), true, || {});
+    let refusal = dismiss_error_box(child.id());
+    println!("Refused as expected: {refusal}");
+    assert!(refusal.contains("нет в хранилище Windows"), "{refusal}");
+    assert!(matches!(child.wait().unwrap(), RestoreOutcome::Failed));
+    assert!(super::oem_source(&microphone).is_none());
+    assert_eq!(wait_for_binding(&fixture.id, &speakers), installed);
+
+    drop(fixture);
+    remove_devices(&added);
+    uninstall_oem(&speakers);
+    let after = bindings();
+    if after != before {
+        println!(
+            "Bindings differ after cleanup: added {:?}, missing {:?}.",
+            after
+                .keys()
+                .filter(|id| !before.contains_key(*id))
+                .collect::<Vec<_>>(),
+            before
+                .keys()
+                .filter(|id| !after.contains_key(*id))
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(after, before, "Another device binding changed");
+}
+
+/// Instance IDs (upper case) that the INF's `[DeviceInstall32]` `AddDevice` lines name; lines with an unsubstituted `%string%` are skipped.
+fn added_devices(inf: &Path) -> Vec<String> {
+    let text = String::from_utf8_lossy(&std::fs::read(inf).unwrap()).into_owned();
+    let mut section = String::new();
+    let mut ids = Vec::new();
+    for line in text.lines() {
+        let line = line.split(';').next().unwrap_or("").trim();
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            section = name.to_ascii_lowercase();
+        } else if section.starts_with("deviceinstall32")
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("AddDevice")
+            && let Some(id) = value.split(',').next().map(str::trim)
+            && !id.is_empty()
+            && !id.contains('%')
+        {
+            ids.push(id.to_ascii_uppercase());
+        }
+    }
+    ids
+}
+
+#[test]
+fn added_devices_reads_the_device_install_section() {
+    let directory = tempfile::tempdir().unwrap();
+    let inf = directory.path().join("a.inf");
+    std::fs::write(
+        &inf,
+        "[Other]\r\nAddDevice = ROOT\\NOT\\0000,,x\r\n[DeviceInstall32]\r\n; c\r\nAddDevice = ROOT\\Steam\\0000,,Inst ; tail\r\nAddDevice = %Unresolved%,,Inst\r\n[Inst]\r\n",
+    )
+    .unwrap();
+    assert_eq!(added_devices(&inf), [r"ROOT\STEAM\0000"]);
+}
+
+/// `map` without the given instance IDs.
+fn without(mut map: BTreeMap<String, Binding>, ids: &[String]) -> BTreeMap<String, Binding> {
+    for id in ids {
+        map.remove(id);
+    }
+    map
+}
+
+/// Removes the listed root devices that exist (the ones a package's `AddDevice` made).
+fn remove_devices(ids: &[String]) {
+    let present = bindings();
+    for id in ids.iter().filter(|id| present.contains_key(*id)) {
+        let set = unsafe { SetupDiCreateDeviceInfoList(std::ptr::null(), null_mut()) };
+        assert_ne!(set, INVALID_HANDLE_VALUE as HDEVINFO);
+        let mut device = SP_DEVINFO_DATA {
+            cbSize: size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        let name: Vec<u16> = id.encode_utf16().chain([0]).collect();
+        check(
+            unsafe { SetupDiOpenDeviceInfoW(set, name.as_ptr(), null_mut(), 0, &mut device) },
+            "Open the device made by AddDevice",
+        );
+        check(
+            unsafe { SetupDiCallClassInstaller(DIF_REMOVE, set, &device) },
+            "Remove the device made by AddDevice",
+        );
+        unsafe { SetupDiDestroyDeviceInfoList(set) };
+        println!("Removed the root device {id}.");
+    }
+}
+
+fn uninstall_oem(published: &str) {
+    if super::oem_source(published).is_none() {
+        return;
+    }
+    let name: Vec<u16> = published.encode_utf16().chain([0]).collect();
+    check(
+        unsafe { SetupUninstallOEMInfW(name.as_ptr(), 0, std::ptr::null()) },
+        "Remove fixture package",
+    );
 }
 
 fn check_recovery_scratch() {
@@ -200,6 +462,7 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
             &fixture.id,
             &original,
             None,
+            &[],
         );
     }
 
@@ -384,6 +647,7 @@ fn restore_oem_backup(inf: &Path, before: &BTreeMap<String, Binding>) {
             &fixture.id,
             &inbox,
             first_point.sequence,
+            &[],
         );
         println!("Windows inbox driver restored: {}@{}.", inbox.0, inbox.1);
     }
@@ -409,6 +673,8 @@ fn set_system_protection(on: bool) {
     assert!(status.success(), "{command} failed in the guest");
 }
 
+// Test helper: each argument is a distinct piece of one scenario; a struct would only rename them.
+#[allow(clippy::too_many_arguments)]
 fn exercise_oem_update(
     package: &Path,
     original_bundle: &(String, PathBuf),
@@ -417,6 +683,9 @@ fn exercise_oem_update(
     instance_id: &str,
     original: &Binding,
     first_point: Option<u64>,
+    // Root devices the package itself creates (`[DeviceInstall32] AddDevice`), see `added_devices`; they are left out of the comparisons
+    // and logged. Every other device is still compared exactly; the old tests pass `&[]`.
+    added: &[String],
 ) {
     use super::history::{self, DriverAction};
     use super::restore_point::PointOutcome;
@@ -536,14 +805,14 @@ fn exercise_oem_update(
             fingerprint: fingerprint.clone(),
         })
     };
-    let before = bindings();
+    let before = without(bindings(), added);
     let first = request(original, update())
         .spawn(executable)
         .unwrap()
         .unwrap();
     reply_to_restore_dialog(first.id(), false, || {});
     assert!(matches!(first.wait().unwrap(), RestoreOutcome::Cancelled));
-    assert_eq!(bindings(), before);
+    assert_eq!(without(bindings(), added), before);
 
     // With the first point's number the update also asks for a restore point. Windows' once-a-day rule normally skips it, which proves the
     // `skipped` branch of the WMI classification against the real service.
@@ -575,6 +844,12 @@ fn exercise_oem_update(
         }
     }
     let mut after = bindings();
+    for id in added {
+        if let Some(binding) = after.get(id) {
+            println!("Root device made by the package's AddDevice: {id} = {binding:?}.");
+        }
+    }
+    let mut after = without(std::mem::take(&mut after), added);
     let updated = after.get(instance_id).unwrap().clone();
     assert_ne!(updated.0, original.0);
     assert_eq!(updated.1, target_version);
@@ -584,7 +859,7 @@ fn exercise_oem_update(
     let restored = request(&updated, None).spawn(executable).unwrap().unwrap();
     reply_to_restore_dialog(restored.id(), true, || {});
     assert!(matches!(restored.wait().unwrap(), RestoreOutcome::Applied));
-    assert_eq!(bindings(), before);
+    assert_eq!(without(bindings(), added), before);
     println!(
         "OEM update installed and rolled back: {} -> {} -> {}.",
         original.1, target_version, original.1
@@ -617,6 +892,33 @@ fn reply_to_restore_dialog(process_id: u32, approve: bool, before_reply: impl Fn
         sleep(Duration::from_millis(50));
     }
     panic!("No restore confirmation appeared for process {process_id}");
+}
+
+/// Waits for the child's MB_OK error box (a dialog without a Yes button), returns its text and closes it. The box's only button is not
+/// always `IDOK`, and its HWND may equal the confirmation's, so `approve_with_point_watch` cannot be used here.
+fn dismiss_error_box(process_id: u32) -> String {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetDlgItem, GetWindowTextW, IDCANCEL, IDOK, IDYES,
+    };
+
+    for _ in 0..600 {
+        if let Some(window) = restore_dialog(process_id)
+            && unsafe { GetDlgItem(window as *mut std::ffi::c_void, IDYES) }.is_null()
+        {
+            // 0xFFFF is the id of a message box's text control.
+            let text = unsafe { GetDlgItem(window as *mut std::ffi::c_void, 0xFFFF) };
+            let mut buffer = [0u16; 1024];
+            let length =
+                unsafe { GetWindowTextW(text, buffer.as_mut_ptr(), buffer.len() as i32) } as usize;
+            assert!(
+                press(window, IDOK) || press(window, IDCANCEL),
+                "The error box has no OK button"
+            );
+            return String::from_utf16_lossy(&buffer[..length]);
+        }
+        sleep(Duration::from_millis(100));
+    }
+    panic!("No error box appeared for process {process_id}");
 }
 
 /// Stops the failure-prompt watcher of `approve_with_point_watch` when dropped.
@@ -740,6 +1042,11 @@ struct Fixture {
 
 impl Fixture {
     fn new(class: GUID, hardware_ids: &str) -> Self {
+        Self::with_compatible_ids(class, hardware_ids, None)
+    }
+
+    /// `hardware_ids` and `compatible_ids` are double-NUL-terminated lists, as `new` takes them.
+    fn with_compatible_ids(class: GUID, hardware_ids: &str, compatible_ids: Option<&str>) -> Self {
         let set = unsafe { SetupDiCreateDeviceInfoList(&class, null_mut()) };
         assert_ne!(set, INVALID_HANDLE_VALUE as HDEVINFO);
         let mut fixture = Self {
@@ -777,6 +1084,21 @@ impl Fixture {
             },
             "Set fixture hardware IDs",
         );
+        if let Some(compatible_ids) = compatible_ids {
+            let ids: Vec<u16> = compatible_ids.encode_utf16().collect();
+            check(
+                unsafe {
+                    SetupDiSetDeviceRegistryPropertyW(
+                        set,
+                        &mut fixture.device,
+                        SPDRP_COMPATIBLEIDS,
+                        ids.as_ptr().cast(),
+                        size_of_val(ids.as_slice()) as u32,
+                    )
+                },
+                "Set fixture compatible IDs",
+            );
+        }
         let mut id = [0u16; 256];
         let mut len = 0;
         check(

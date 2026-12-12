@@ -2,6 +2,7 @@ param(
     [ValidateSet('Build', 'Test', 'Clippy', 'Run', 'Check', 'Publish', 'TestBinding', 'TestRestart', 'TestUpgrade', 'TestPortable', 'TestLocalUpgrade')]
     [string]$Action = 'Build',
     [string]$OemFixture,
+    [string]$IncludeFixture,
     [string]$UpdateFixture,
     [string]$FromVersion,
     [string]$ToVersion
@@ -82,12 +83,12 @@ try {
                 break
             }
             $appBinary = $null
-            if ($OemFixture) {
+            if ($OemFixture -or $IncludeFixture) {
                 cargo build --locked --release --features tauri/custom-protocol --manifest-path $manifest
                 if ($LASTEXITCODE -ne 0) { throw 'Rust recovery helper build failed.' }
                 $appBinary = Join-Path $settings.CARGO_TARGET_DIR 'release/driver-updater.exe'
             }
-            & (Join-Path $PSScriptRoot 'tests/Invoke-SandboxBinding.ps1') -Binary $binary -LocalState $local -OemFixture $OemFixture -AppBinary $appBinary -UpdateFixture $UpdateFixture
+            & (Join-Path $PSScriptRoot 'tests/Invoke-SandboxBinding.ps1') -Binary $binary -LocalState $local -OemFixture $OemFixture -IncludeFixture $IncludeFixture -AppBinary $appBinary -UpdateFixture $UpdateFixture
         }
         'Run' { cargo run --locked --manifest-path $manifest }
         'Check' { cargo check --locked --manifest-path $manifest }

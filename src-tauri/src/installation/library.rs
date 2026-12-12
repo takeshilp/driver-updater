@@ -718,6 +718,7 @@ mod tests {
             problem_code: Some(0),
             parent_instance_id: None,
             service: None,
+            matching_device_id: None,
         });
         let before = tree(work.path());
         let needed = history::rollback_needed(work.path(), DEVICE, &snapshot).unwrap();

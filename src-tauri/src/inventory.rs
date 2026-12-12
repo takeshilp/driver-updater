@@ -52,6 +52,9 @@ pub struct Device {
     pub problem_code: Option<u32>,
     pub parent_instance_id: Option<String>,
     pub service: Option<String>,
+    /// The ID Windows matched when it chose the installed driver (`DEVPKEY_Device_MatchingDeviceId`): a hardware ID or a compatible ID.
+    #[serde(skip)]
+    pub matching_device_id: Option<String>,
 }
 
 pub fn scan() -> Result<InventorySnapshot, String> {
@@ -134,6 +137,7 @@ fn scan_inventory() -> io::Result<InventorySnapshot> {
             problem_code,
             parent_instance_id: properties.string(&DEVPKEY_Device_Parent)?,
             service: properties.string(&DEVPKEY_Device_Service)?,
+            matching_device_id: properties.string(&DEVPKEY_Device_MatchingDeviceId)?,
         });
     }
 
@@ -664,6 +668,7 @@ mod tests {
                     problem_code: None,
                     parent_instance_id: (index == 2).then(|| "private-instance-1".into()),
                     service: Some("PRIVATE-SERVICE".into()),
+                    matching_device_id: None,
                 })
                 .collect(),
         };

@@ -675,6 +675,7 @@ mod tests {
             problem_code: None,
             parent_instance_id: None,
             service: None,
+            matching_device_id: None,
         };
         let exact = find_match(&device, Some("pci\\ven_1234"), &[]).unwrap();
         assert_eq!(exact.kind, DriverCandidateMatchKind::HardwareId);

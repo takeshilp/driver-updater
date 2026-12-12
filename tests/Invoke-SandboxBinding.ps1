@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory)][string]$Binary,
     [Parameter(Mandatory)][string]$LocalState,
     [string]$OemFixture,
+    [string]$IncludeFixture,
     [string]$AppBinary,
     [string]$UpdateFixture,
     [switch]$Restart
@@ -22,6 +23,18 @@ if ($OemFixture) {
     Copy-Item -LiteralPath $fixture.FullName -Destination (Join-Path $inputDir 'oem') -Recurse
     Copy-Item -LiteralPath $AppBinary -Destination (Join-Path $inputDir 'driver-updater.exe')
 }
+if ($IncludeFixture) {
+    # Two signed packages whose INFs include in-box INFs (copied from the PC's driver store into .local, never committed).
+    $include = Get-Item -LiteralPath $IncludeFixture
+    foreach ($leaf in 'speakers\SteamStreamingSpeakers.inf', 'microphone\SteamStreamingMicrophone.inf') {
+        if (-not $include.PSIsContainer -or -not (Test-Path -LiteralPath (Join-Path $include.FullName $leaf) -PathType Leaf)) {
+            throw "Expected $leaf in the include fixture."
+        }
+    }
+    if (-not $AppBinary) { throw 'The include test needs the elevated app binary (-AppBinary).' }
+    Copy-Item -LiteralPath $include.FullName -Destination (Join-Path $inputDir 'include') -Recurse
+    Copy-Item -LiteralPath $AppBinary -Destination (Join-Path $inputDir 'driver-updater.exe') -Force
+}
 if ($UpdateFixture) {
     if (-not $OemFixture) { throw 'An update test also needs the original OEM package.' }
     $extension = [IO.Path]::GetExtension($UpdateFixture).ToLowerInvariant()
@@ -34,6 +47,13 @@ if ($Restart) {
 # The restore point test needs System Protection on in the guest; what Windows reports about the points is kept in point.log before exit.txt.
 $pointBefore = ''
 $pointAfter = ''
+$includeStep = ''
+if ($IncludeFixture) {
+    $includeStep = @"
+    `$second = Start-Process -FilePath C:\BindingTest\binding-test.exe -ArgumentList 'restores_an_include_package_bound_by_a_compatible_id','--ignored','--nocapture' -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput C:\BindingResult\include.log -RedirectStandardError C:\BindingResult\include-error.log
+    if (`$exitCode -eq 0) { `$exitCode = `$second.ExitCode }
+"@
+}
 if ($OemFixture) {
     $pointBefore = "    try { Enable-ComputerRestore -Drive 'C:\' } catch { 'Enable-ComputerRestore: ' + `$_ | Set-Content C:\BindingResult\point.log }"
     $pointAfter = "    try { Get-ComputerRestorePoint | Format-List * | Out-File -Append -Encoding UTF8 C:\BindingResult\point.log } catch { 'Get-ComputerRestorePoint: ' + `$_ | Out-File -Append -Encoding UTF8 C:\BindingResult\point.log }"
@@ -45,7 +65,9 @@ try {
 $pointBefore
     `$process = Start-Process -FilePath C:\BindingTest\binding-test.exe -ArgumentList 'installs_and_rolls_back_a_single_virtual_device','--ignored','--nocapture' -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput C:\BindingResult\test.log -RedirectStandardError C:\BindingResult\error.log
 $pointAfter
-    Set-Content -LiteralPath C:\BindingResult\exit.txt -Value `$process.ExitCode
+    `$exitCode = `$process.ExitCode
+$includeStep
+    Set-Content -LiteralPath C:\BindingResult\exit.txt -Value `$exitCode
 } catch {
     Set-Content -LiteralPath C:\BindingResult\test.log -Value `$_
     Set-Content -LiteralPath C:\BindingResult\exit.txt -Value 1
@@ -82,7 +104,7 @@ if ($running.Count) {
 }
 try {
     Start-Process -FilePath (Join-Path $env:windir 'System32/WindowsSandbox.exe') -ArgumentList ('"' + $config + '"') -WindowStyle Hidden
-    $timeout = if ($Restart) { 120 } elseif ($OemFixture) { 300 } else { 90 }
+    $timeout = if ($Restart) { 120 } elseif ($IncludeFixture) { 480 } elseif ($OemFixture) { 300 } else { 90 }
     $deadline = [DateTime]::UtcNow.AddSeconds($timeout)
     while (-not (Test-Path -LiteralPath $exitFile -PathType Leaf)) {
         if ([DateTime]::UtcNow -ge $deadline) { throw "Windows Sandbox returned no result. Session: $session" }
@@ -110,6 +132,15 @@ try {
     }
     if ($OemFixture -and $log -notmatch 'OEM backup restored:') {
         throw "Sandbox OEM restore did not run. Session: $session"
+    }
+    if ($IncludeFixture) {
+        $includeLog = Get-Content -LiteralPath (Join-Path $outputDir 'include.log') -Raw
+        Write-Host $includeLog
+        $includeErrors = Join-Path $outputDir 'include-error.log'
+        if (Test-Path -LiteralPath $includeErrors -PathType Leaf) { Get-Content -LiteralPath $includeErrors -Encoding UTF8 | Write-Host }
+        if ($includeLog -notmatch 'test result: ok\. 1 passed;' -or $includeLog -notmatch 'Compatible-ID restore verified:') {
+            throw "Sandbox include/compatible-ID test failed. Session: $session"
+        }
     }
     $pointLog = Join-Path $outputDir 'point.log'
     if (Test-Path -LiteralPath $pointLog -PathType Leaf) {

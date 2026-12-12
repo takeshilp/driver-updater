@@ -272,6 +272,7 @@ mod tests {
             problem_code: Some(0),
             parent_instance_id: None,
             service: None,
+            matching_device_id: None,
         }
     }
 

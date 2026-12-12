@@ -1,0 +1,58 @@
+[Version]
+Signature="$CHICAGO$"
+Class=MEDIA
+Provider=%Provider%
+ClassGUID={4d36e96c-e325-11ce-bfc1-08002be10318}
+DriverVer=07/20/2017,17.56.13.764
+CatalogFile=SteamStreamingSpeakers.cat
+
+[SourceDisksNames]
+222="SteamStreamingSpeakers Driver Disk","",222
+
+[SourceDisksFiles]
+SteamStreamingSpeakers.sys=222
+
+[Manufacturer]
+%Manufacturer%=SteamStreamingSpeakersDevice,NTamd64
+
+[SteamStreamingSpeakersDevice.NTamd64]
+%SteamStreamingSpeakers.DeviceDesc%=SteamStreamingSpeakers,ROOT\SteamStreamingSpeakers
+
+[DestinationDirs]
+SteamStreamingSpeakers.CopyList=10,system32\drivers
+
+[SteamStreamingSpeakers.CopyList]
+SteamStreamingSpeakers.sys
+
+[SteamStreamingSpeakers.I.Wave]
+AddReg=SteamStreamingSpeakers.I.Wave.AddReg
+
+[SteamStreamingSpeakers.I.Wave.AddReg]
+HKR,,FriendlyName,,%SteamStreamingSpeakers.Wave.szPname%
+
+[SteamStreamingSpeakers.NT]
+Include=ks.inf,wdmaudio.inf
+Needs=KS.Registration, WDMAUDIO.Registration
+CopyFiles=SteamStreamingSpeakers.CopyList
+
+[SteamStreamingSpeakers.NT.Interfaces]
+AddInterface=%KSCATEGORY_AUDIO%,%KSNAME_Wave%,SteamStreamingSpeakers.I.Wave
+
+[SteamStreamingSpeakers.NT.Services]
+AddService=SteamStreamingSpeakers,0x00000002,SteamStreamingSpeakers_Service_Inst
+
+[SteamStreamingSpeakers_Service_Inst]
+DisplayName=%SteamStreamingSpeakers.SvcDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%10%\system32\drivers\SteamStreamingSpeakers.sys
+
+[Strings]
+Provider="Valve Corporation"
+Manufacturer="Valve Corporation Audio DDK"
+SteamStreamingSpeakers.DeviceDesc="Steam Streaming Speakers"
+SteamStreamingSpeakers.Wave.szPname="Steam Streaming Speakers Wave"
+KSCATEGORY_AUDIO="{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSNAME_Wave="Wave"
+SteamStreamingSpeakers.SvcDesc="Steam Streaming Speakers"

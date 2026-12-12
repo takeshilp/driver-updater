@@ -29,6 +29,8 @@ pub(super) struct PreparedBinding<'a> {
     target: BindingTarget,
     update_backup: Option<UpdateBackup<'a>>,
     instance_id: &'a str,
+    /// The ID Windows matched for the driver being restored (from the backup manifest); None for an update and for older copies.
+    matching_id: Option<String>,
     current_inf: &'a str,
     current_version: &'a str,
 }
@@ -92,6 +94,7 @@ impl<'a> PreparedBinding<'a> {
             target,
             update_backup: None,
             instance_id,
+            matching_id: manifest.matching_device_id,
             current_inf,
             current_version,
         })
@@ -159,6 +162,7 @@ impl<'a> PreparedBinding<'a> {
             target: BindingTarget::Oem(fingerprint.to_owned()),
             update_backup: Some(backup),
             instance_id,
+            matching_id: None,
             current_inf,
             current_version,
         })
@@ -176,6 +180,7 @@ impl<'a> PreparedBinding<'a> {
             target,
             update_backup,
             instance_id,
+            matching_id,
             current_inf,
             current_version,
             ..
@@ -208,6 +213,7 @@ impl<'a> PreparedBinding<'a> {
             BindingTarget::Oem(fingerprint) => {
                 let reservation = StagedOem::new(&private.0.join("package").join(&inf_name))?;
                 let published = reservation.name.clone();
+                let already_stored = reservation.existing;
                 staged = Some(reservation);
                 let stored =
                     oem_source(&published).ok_or("Windows не вернула путь к принятому пакету.")?;
@@ -219,10 +225,20 @@ impl<'a> PreparedBinding<'a> {
                     .drivers
                     .first()
                     .ok_or("Принятый Windows INF не найден.")?;
-                let evidence = accepted.candidates.iter().find(|target| {
-                    target.match_kind == "hardware"
-                        && target.instance_id.eq_ignore_ascii_case(instance_id)
-                });
+                let evidence = accepted
+                    .candidates
+                    .iter()
+                    .find(|target| super::binds(target, instance_id, matching_id.as_deref()));
+                // shortcut: a compatible-ID restore needs the package still in the driver store (Windows keeps old packages after an
+                // update unless someone deletes them); allow re-staging only with a binding that does not trust the manifest's ID, e.g.
+                // the ID Windows reports for the staged package on this device
+                if !already_stored && evidence.is_some_and(|target| target.match_kind != "hardware")
+                {
+                    return Err("Копия привязана по совместимому ИД, а её пакета уже нет в хранилище Windows. Восстановление не выполнено.".into());
+                }
+                // shortcut: an update package listing other-architecture files in SourceDisksFiles is refused here, after staging, because
+                // Windows drops those files and the fingerprint differs; exclude files copied only by other-platform sections from the
+                // evidence (or accept a same-hash subset) when such a catalog package is wanted
                 if !accepted.files_verified
                     || !accepted.issues.is_empty()
                     || !accepted
@@ -473,6 +489,8 @@ impl Drop for RecoveryScratch {
 
 pub(super) struct StagedOem {
     pub(super) name: String,
+    /// `SetupCopyOEMInfW` found the package already in the driver store (it was not added by this call).
+    pub(super) existing: bool,
     keep: bool,
 }
 
@@ -513,6 +531,7 @@ impl StagedOem {
             .ok_or("Windows не вернула имя OEM-пакета.")?;
         Ok(Self {
             name: name.to_ascii_lowercase(),
+            existing,
             keep: existing,
         })
     }

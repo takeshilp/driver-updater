@@ -1,0 +1,52 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider=%AMD%
+DriverVer=12/12/2025, 25.10.0.5
+CatalogFile=amdfendr.cat
+
+[DestinationDirs]
+Drivers_Dir = 13
+
+[SourceDisksNames.amd64]
+1 = %DISK_NAME%,,,""
+
+[SourceDisksFiles]
+amdfendr.sys  = 1,,
+amdfendrmgr.sys = 1,,
+
+[Manufacturer]
+%AMD% = AMDFENDR_KM, NTAMD64.10.0...16299
+
+[AMDFENDR_KM.NTAMD64.10.0...16299]
+%AMDFENDR_Desc%=AMDFENDR_INSTALL, ROOT\AMDLOG
+
+[AMDFENDR_INSTALL]
+CopyFiles=Drivers_Dir
+
+[Drivers_Dir]
+amdfendr.sys,,,,0x00004000
+amdfendrmgr.sys
+
+[AMDFENDR_INSTALL.Services]
+AddService = amdfendr,0x00000002,amdfendr_ServiceInstallSection
+
+[amdfendr_ServiceInstallSection]
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\amdfendr.sys
+
+[AMDFENDR_INSTALL.CoInstallers]
+AddReg=AMDFENDR_INSTALL_CoInstaller_AddReg
+CopyFiles=AMDFENDR_INSTALL_CoInstaller_CopyFiles
+
+[AMDFENDR_INSTALL_CoInstaller_AddReg]
+
+[AMDFENDR_INSTALL_CoInstaller_CopyFiles]
+
+[Strings]
+AMD = "Advanced Micro Devices, Inc."
+AMDFENDR_Desc = "AMD Crash Defender"
+DISK_NAME = "AMD Crash Defender Install Disk"

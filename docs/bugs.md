@@ -60,15 +60,58 @@ Verified ones only: symptom -> cause -> fix -> how it was verified. Codex-era fi
 - Verified: unit test `backup_space_rule_table` for the limit and the space rule; the folder size and free-space readers by `folder_size_sums_nested_files`.
   The measurement (50 devices, 45 packages, 2.94 GB NVIDIA) was read-only on 2026-12-11. The host run of the batch needs the owner's consent (see `development.md`).
 
-## Most third-party drivers cannot be backed up, so they cannot be updated either (2026-12-12, open)
+## Most third-party drivers could not be backed up, so they could not be updated either (2026-12-12, fixed in 1.4.0 item 4)
 - Symptom: the host test of "Сохранить все драйверы" (owner-approved, a tempdir copy) saved 19 of 50 devices on the owner's PC; 30 failed
   with "Пакет текущего драйвера не прошёл проверку файлов, класса, аппаратного ID или версии", 1 was over 1 GiB (NVIDIA). A backup is required
-  before an update, so these devices cannot be updated through the app at all.
-- Causes (temporary diagnostic print in `backup_current`, not committed): 26 devices get `unsupported_layout` from `inf::Inf::layout`, which
-  rejects any INF with `Include`/`Needs`/`CopyINF`/`CopyFilesOnly`, an empty copy section, or a copied file missing from `SourceDisksFiles`
-  (common: HID drivers include `input.inf`, audio drivers `ks.inf`/`wdmaudio.inf`); 4 AMD devices are bound through a compatible id while the
-  backup check requires a hardware-id candidate.
-- Fix: roadmap 1.4.0 item 4 (dev cycle with a Fable critic: package verification and binding are touched).
+  before an update, so these devices could not be updated through the app at all.
+- Causes: 26 devices got `unsupported_layout` from `inf::Inf::layout`, which walked **every** section of the INF and refused `Include`/`Needs`
+  (HID drivers include `input.inf`, audio drivers `ks.inf`/`wdmaudio.inf`, UMDF drivers `wudfrd.inf`), an empty or undefined copy section
+  (`amdfendr.inf`), and a copied file missing from `SourceDisksFiles` (Win9x/IA64/ARM64 sections of `ch341ser.inf`, `logi_*`), and demanded every
+  `SourceDisksFiles` entry on disk (the store keeps only the files this architecture copies: CH340 lacks `CH341SER.SYS`, `nvvad` lacks `nvvad32v.sys`).
+  4 AMD devices (+1 Razer) are bound through a compatible id (`DEVPKEY_Device_MatchingDeviceId` is one of the compatible ids) while the backup,
+  restore, elevated child and reconcile checks all required a hardware-id candidate.
+- Fix, layouts (`packages/inf.rs`): only sections Windows runs here count (the install sections `models()` resolves, `ClassInstall32`, their
+  `.CoInstallers/.HW/.Services/.Interfaces/.Wdf/.Components/.Software/.Filters` and the install-interface sections of `AddInterface` field 3).
+  `Include` must name a regular file `%windir%\INF\<name>` that `SetupVerifyInfFileW` scores `SIGNERSCORE_INBOX`; `Needs` must name a section of
+  an included INF and must not be defined in the INF itself (Windows merges same-named sections, which would hide copied files); an empty copy
+  section is fine, an undefined one is not; `CopyINF`/`CopyFilesOnly` stay refused. `Layout.optional` holds the `SourceDisksFiles` entries no
+  reachable section copies: verified against the catalog when present, skipped when absent. For a package whose listed files are all present
+  the evidence (`driver.files`) is identical to before, so old backups, bundles and journal fingerprints still verify. A backup also refuses a store
+  folder holding a catalog-signed file the evidence lacks (`has_unlisted_signed_file`), so a file Windows staged by a mechanism the walk does not
+  see is detected instead of silently dropped from the copy.
+- Fix, compatible ids: `installation::binds` accepts a hardware candidate or a candidate whose matched id equals the device's
+  `matching_device_id`. The backup manifest records it (`matchingDeviceId`, schema 2 unchanged; older copies read as `None` and bind by hardware id
+  only), `inspect_recovery_package` and `history::matches_driver` use `binds`. The elevated child accepts a compatible binding only when
+  `SetupCopyOEMInfW` reported the package already in the driver store (`StagedOem::existing`), so the manifest cannot bring a new package of
+  another vendor in through a generic compatible id; after the package was deleted the restore is refused ("... её пакета уже нет в хранилище Windows").
+  `preview` still blocks an **update** matched only by a compatible id.
+- Known limits: an update package listing other-architecture files in `SourceDisksFiles` (a CH340 CAB with `CH341SER.SYS`) is now inspected, but
+  `apply()` refuses the staged copy because Windows drops those files and the fingerprint differs (before: refused at inspection). The installed
+  CH340 driver on the owner's PC is still not backed up, for another reason: its `CH341SER.CAT` fails `WinVerifyTrust` with 0x800B0100 (no
+  signature), so `catalog_untrusted` refuses it, as it should. `CopyINF` packages (only the NVIDIA display driver here, over 1 GiB anyway) are still refused.
+- Sandbox test pitfall (found by the first sandbox run of `restores_an_include_package_bound_by_a_compatible_id`): symptom, `exercise_oem_update`
+  failed `assert_eq!(after, before)` with one extra device, `ROOT\STEAMSTREAMINGSPEAKERS\0000` bound to the speakers package (71 entries against 70),
+  everything else equal. Cause: the real Steam INFs carry `[DeviceInstall32] AddDevice = ROOT\SteamStreaming...\0000,,...`, so installing the
+  package makes Windows create that root device; it is the package's effect, not a binding change by the app. Fix (test only, no product check
+  changed): `exercise_oem_update` takes the instance ids to leave out of its comparisons (`added`, read from the fixture INFs' `AddDevice` lines by
+  `added_devices`, no wildcard), prints each one it saw, and the include test removes them (`remove_devices`) before the microphone package is
+  uninstalled and again at the end, then compares the whole device map exactly. The old tests pass `&[]` and keep their exact comparison.
+- Second sandbox pitfall: the negative step (restore the compatible-id copy after its package left the store) hung until the 480 s timeout. The
+  child refused correctly but showed its MB_OK error box ("Изменение драйвера"), which nothing answered, so `wait` never returned; a window dump
+  showed the box open for the whole run, and `approve_with_point_watch` did not close it either (it skips the confirmation's HWND and presses only
+  IDNO/IDOK). Fix (test only): `dismiss_error_box` waits for a dialog of the child without a Yes button, reads its text (control 0xFFFF), presses
+  IDOK or IDCANCEL; the test now also asserts the text says the package is gone from the store.
+- Verified in Windows Sandbox (`.\dev.ps1 TestBinding -IncludeFixture .local/include-oem-fixture`, session
+  `sandbox-binding-3d577c0339f34ab18f6554efb69f01a0`, 2026-12-12): compatible-id binding with problem code 0, offline set and bundle, OEM update
+  8.33.15.17 -> 17.56.13.764 and rollback, compatible-id restore of the Include package, the refusal after the package left the store, and every
+  other device binding unchanged.
+- Verified: unit tests in `packages/inf.rs` (one per rule, fixtures in `src-tauri/fixtures/inf/` from real signed INFs), `packages.rs`
+  (optional files: full path list equal to the old evidence when all are present), `installation.rs` (`binds` table, manifest without the key,
+  completeness guard). Read-only probe on this PC (layout only, no catalog check): of the 131 `oemN.inf` in `C:\Windows\INF`, 124 lay out as supported; the
+  other 7 are `oem127` (`CopyINF`), `oem68` (includes its own INF) and `oem17/41/53/55/84`, which fail on a `\x64` source subdirectory (an error
+  the old code had too; whether a present device uses them was not checked). Host batch run (owner-approved,
+  2026-12-12): 50 devices, 48 saved (was 19), 1 too large (NVIDIA display, 2.94 GB), 1 failed (CH340, untrusted catalog, see above), existing
+  copies untouched. The sandbox test `restores_an_include_package_bound_by_a_compatible_id` is run by the dispatcher (see `development.md`).
 
 ## Deleting a backup copy that another program holds open (2026-12-12, behaviour, handled)
 - Symptom (expected by the plan, checked by `delete_never_leaves_a_listed_half_copy`): a file inside `backup-<id>` open without delete sharing.

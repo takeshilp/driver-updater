@@ -496,6 +496,7 @@ mod tests {
             problem_code: None,
             parent_instance_id: None,
             service: None,
+            matching_device_id: None,
         }
     }
 

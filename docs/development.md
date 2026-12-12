@@ -13,14 +13,22 @@
 ## Tests
 | What | Command | Notes |
 |---|---|---|
-| Unit | `.\dev.ps1 Test` | ~1 min cold; 94 pass, 8 ignored (2026-12-12) |
+| Unit | `.\dev.ps1 Test` | ~1 min cold; 106 pass, 9 ignored (2026-12-12) |
 | Lint | `.\dev.ps1 Clippy` | `-D warnings`, also in CI |
 | UI | build with `--features tauri/custom-protocol`, then `node tests/queue-webview.mjs` | Launches the debug exe hidden with a CDP port, fakes Tauri calls for destructive paths, ~5 s. Leaves `.local/queue-webview-*` |
-| Driver install/rollback | `.\dev.ps1 TestBinding [-OemFixture <dir> -UpdateFixture <cab/zip>]` | Windows Sandbox only, synthetic device; leaves `.local/sandbox-binding-*`. With `-OemFixture` it also makes a real restore point (`docs/restore-point.md`); host timeout 300 s |
+| Driver install/rollback | `.\dev.ps1 TestBinding [-OemFixture <dir> -UpdateFixture <cab/zip>] [-IncludeFixture <dir>]` | Windows Sandbox only, synthetic device; leaves `.local/sandbox-binding-*`. With `-OemFixture` it also makes a real restore point (`docs/restore-point.md`); host timeout 300 s. With `-IncludeFixture` it also runs `restores_an_include_package_bound_by_a_compatible_id` (log `include.log`); timeout 480 s |
 | Restart recovery | `.\dev.ps1 TestRestart` | Windows Sandbox |
 | Portable self-update | `.\dev.ps1 Publish`, then `TestPortable` / `TestLocalUpgrade -FromVersion x.y.z` / `TestUpgrade` | Needs signed release assets in `.local/release/<version>` |
 | Performance | `node tests/queue-webview.mjs --inventory-performance`, `--queue-performance`, `--windows-update-performance` | Live, read-only |
 
+`-IncludeFixture` takes a folder with `speakers\SteamStreamingSpeakers.inf` and `microphone\SteamStreamingMicrophone.inf` (two WHQL-signed root-enumerated
+audio packages that `Include=ks.inf,wdmaudio.inf`), copied from this PC's driver store into the ignored `.local/include-oem-fixture/` (never committed):
+`steamstreamingspeakers.inf_amd64_*` -> `speakers`, `steamstreamingmicrophone.inf_amd64_*` -> `microphone` under `C:\Windows\System32\DriverStore\FileRepository`
+(without the PNF). It needs the elevated app binary, so the run builds the release exe like `-OemFixture`. The first run doubles as the feasibility check
+(portcls must start the driver on a root device in the guest); if the outcome is `Partial`/`RestartRequired` with a problem code in the log, switch the pair
+(Virtual Desktop Audio `vdvad.inf`, Oculus VAD, or a UMDF pair with `wudfrd.inf`), never the `Applied` assertion.
+Host measure of the INF layout rules (owner-approved, read-only for drivers, tempdir): `backs_up_every_oem` below; before item 4: 50 devices, 19 saved,
+30 failed, 1 too large; expected now 49 saved, 0 failed, 1 too large (NVIDIA display), and 49 `already_saved` on the second run.
 The ignored unit tests are the sandbox, portable-upgrade and live GitHub release tests; run them only through `dev.ps1`.
 One ignored test, `installation::backup_all::tests::backs_up_every_oem_device_without_touching_existing_copies`, needs the owner's consent: it
 copies every installed OEM driver package (about 130 MB here, the 2.9 GB NVIDIA package is refused) into a tempdir under `.local/tmp` through the real
