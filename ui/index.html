@@ -130,10 +130,10 @@
           <p id="updates-meta" class="page-meta label"></p>
         </div>
         <div class="actions">
-          <button id="start-queue-batch" class="button" type="button" hidden>Выбрать несколько</button>
+          <button id="start-queue-batch" class="button" type="button" data-icon="&#xE762;" hidden>Выбрать несколько</button>
           <button id="cancel-search" class="button" type="button" hidden>Отменить поиск</button>
           <button id="retry-update-search" class="button secondary" type="button" hidden>Повторить поиск</button>
-          <button id="search-updates" class="button primary" type="button">Проверить обновления</button>
+          <button id="search-updates" class="button secondary" type="button" data-icon="&#xE72C;">Проверить обновления</button>
         </div>
       </header>
       <div class="toolbar">
@@ -144,19 +144,16 @@
         <select id="update-provider" class="plan-device" aria-label="Поставщик" title="Поставщик">
           <option value="">Все поставщики</option>
         </select>
-        <button id="show-hidden-updates" class="button" type="button" aria-pressed="false" disabled>Показать скрытые</button>
+        <button id="show-hidden-updates" class="button" type="button" aria-pressed="false" data-icon="&#xED1A;" disabled>Показать скрытые</button>
+        <button id="reset-update-filters" class="button secondary" type="button" hidden>Сбросить фильтры</button>
         <select id="update-sort" class="plan-device" aria-label="Сортировка" title="Сортировка">
           <option value="">Как в Windows Update</option>
           <option value="name">По имени</option>
+          <option value="size">По размеру пакета</option>
           <option value="date">По дате драйвера</option>
         </select>
       </div>
       <p id="update-status" class="status" role="status">Ожидание списка устройств…</p>
-      <div id="queue-batch-tools" class="tools" hidden>
-        <button id="review-queue-batch" class="button primary" type="button" disabled>Просмотреть набор</button>
-        <button id="cancel-queue-batch" class="button" type="button">Отменить выбор</button>
-        <p id="queue-batch-count" class="status" role="status"></p>
-      </div>
       <p id="queue-batch-status" class="status" role="status"></p>
       <div id="update-device-context" class="tools" hidden>
         <span id="update-device-name" class="label"></span>
@@ -169,9 +166,15 @@
           <p id="update-empty" class="empty">Нажмите «Проверить обновления»</p>
         </section>
         <section class="card detail-card" aria-labelledby="update-details-title">
-          <h2 id="update-details-title">Сведения о драйвере</h2>
+          <h2 id="update-details-title" class="sr-only">Сведения о драйвере</h2>
           <div id="update-details" class="details" tabindex="0"></div>
           <div id="update-actions" class="tools update-actions" hidden></div>
+          <div id="queue-batch-tools" class="tools" hidden>
+            <p id="queue-batch-count" class="status" role="status"></p>
+            <ul id="queue-batch-pairs" class="queue-batch-summary" hidden></ul>
+            <button id="review-queue-batch" class="button primary" type="button" disabled>Просмотреть набор</button>
+            <button id="cancel-queue-batch" class="button" type="button">Отменить выбор</button>
+          </div>
         </section>
       </div>
       <dialog id="queue-batch-dialog" class="card queue-batch-dialog" aria-labelledby="queue-batch-title" aria-describedby="queue-batch-description">

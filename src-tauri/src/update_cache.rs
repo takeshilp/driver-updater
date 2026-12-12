@@ -41,6 +41,8 @@ pub(crate) struct CachedCandidate {
     title: String,
     provider: Option<String>,
     date: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
     driver_class: Option<String>,
     is_optional: Option<bool>,
     auto_selection: Option<UpdateSelection>,
@@ -55,6 +57,7 @@ impl From<&DriverCandidate> for CachedCandidate {
             title: candidate.title.clone(),
             provider: candidate.provider.clone(),
             date: candidate.date.clone(),
+            size: candidate.size,
             driver_class: candidate.driver_class.clone(),
             is_optional: candidate.is_optional,
             auto_selection: candidate.auto_selection,
@@ -75,6 +78,9 @@ impl CachedCandidate {
                 .security_severity
                 .as_deref()
                 .is_none_or(|value| matches!(value, "critical" | "important" | "moderate" | "low"))
+            && self
+                .size
+                .is_none_or(|size| (1..=crate::updates::MAX_UPDATE_SIZE).contains(&size))
             && short(&self.title)
             && optional(&self.provider)
             && optional(&self.date)
@@ -226,6 +232,7 @@ mod tests {
                 provider: Some("Intel".into()),
                 version: None,
                 date: Some("2025-03-01T00:00:00.000".into()),
+                size: Some(40_265_318),
                 driver_class: Some("Net".into()),
                 is_optional: Some(true),
                 auto_selection: Some(UpdateSelection::Never),
@@ -271,7 +278,11 @@ mod tests {
         assert_eq!(cache.candidates[0].title, "Intel - Net - 2.0.0.0");
         assert_eq!(cache.candidates[0].key.as_deref(), Some(KEY));
         assert_eq!(cache.candidates[0].matches[0].instance_id, DEVICE);
+        assert_eq!(cache.candidates[0].size, Some(40_265_318));
         let raw = std::fs::read_to_string(work.path().join(FILE)).unwrap();
+        // The file is pretty-printed; compare without whitespace.
+        let compact: String = raw.split_whitespace().collect();
+        assert!(compact.contains("\"size\":40265318"));
         for forbidden in [
             "download.windowsupdate.com",
             "packageKey",
@@ -283,6 +294,16 @@ mod tests {
         let before = std::fs::read(work.path().join(FILE)).unwrap();
         save(work.path(), &snapshot(), &result(true)).unwrap();
         assert_eq!(std::fs::read(work.path().join(FILE)).unwrap(), before);
+    }
+
+    #[test]
+    fn cache_without_size_loads() {
+        let work = saved();
+        edit(work.path(), |v| {
+            v["candidates"][0].as_object_mut().unwrap().remove("size");
+        });
+        let cache = load(work.path(), &snapshot()).unwrap();
+        assert_eq!(cache.candidates[0].size, None);
     }
 
     #[test]
@@ -318,7 +339,7 @@ mod tests {
         std::fs::create_dir(path(&work)).unwrap();
         assert!(load(work.path(), &snapshot()).is_none());
 
-        let hostile: [fn(&mut Value); 8] = [
+        let hostile: [fn(&mut Value); 14] = [
             |v| v["version"] = json!(2),
             |v| v["candidates"][0]["key"] = json!("bad"),
             |v| v["candidates"][0]["securitySeverity"] = json!("__proto__"),
@@ -333,6 +354,12 @@ mod tests {
                 let first = v["candidates"][0]["matches"][0].clone();
                 v["candidates"][0]["matches"] = Value::Array(vec![first; MAX_MATCHES + 1]);
             },
+            |v| v["candidates"][0]["size"] = json!(u64::MAX),
+            |v| v["candidates"][0]["size"] = json!(crate::updates::MAX_UPDATE_SIZE + 1),
+            |v| v["candidates"][0]["size"] = json!(-1),
+            |v| v["candidates"][0]["size"] = json!("1"),
+            |v| v["candidates"][0]["size"] = json!(0),
+            |v| v["candidates"][0]["size"] = json!(1.5),
         ];
         for change in hostile {
             let work = saved();

@@ -3,9 +3,11 @@
 ## Code map (`src-tauri/src`)
 - `main.rs`: Tauri commands, `AppState`, `CheckedView` (current snapshot, inspected package, Windows Update result, queue plan), offline sets.
 - `inventory.rs`: device scan through SetupAPI and device properties (`InventorySnapshot`, `Device`, problem codes).
-- `updates.rs`: Windows Update Agent COM search for driver updates, cancellable; `UpdateWarning`, partial results.
+- `updates.rs`: Windows Update Agent COM search for driver updates, cancellable; `UpdateWarning`, partial results. A candidate carries `size`
+  (WUA `MaxDownloadSize` in bytes, display only, `None` unless a whole number in 1..=`MAX_UPDATE_SIZE` = 4 GiB; it is the whole update's figure, not the one CAB the app fetches).
 - `update_rules.rs`: hidden updates (`.data/update-rules`).
 - `update_cache.rs`: last complete Windows Update result, shown at start (`.data/updates-cache.json`); display only, never used for downloads.
+  Candidates may carry `size` (optional, `#[serde(default)]`, bounded in `valid()`; `VERSION` stays 1: a 1.4.x file loads with no size, 1.4.x drops the field).
 - `device_profile.rs`: device profile export and reading the catalog id from a profile (opens the catalog in the browser).
 - `catalog.rs`: Microsoft Update Catalog search inside the app. `search_catalog(instance_id)` queries `Search.aspx` by the device's ids (up to 4,
   most specific first, stops at the first with rows), parses the first page (25 rows, one linear pass, `MAX_ROWS` 100), merges the per-Windows-release
@@ -47,7 +49,7 @@
   (0.8.1+ also check the signed manifest the installer writes). 0.1.0 (.NET) needs `DriverUpdater.App.*` and rejects such a release before
   activation (before `versions/<v>` and `active-version.txt`) with an update error. `root()` still accepts a 0.1.0 root.
 
-UI: `ui/index.html`, `ui/styles.css`, `ui/theme.js` (appearance, a `<head>` script without `defer` so the saved theme is on `<html>` before the first paint), `ui/app.js` (one file, ~3700 lines; Russian strings inline). Tests: `tests/queue-webview.mjs`, sandbox scripts.
+UI: `ui/index.html`, `ui/styles.css`, `ui/theme.js` (appearance, a `<head>` script without `defer` so the saved theme is on `<html>` before the first paint), `ui/app.js` (one file, ~3900 lines; Russian strings inline). Tests: `tests/queue-webview.mjs`, sandbox scripts.
 
 UI shell (redesign slice 1, `docs/design/redesign.md`): a body grid of title bar (workspace column only: window controls) + full-height
 `nav.sidebar` + `main.app`. The sidebar holds the brand (a drag region), the five sections as a vertical `role=tablist` of `.nav-item[role=tab]`
@@ -67,6 +69,21 @@ Appearance (slice 2): colours are CSS tokens defined in three blocks, `:root, [d
 window from a popover inside `header.window-bar`). «Прозрачная» is a gradient backdrop on `<html>` plus a translucent `--bg` on `body`, not
 real window blur. A theme switch touches only `<html>` attributes and the popover, never the app's DOM. Overlays use `--overlay`, cards
 `--surface`, fields and non-primary buttons `--raised` with a 3:1 `--control-line` outline, selection `--accent-soft` plus a 1 px `--accent` border.
+
+Updates workspace (slice 3): `resultList`'s `describe` may return `trailing` (right-aligned version), `mark: "chevron"` or `checked: true|false|null`
+(checkbox glyph `.row-check` + `aria-checked` on the `role=option` row; `null` draws none); the update list uses all three, other lists none.
+Update rows are 72 px (`#update-list .row`, the selected one has a fill and a 3 px stripe, no border). The detail panel (`#update-details`,
+built in the show callback of `updateResults` and `appendUpdatePackage`) is, in order: `.detail-hero`, `.version-compare` (installed from
+`devicesById`, available = the candidate's version or the one in the Windows Update title, versions wrapped between components with `<wbr>`),
+`.update-facts` (provider, size from `size`, date), `.update-package` (target and file selects, `.update-evidence` statement with `data-tone`,
+exact only for a `HardwareId` target), `.detail-links` (`#update-rule-toggle` and `#update-technical-toggle` open `#update-rule-actions` and
+`#update-technical`, `aria-expanded`/`aria-controls`); the fixed bottom `#update-actions` holds the consequence line and the buttons.
+«Открыть в каталоге Microsoft» is created only by `appendUpdatePackage` (never for cached or hidden rows) and sits under «Сведения» when a package
+exists. `showEvidence()` keeps «В очередь» disabled (`data-unavailable`, kept by `updateActions()`) while a driver for the device is queued and says
+why in the statement note; `renderQueue()` ends with `refreshShownUpdate?.()` so any queue change redraws it. Batch mode: `#queue-batch-tools`
+(count, `#queue-batch-pairs` summary, review and cancel) lives in the detail card; a row's checkbox or Space toggles an unambiguous candidate
+(`toggleBatchCandidate`, one eligible device and one file), otherwise the choice is made on the panel. The review dialog still confirms the add.
+Icons on buttons are CSS (`data-icon` + `::before`).
 
 ## Binding chain
 Every destructive call is bound to what the user saw: an inspection id (random, per inspection) and `Arc` identity of the package report, the

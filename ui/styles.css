@@ -329,7 +329,7 @@ h3 { font-size: 15px; }
 }
 .count:empty { display: none; }
 .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-height: 40px; }
-.toolbar .search { flex: 1 1 16rem; }
+.toolbar .search { flex: 1 1 10rem; }
 .toolbar .plan-device { flex: 0 1 auto; }
 .page-body { display: flex; flex-direction: column; gap: 9px; flex: 1; min-height: 0; }
 .actions, .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
@@ -446,17 +446,82 @@ input[type="search"] { padding-left: 38px; }
 .catalog-results .button { min-height: 32px; margin-top: 6px; }
 .device-identifiers summary { cursor: pointer; font-weight: 600; padding-block: 4px; }
 .device-identifiers[open] summary { margin-bottom: 8px; }
-.update-technical summary { cursor: pointer; color: var(--muted); font-weight: 600; padding-block: 4px; }
-.update-technical[open] summary { margin-bottom: 8px; }
 .update-rule-actions { margin-bottom: 10px; }
-.update-actions { border-top: 1px solid var(--line); padding-top: 8px; }
-.update-actions .button { padding-inline: 10px; }
-.update-package > .button { margin-top: 8px; }
-.update-package-form > .plan-device { flex-basis: 100%; }
+.update-actions { flex-wrap: wrap; gap: 12px; padding-top: 12px; }
+.update-actions .consequence { flex-basis: 100%; margin: 0; }
+.update-actions .button { flex: 1 1 auto; min-height: 40px; white-space: nowrap; }
+.update-package-form > .plan-device, .update-package-form > p { flex-basis: 100%; }
 .update-evidence { display: grid; flex: 1 0 100%; gap: 3px; margin-block: 3px 5px; overflow-wrap: anywhere; }
 .update-evidence .label:empty { display: none; }
-#queue-batch-tools { border-block: 1px solid var(--line); padding-block: 5px; }
+.update-evidence[data-tone] strong::before { font: 14px "Segoe Fluent Icons", "Segoe MDL2 Assets"; margin-inline-end: 6px; }
+.update-evidence[data-tone="ok"] strong { color: var(--success); }
+.update-evidence[data-tone="ok"] strong::before { content: "\E73E" / ""; }
+.update-evidence[data-tone="warning"] strong { color: var(--warning); }
+.update-evidence[data-tone="warning"] strong::before { content: "\E7BA" / ""; }
+#queue-batch-tools { border-top: 1px solid var(--line); padding-top: 10px; flex-wrap: wrap; }
 #queue-batch-tools .button { min-height: 34px; padding: 5px 10px; }
+.queue-batch-summary { flex-basis: 100%; max-block-size: 4.5rem; overflow: auto; list-style: none; margin: 0; padding: 0; overflow-wrap: anywhere; }
+.button[data-icon]::before, .link-button[data-icon]::before {
+  content: attr(data-icon) / "";
+  font: 16px "Segoe Fluent Icons", "Segoe MDL2 Assets";
+  margin-inline-end: 8px;
+}
+.link-button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent);
+  font-weight: 600;
+}
+.link-button:not(:disabled):hover { background: var(--hover); }
+.detail-links { display: flex; justify-content: space-between; gap: 12px; margin-block: 12px; }
+.detail-hero { display: grid; grid-template-columns: 60px minmax(0, 1fr); align-items: center; gap: 16px; margin-bottom: 16px; }
+.detail-hero .tile { width: 60px; height: 60px; font-size: 26px; background: var(--hover); border-radius: 14px; }
+.detail-hero .detail-title { font-size: 21px; margin: 0; }
+.version-compare {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 16px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--raised);
+}
+.version-compare .label { display: block; }
+.version-compare strong { display: block; font-size: 18px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.version-compare > div:last-child { text-align: end; }
+.version-available { color: var(--accent); }
+.version-arrow { color: var(--muted); font: 16px "Segoe Fluent Icons", "Segoe MDL2 Assets"; }
+.update-facts .field { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 42px; margin: 0; border-bottom: 1px solid var(--line); }
+.update-facts .field dd { text-align: end; }
+.trailing { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.row-mark, .row-check { color: var(--muted); font: 14px "Segoe Fluent Icons", "Segoe MDL2 Assets"; }
+.row-check { display: grid; place-items: center; inline-size: 24px; block-size: 24px; font-size: 18px; cursor: pointer; }
+.row[aria-checked="true"] .row-check { color: var(--accent); }
+#updates .split { grid-template-columns: minmax(0, 1fr) min(414px, 47%); gap: 22px; }
+#updates .list-card { background: transparent; border: 0; padding: 0; }
+#updates .detail-card { padding: 24px 24px 20px; border-radius: 16px; }
+#update-list .row { min-height: 72px; padding: 12px 14px; gap: 12px; position: relative; }
+/* shortcut: one tile tint for every class, not the mockup's per-class colours; add per-class tokens to the three themes and contrastReport if the owner wants them. */
+#update-list .row .tile { width: 36px; height: 36px; flex-basis: 36px; background: var(--hover); color: var(--accent); border-radius: 10px; }
+#update-list .row .body strong { font-size: 15px; font-weight: 600; }
+#update-list .row[aria-selected="true"] { border-color: transparent; }
+#update-list .row[aria-selected="true"]::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  top: calc(50% - 15px);
+  width: 3px;
+  height: 30px;
+  border-radius: 2px;
+  background: var(--accent);
+}
 .queue-batch-dialog {
   color: var(--text);
   background: var(--overlay);
@@ -554,6 +619,8 @@ input[type="search"] { padding-left: 38px; }
   .page-header .button { min-height: 34px; padding: 5px 10px; }
   .page { gap: 6px; }
   .list-card, .detail-card { padding: 10px 12px 8px; gap: 8px; }
+  #updates .detail-card { padding: 10px 12px 8px; }
+  .update-actions { padding-top: 8px; gap: 8px; }
   .footer { flex-wrap: wrap; }
 }
 @media (max-height: 650px) {
@@ -562,13 +629,16 @@ input[type="search"] { padding-left: 38px; }
   .sidebar-brand { min-height: 32px; }
   .brand-icon { flex-basis: 28px; width: 28px; height: 28px; }
   .profile { padding-block: 2px; }
+  .queue-batch-summary, .update-actions .batch-note { display: none; }
+  .update-actions .button { min-height: 34px; padding: 4px 8px; }
+  .update-actions .button[data-icon]::before { margin-inline-end: 4px; }
 }
 @media (max-width: 650px) {
   body { height: auto; min-height: 100dvh; }
   .sidebar { position: sticky; top: 0; height: 100dvh; align-self: start; }
   .window-bar { position: sticky; top: 0; z-index: 1; background: var(--bg-opaque); }
   .app { height: auto; }
-  .split { grid-template-columns: minmax(0, 1fr); }
+  .split, #updates .split { grid-template-columns: minmax(0, 1fr); }
   .list-card { min-height: 250px; }
   .detail-card { min-height: 160px; }
   .result-list { max-height: 42dvh; }
@@ -576,7 +646,8 @@ input[type="search"] { padding-left: 38px; }
 }
 @media (forced-colors: active) {
   .queue-list > li[aria-current="step"] { border-inline-start-color: Highlight; }
-  .nav-item[aria-selected="true"], .row[aria-selected="true"] { border-color: Highlight; }
+  .nav-item[aria-selected="true"], .row[aria-selected="true"], #update-list .row[aria-selected="true"] { border-color: Highlight; }
+  #update-list .row[aria-selected="true"]::before { forced-color-adjust: none; background: Highlight; }
   .theme-option:has(:checked) .theme-thumb { outline-color: Highlight; border-color: Highlight; }
   :focus-visible { outline-color: Highlight; }
 }

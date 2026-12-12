@@ -666,7 +666,7 @@ async function testCachedUpdates(app) {
     const fixture = {
       version: 1, checkedAt: new Date(Date.now() - 5 * 60000).toISOString(), windowsVersion: "", deviceFingerprint: "",
       candidates: [
-        { key: cachedKey, title: '<img src=x onerror="window.cacheXss=1">', provider: "Intel", driverClass: "Net", matches: [match] },
+        { key: cachedKey, title: '<img src=x onerror="window.cacheXss=1">', provider: "Intel", driverClass: "Net", size: 40265318, matches: [match] },
         { key: null, title: "Cached plain update", matches: [] }
       ]
     };
@@ -701,8 +701,16 @@ async function testCachedUpdates(app) {
         actionControls: byId("update-details").querySelectorAll("[data-update-action]").length,
         actionBarHidden: byId("update-actions").hidden,
         images: byId("update-list").querySelectorAll("img").length + byId("update-details").querySelectorAll("img").length,
-        xss: window.cacheXss, searchedAtLoad
+        xss: window.cacheXss, searchedAtLoad,
+        facts: byId("update-details").querySelector(".update-facts")?.textContent ?? "",
+        consequence: !!byId("update-actions").querySelector(".consequence"), ruleToggle: !!byId("update-rule-toggle")
       };
+      // «Сведения» is display only: opening it adds no action control and no catalog button.
+      byId("update-technical-toggle").click();
+      display.technicalOpen = !byId("update-technical").hidden;
+      display.actionControlsAfterDetails = byId("update-details").querySelectorAll("[data-update-action]").length;
+      display.catalogInDetails = [...byId("update-details").querySelectorAll("button")]
+        .some(button => button.textContent === "Открыть в каталоге Microsoft");
       const refused = [
         await rejected("set_update_rule", { key: cachedKey, action: "hide" }),
         await rejected("open_update_catalog", { key: cachedKey })
@@ -748,6 +756,9 @@ async function testCachedUpdates(app) {
   assert.match(display.details, /результат прошлой проверки/);
   assert.equal(display.actionControls, 0);
   assert.equal(display.actionBarHidden, true);
+  assert.match(display.facts, /38,4 МиБ/);
+  assert.deepEqual([display.consequence, display.ruleToggle, display.technicalOpen, display.actionControlsAfterDetails, display.catalogInDetails],
+    [false, false, true, 0, false]);
   assert.equal(display.images, 0);
   assert.equal(display.xss, undefined);
   assert.equal(display.searchedAtLoad, false);
@@ -1531,6 +1542,8 @@ function contrastReport() {
       check("--control-line", ["--surface", "--raised"], 3);
       for (const layers of [[], ["--sidebar"], ["--surface"], ["--raised"], ["--overlay"]]) check("--control-line", layers, 3);
       for (const layers of [[], ["--sidebar"], ["--surface"], ["--raised"], ["--accent-soft"], ["--overlay"]]) check("--accent", layers, 3);
+      // Update rows: the tile tint under the glyph, and the stripe and checkbox on a selected row.
+      for (const layers of [["--hover"], ["--surface", "--hover"], ["--accent-soft", "--hover"]]) check("--accent", layers, 3);
       scope.remove();
     }
   } finally {
@@ -1746,6 +1759,412 @@ async function testAppearance(app) {
     })()`);
   }
 }
+// The updates workspace (1.5.0 slice 3): rows, panel, «В очереди», sort, filtered-empty, row checkboxes, low height, states.
+async function testUpdatesWorkspace(app) {
+  await until("Updates workspace test needs an idle app", () => app.evaluate("!busy"));
+  const viewport = (width, height) => app.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+  const trustedSpace = async () => {
+    const space = { key: " ", code: "Space", windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32, text: " " };
+    await app.command("Input.dispatchKeyEvent", { type: "keyDown", ...space });
+    await app.command("Input.dispatchKeyEvent", { type: "keyUp", key: " ", code: "Space", windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32 });
+  };
+  await app.evaluate(`(() => {
+    const core = window.__TAURI__.core;
+    const setItem = Storage.prototype.setItem;
+    const saved = { windowsCandidates, devicesById, driverQueue, updateRules, queueBatch, updateDevice, showHiddenUpdates, lastUpdateCheck,
+      windowsSearchPartial, filter: updateFilter.value, provider: updateProvider.value, sort: updateSort.value,
+      stored: localStorage.getItem(queueStorage), tab: tabs.find(tab => tab.getAttribute("aria-selected") === "true") };
+    const match = (instanceId, deviceName, kind = "HardwareId") => ({ instanceId, kind, deviceName, hardwareIdentifier: "PCI_VEN_" + instanceId });
+    const versions = { "WS-NET": "22.0.0.1", "WS-MULTI-A": "1.0.0.1", "WS-MULTI-B": "2.0.0.2", "WS-MULTI-C": "3.0.0.3" };
+    const net = { key: "ws-net", title: "Intel - Net - 23.120.0.3", driverClass: "Net", provider: "Intel", size: 40265318,
+      date: "2025-03-01T00:00:00.000", matches: [match("WS-NET", "Intel Ethernet")], packages: [{ name: "net.cab", packageKey: "ws-net-1" }] };
+    const multi = { key: "ws-multi", title: "Realtek - Net - 10.1.1.44", version: "10.1.1.44", driverClass: "Net", provider: "Realtek", size: 1048576,
+      date: "2024-01-02T00:00:00.000", matches: [match("WS-MULTI-A", "Realtek NIC"), match("WS-MULTI-B", "Realtek NIC"),
+        match("WS-MULTI-C", "Realtek NIC", "CompatibleId")],
+      packages: [{ name: "m1.cab", packageKey: "ws-m1" }, { name: "m2.cab", packageKey: "ws-m2" }] };
+    const bare = { key: "ws-bare", title: "Bare update", matches: [] };
+    const fillers = Array.from({ length: 12 }, (_, index) => {
+      versions["WS-FILL-" + index] = "0.0.0." + index;
+      return { key: "ws-fill-" + index, title: "Filler - Net - 1.0.0." + index, driverClass: "Net", provider: "Filler",
+        size: (index + 1) * 1000, matches: [match("WS-FILL-" + index, "Filler adapter " + index)],
+        packages: [{ name: "fill" + index + ".cab", packageKey: "ws-fill-" + index }] };
+    });
+    const state = window.updatesWs = { calls: [], writes: [], net, multi, bare, fillers, rules: [] };
+    window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      if (name === "list_update_rules") return state.rules;
+      if (name === "list_driver_changes" || name === "list_recent_driver_changes") return core.invoke(name, args);
+      state.calls.push(name);
+      throw Error("Unexpected command in the updates workspace test: " + name);
+    } };
+    Storage.prototype.setItem = function(key, value) {
+      if (this === localStorage && key === queueStorage) state.writes.push(value);
+      return setItem.call(this, key, value);
+    };
+    state.cleanup = () => {
+      Storage.prototype.setItem = setItem;
+      window.__TAURI__.core = core;
+      if (saved.stored === null) localStorage.removeItem(queueStorage);
+      else localStorage.setItem(queueStorage, saved.stored);
+      clearQueueBatch();
+      ({ windowsCandidates, devicesById, driverQueue, updateRules, updateDevice, showHiddenUpdates, lastUpdateCheck, windowsSearchPartial } = saved);
+      updateFilter.value = saved.filter;
+      updateProvider.value = saved.provider;
+      updateSort.value = saved.sort;
+      displayUpdateResults();
+      renderQueue();
+      if (saved.tab) selectTab(saved.tab, true);
+    };
+    state.show = (key = "ws-net") => {
+      if (queueBatch) clearQueueBatch();
+      setStatus("update-status", "");
+      updateFilter.value = "";
+      updateProvider.value = "";
+      updateSort.value = "";
+      windowsCandidates = [net, multi, bare, ...fillers];
+      displayUpdateResults(key);
+    };
+    queueBatch = null;
+    clearQueueBatch();
+    updateRules = new Map();
+    updateDevice = null;
+    showHiddenUpdates = false;
+    lastUpdateCheck = new Date();
+    windowsSearchPartial = false;
+    devicesById = new Map(Object.entries(versions).map(([instanceId, driverVersion]) =>
+      [instanceId, { instanceId, name: instanceId, isPresent: true, driverVersion }]));
+    driverQueue = [];
+    if (!saveDriverQueue()) throw Error("Could not seed the queue fixture");
+    selectTab(byId("updates-tab"), true);
+    updateActions();
+    state.show();
+  })()`);
+  try {
+    await viewport(1180, 756);
+    // 1. Rows: 72 px, a 36 px tile, device name, class, version at the right, a chevron and no checkbox.
+    assert.deepEqual(await app.evaluate(`(() => {
+      const rows = [...byId("update-list").children];
+      const row = rows[0];
+      const tile = row.querySelector(".tile").getBoundingClientRect();
+      return { count: rows.length, height: row.getBoundingClientRect().height >= 71.5, tile: [tile.width, tile.height],
+        strong: row.querySelector("strong").textContent, label: row.querySelector(".body .label").textContent,
+        trailing: row.querySelector(".trailing").textContent, mark: !!row.querySelector(".row-mark"), checkbox: row.hasAttribute("aria-checked") };
+    })()`), { count: 15, height: true, tile: [36, 36], strong: "Intel Ethernet", label: "Сетевой драйвер", trailing: "23.120.0.3",
+      mark: true, checkbox: false });
+    // 2. The panel, in the order of the design, with the exact statement and the two 40 px buttons on one row.
+    const panel = await app.evaluate(`(() => {
+      const panel = byId("update-details");
+      const bounds = node => node.getBoundingClientRect();
+      const bar = [...byId("update-actions").children];
+      const available = panel.querySelector(".version-available");
+      return {
+        order: [...panel.children].slice(0, 5).map(node => node.classList.contains("update-package") ? "update-package" : node.classList[0]),
+        installed: panel.querySelector(".version-installed").textContent, available: available.textContent, wbr: available.querySelectorAll("wbr").length,
+        source: panel.querySelector(".version-source")?.textContent ?? null,
+        facts: [...panel.querySelectorAll(".update-facts dd")].map(node => node.textContent),
+        statement: panel.querySelector(".update-evidence strong").textContent, tone: panel.querySelector(".update-evidence").dataset.tone,
+        bar: bar.map(node => [node.tagName, node.className, node.textContent]),
+        sizes: bar.slice(1).map(node => Math.round(bounds(node).height)), sameRow: Math.abs(bounds(bar[1]).top - bounds(bar[2]).top) <= 1,
+        card: Math.round(bounds(document.querySelector("#updates .detail-card")).width), list: Math.round(bounds(byId("update-list")).width) };
+    })()`);
+    assert.deepEqual(panel.order, ["detail-hero", "version-compare", "update-facts", "update-package", "detail-links"]);
+    assert.deepEqual([panel.installed, panel.available, panel.wbr, panel.source],
+      ["22.0.0.1", "23.120.0.3", 3, "по названию в Windows Update"]);
+    assert.deepEqual(panel.facts, ["Intel", "38,4 МиБ", "01.03.2025"]);
+    assert.deepEqual([panel.statement, panel.tone], ["Точное совпадение по ИД оборудования", "ok"]);
+    assert.deepEqual(panel.bar, [["P", "consequence label", "Сначала скачаем пакет и проверим подпись. Перед установкой запросим подтверждение."],
+      ["BUTTON", "button primary", "Проверить пакет"], ["BUTTON", "button secondary", "В очередь"]]);
+    assert.deepEqual([panel.sizes, panel.sameRow], [[40, 40], true]);
+    assert(Math.abs(panel.card - 414) <= 1, "The detail panel is " + panel.card + " px wide");
+    assert(panel.list >= 440, "The result list is " + panel.list + " px wide");
+    // 3. Unknown values keep both labels.
+    assert.deepEqual(await app.evaluate(`(() => {
+      byId("update-list").children[2].click();
+      const panel = byId("update-details");
+      return { labels: [...panel.querySelectorAll(".version-compare .label")].map(node => node.textContent),
+        values: [panel.querySelector(".version-installed").textContent, panel.querySelector(".version-available").textContent],
+        facts: [...panel.querySelectorAll(".update-facts dd")].map(node => node.textContent),
+        statement: panel.querySelector(".update-evidence strong").textContent, tone: panel.querySelector(".update-evidence").dataset.tone };
+    })()`), { labels: ["Установлена", "Доступна"], values: ["Неизвестно", "Неизвестно"], facts: Array(3).fill("Неизвестно"),
+      statement: "Windows Update не указал устройство", tone: "warning" });
+    // 4. Several devices: the hint, and the statement follows the chosen device.
+    assert.deepEqual(await app.evaluate(`(() => {
+      byId("update-list").children[1].click();
+      const panel = byId("update-details");
+      const target = byId("queue-target");
+      const read = () => ({ installed: panel.querySelector(".version-installed").textContent,
+        tone: panel.querySelector(".update-evidence").dataset.tone, note: panel.querySelector(".update-evidence .label").textContent.includes("требует ручной проверки") });
+      const out = { hint: panel.querySelector(".update-package-form > p").textContent, source: !!panel.querySelector(".version-source"),
+        available: panel.querySelector(".version-available").textContent, first: read() };
+      for (const index of [1, 2]) {
+        target.selectedIndex = index;
+        target.dispatchEvent(new Event("change"));
+        out["choice" + index] = read();
+      }
+      return out;
+    })()`), { hint: "Подходит нескольким устройствам: 3. Выберите нужное.", source: false, available: "10.1.1.44",
+      first: { installed: "1.0.0.1", tone: "ok", note: false }, choice1: { installed: "2.0.0.2", tone: "ok", note: false },
+      choice2: { installed: "3.0.0.3", tone: "warning", note: true } });
+    // 5. «Скрыть или отложить» and «Сведения» open their regions; the first is disabled while busy.
+    assert.deepEqual(await app.evaluate(`(() => {
+      byId("update-list").children[0].click();
+      const rule = byId("update-rule-toggle");
+      const tech = byId("update-technical-toggle");
+      const shown = id => !byId(id).hidden && byId(id).getClientRects().length > 0;
+      const out = { before: [rule.getAttribute("aria-expanded"), shown("update-rule-actions"), rule.getAttribute("aria-controls")] };
+      rule.click();
+      out.after = [rule.getAttribute("aria-expanded"), shown("update-rule-actions"),
+        [...byId("update-rule-actions").querySelectorAll("button")].map(button => button.textContent)];
+      busy = true;
+      updateActions();
+      out.disabledWhenBusy = [rule.disabled, tech.disabled];
+      busy = false;
+      updateActions();
+      tech.click();
+      const text = byId("update-technical").textContent;
+      out.technical = [tech.getAttribute("aria-expanded"), shown("update-technical"), text.includes("Windows Update"),
+        text.includes("PCI_VEN_WS-NET"), text.includes("Файлы пакета"), text.includes("net.cab")];
+      tech.click();
+      out.closed = [tech.getAttribute("aria-expanded"), shown("update-technical")];
+      return out;
+    })()`), { before: ["false", false, "update-rule-actions"], after: ["true", true, ["Скрыть", "Отложить на неделю"]],
+      disabledWhenBusy: [true, false], technical: ["true", true, true, true, true, true], closed: ["false", false] });
+    // 6. «В очередь» follows the queue both ways and says why it is unavailable.
+    const queued = `(() => {
+      const add = [...byId("update-actions").querySelectorAll("button")].find(button => button.classList.contains("secondary"));
+      return { text: add.textContent, disabled: add.disabled, unavailable: add.hasAttribute("data-unavailable"),
+        note: byId("update-details").querySelector(".update-evidence .label").textContent };
+    })()`;
+    const pending = (key, instanceId, packageKey) => `{ key: "${key}", instanceId: "${instanceId}", device: "Test", title: "Test", packageName: "net.cab",
+      packageIndex: 0, packageKey: "${packageKey}", state: "pending" }`;
+    await app.evaluate(`(() => { driverQueue = [${pending("ws-net", "WS-NET", "ws-net-1")}]; saveDriverQueue(); })()`);
+    assert.deepEqual(await app.evaluate(queued), { text: "В очереди", disabled: true, unavailable: true,
+      note: "Этот драйвер уже в очереди для выбранного устройства." });
+    assert.deepEqual(await app.evaluate(`(() => {
+      busy = false;
+      updateActions();
+      const before = [localStorage.getItem(queueStorage), driverQueue.length];
+      [...byId("update-actions").querySelectorAll("button")].find(button => button.classList.contains("secondary")).click();
+      return { disabled: [...byId("update-actions").querySelectorAll("button")].find(button => button.classList.contains("secondary")).disabled,
+        same: before[0] === localStorage.getItem(queueStorage) && before[1] === driverQueue.length };
+    })()`), { disabled: true, same: true });
+    assert.deepEqual(await app.evaluate(`(() => {
+      byId("queue-list").querySelector("[data-queue-remove]").click();
+      selectTab(byId("updates-tab"), true);
+      return ${queued};
+    })()`), { text: "В очередь", disabled: false, unavailable: false, note: "Подпись и файлы проверяются при подготовке пакета." });
+    assert.deepEqual(await app.evaluate(`(() => {
+      driverQueue = [${pending("other", "WS-MULTI-A", "other-1")}];
+      saveDriverQueue();
+      byId("update-list").children[1].click();
+      const target = byId("queue-target");
+      // The choice made in step 4 is kept per candidate; go back to the first device.
+      target.selectedIndex = 0;
+      target.dispatchEvent(new Event("change"));
+      const blocked = ${queued};
+      target.selectedIndex = 1;
+      target.dispatchEvent(new Event("change"));
+      const switched = ${queued};
+      driverQueue = [];
+      saveDriverQueue();
+      return { blocked, switched };
+    })()`), { blocked: { text: "В очередь", disabled: true, unavailable: true, note: "Для этого устройства уже есть драйвер в очереди." },
+      switched: { text: "В очередь", disabled: false, unavailable: false, note: "Подпись и файлы проверяются при подготовке пакета." } });
+    // 7. Sort by package size: largest first, unknown last; the selected row stays.
+    assert.deepEqual(await app.evaluate(`(() => {
+      byId("update-list").children[1].click();
+      const options = [...updateSort.options].map(option => option.value + "=" + option.textContent);
+      updateSort.value = "size";
+      updateSort.dispatchEvent(new Event("change"));
+      const out = { options, titles: [...byId("update-list").querySelectorAll("strong")].map(node => node.textContent),
+        selected: byId("update-list").querySelector('[aria-selected="true"] strong').textContent };
+      updateSort.value = "";
+      updateSort.dispatchEvent(new Event("change"));
+      return out;
+    })()`), { options: ["=Как в Windows Update", "name=По имени", "size=По размеру пакета", "date=По дате драйвера"],
+      titles: ["Intel Ethernet", "Realtek NIC", ...Array.from({ length: 12 }, (_, index) => "Filler adapter " + (11 - index)), "Bare update"],
+      selected: "Realtek NIC" });
+    // 8. Filtered-empty and the reset button.
+    assert.deepEqual(await app.evaluate(`(() => {
+      const reset = byId("reset-update-filters");
+      const out = { hiddenAtStart: reset.hidden };
+      updateFilter.value = "zzz";
+      updateFilter.dispatchEvent(new Event("input"));
+      out.empty = [byId("update-empty").textContent, byId("update-empty").hidden, reset.hidden];
+      reset.focus();
+      reset.click();
+      out.reset = [updateFilter.value, updateProvider.value, byId("update-list").children.length, document.activeElement === updateFilter, reset.hidden];
+      const candidates = windowsCandidates;
+      windowsCandidates = [];
+      displayUpdateResults();
+      out.none = [byId("update-empty").textContent, reset.hidden];
+      windowsCandidates = candidates;
+      updateRules = new Map([["ws-net", { key: "ws-net", title: "Hidden net" }], ["ws-multi", { key: "ws-multi", title: "Hidden multi" }]]);
+      showHiddenUpdates = true;
+      displayUpdateResults();
+      updateFilter.value = "zzz";
+      updateFilter.dispatchEvent(new Event("input"));
+      out.hidden = [byId("update-empty").textContent, reset.hidden];
+      reset.click();
+      out.hiddenReset = [byId("update-list").children.length, reset.hidden];
+      showHiddenUpdates = false;
+      updateRules = new Map();
+      window.updatesWs.show();
+      return out;
+    })()`), { hiddenAtStart: true, empty: ["Ничего не найдено по выбранным условиям", false, false], reset: ["", "", 15, true, true],
+      none: ["Windows Update не нашёл обновлений.", true], hidden: ["Ничего не найдено по выбранным условиям", false], hiddenReset: [2, true] });
+    // 9. Row checkboxes in the batch; nothing is installed, queued or stored on the way.
+    await app.evaluate(`(() => {
+      const state = window.updatesWs;
+      state.calls.length = 0;
+      state.writes.length = 0;
+      state.show("ws-fill-3");
+      byId("start-queue-batch").click();
+      state.rowOf = title => [...byId("update-list").children].find(row => row.querySelector("strong").textContent === title);
+      state.visibleFiller = () => {
+        const list = byId("update-list").getBoundingClientRect();
+        return [...byId("update-list").children].slice(3).find(row => {
+          const box = row.getBoundingClientRect();
+          return box.top >= list.top + 2 && box.bottom <= list.bottom - 2;
+        });
+      };
+    })()`);
+    assert.deepEqual(await app.evaluate(`(() => {
+      const rows = [...byId("update-list").children];
+      const check = rows[3].querySelector(".row-check").getBoundingClientRect();
+      const tools = byId("queue-batch-tools");
+      return { checks: rows.map(row => row.getAttribute("aria-checked")), bareMarks: [rows[2].querySelector(".row-check, .row-mark"), rows[2].hasAttribute("aria-checked")],
+        marks: byId("update-list").querySelectorAll(".row-mark").length, hit: [check.width, check.height],
+        toolsInCard: !!tools.closest(".detail-card") && !tools.hidden, scrolls: byId("update-list").scrollHeight > byId("update-list").clientHeight };
+    })()`), { checks: ["false", "false", null, ...Array(12).fill("false")], bareMarks: [null, false], marks: 0, hit: [24, 24],
+      toolsInCard: true, scrolls: true });
+    await app.evaluate(`(() => { byId("update-list").scrollTop = 200; })()`);
+    const toggled = await app.evaluate(`(() => {
+      const state = window.updatesWs;
+      const row = state.visibleFiller();
+      const title = row.querySelector("strong").textContent;
+      const list = byId("update-list");
+      const top = list.scrollTop;
+      row.focus();
+      row.querySelector(".row-check").click();
+      const after = state.rowOf(title);
+      return { title, top, scrollTop: list.scrollTop, checked: after.getAttribute("aria-checked"), selected: after.getAttribute("aria-selected"),
+        focused: document.activeElement === after, count: byId("queue-batch-count").textContent,
+        pairs: [...byId("queue-batch-pairs").children].map(item => item.textContent) };
+    })()`);
+    assert(toggled.top > 0, "The list did not scroll");
+    assert.equal(toggled.scrollTop, toggled.top, "A checkbox click moved the list");
+    assert.deepEqual([toggled.checked, toggled.selected, toggled.focused, toggled.count], ["true", "true", true, "Выбрано устройств · 1"]);
+    assert.equal(toggled.pairs.length, 1);
+    assert.match(toggled.pairs[0], /Filler adapter \d+/);
+    assert.match(toggled.pairs[0], /fill\d+\.cab/);
+    assert.deepEqual(await app.evaluate(`(() => {
+      const state = window.updatesWs;
+      state.rowOf("Realtek NIC").querySelector(".row-check").click();
+      const multi = state.rowOf("Realtek NIC");
+      return { checked: multi.getAttribute("aria-checked"), count: byId("queue-batch-count").textContent, focus: document.activeElement.id,
+        status: byId("queue-batch-status").textContent };
+    })()`), { checked: "false", count: "Выбрано устройств · 1", focus: "queue-target",
+      status: "Выберите устройство и файл пакета на панели справа." });
+    assert.deepEqual(await app.evaluate(`(() => {
+      const state = window.updatesWs;
+      const filler = state.fillers.find(candidate => state.rowOf(candidate.matches[0].deviceName).getAttribute("aria-checked") === "true");
+      state.rowOf(filler.matches[0].deviceName).querySelector(".row-check").click();
+      const out = { unchecked: state.rowOf(filler.matches[0].deviceName).getAttribute("aria-checked"), count: byId("queue-batch-count").textContent };
+      driverQueue = [{ key: "queued", instanceId: filler.matches[0].instanceId, device: "Test", title: "Test", packageName: "x.cab", packageIndex: 0, state: "pending" }];
+      state.rowOf(filler.matches[0].deviceName).querySelector(".row-check").click();
+      out.queued = [byId("queue-batch-count").textContent, byId("queue-batch-status").textContent, byId("queue-batch-status").dataset.tone];
+      driverQueue = [];
+      return out;
+    })()`), { unchecked: "false", count: "Выбрано устройств · 0",
+      queued: ["Выбрано устройств · 0", "Для этого устройства уже есть драйвер в очереди.", "warning"] });
+    await app.evaluate(`(() => {
+      const row = window.updatesWs.rowOf("Filler adapter 4");
+      row.click();
+      row.focus();
+    })()`);
+    await trustedSpace();
+    assert.deepEqual(await app.evaluate(`(() => {
+      const row = window.updatesWs.rowOf("Filler adapter 4");
+      return [row.getAttribute("aria-checked"), document.activeElement === row, row.getAttribute("aria-selected"), byId("queue-batch-count").textContent];
+    })()`), ["true", true, "true", "Выбрано устройств · 1"]);
+    await trustedSpace();
+    assert.deepEqual(await app.evaluate(`(() => {
+      const row = window.updatesWs.rowOf("Filler adapter 4");
+      return [row.getAttribute("aria-checked"), document.activeElement === row, byId("queue-batch-count").textContent];
+    })()`), ["false", true, "Выбрано устройств · 0"]);
+    assert.deepEqual(await app.evaluate(`(() => {
+      const state = window.updatesWs;
+      const out = { calls: state.calls.slice(), writes: state.writes.length };
+      byId("cancel-queue-batch").click();
+      out.marks = byId("update-list").querySelectorAll(".row-mark").length;
+      out.checks = byId("update-list").querySelectorAll("[aria-checked]").length;
+      return out;
+    })()`), { calls: [], writes: 0, marks: 15, checks: 0 });
+    // 10. A selection change keeps the scroll position of the list.
+    assert.deepEqual(await app.evaluate(`(() => {
+      const state = window.updatesWs;
+      const list = byId("update-list");
+      list.scrollTop = 200;
+      const row = state.visibleFiller();
+      const top = list.scrollTop;
+      row.focus();
+      row.click();
+      return { top: top > 0, kept: list.scrollTop === top, selected: row.getAttribute("aria-selected") };
+    })()`), { top: true, kept: true, selected: "true" });
+    // 11. At the minimum height the panel keeps room to scroll and the actions stay on screen.
+    await viewport(780, 576);
+    assert.deepEqual(await app.evaluate(`(() => {
+      const state = window.updatesWs;
+      state.show();
+      const inside = node => node.getBoundingClientRect().bottom <= innerHeight;
+      const out = { normal: byId("update-details").clientHeight >= 120, action: inside(byId("update-actions").querySelector(".primary")) };
+      byId("start-queue-batch").click();
+      for (const title of ["Filler adapter 1", "Filler adapter 2"]) state.rowOf(title).querySelector(".row-check").click();
+      out.pairs = byId("queue-batch-count").textContent;
+      out.summaryHidden = byId("queue-batch-pairs").getClientRects().length === 0;
+      out.batch = byId("update-details").clientHeight >= 120;
+      out.review = inside(byId("review-queue-batch"));
+      byId("cancel-queue-batch").click();
+      return out;
+    })()`), { normal: true, action: true, pairs: "Выбрано устройств · 2", summaryHidden: true, batch: true, review: true });
+    // 12. Versions in Windows Update titles.
+    assert.deepEqual(await app.evaluate(`[
+      "Intel - System - 7/18/1968 12:00:00 AM - 10.1.1.44", "Intel - Net - 2.0.0.0", "Intel - Net"
+    ].map(title => updateLabel({ title }).listedVersion)`), ["10.1.1.44", "2.0.0.0", ""]);
+    // 13. The batch and filtered states fit both sizes in every theme (pictures only on request).
+    const variants = [["light", { theme: "light", transparency: 45 }], ["dark", { theme: "dark", transparency: 45 }],
+      ["transparent10", { theme: "transparent", transparency: 10 }], ["transparent65", { theme: "transparent", transparency: 65 }]];
+    for (const [width, height] of [[1180, 756], [780, 576]]) {
+      await viewport(width, height);
+      for (const [state, prepare] of [
+        ["batch", `window.updatesWs.show("ws-fill-1"); byId("start-queue-batch").click();
+          for (const title of ["Filler adapter 1", "Filler adapter 2"]) window.updatesWs.rowOf(title).querySelector(".row-check").click();`],
+        ["filtered", `byId("cancel-queue-batch").click(); updateFilter.value = "zzz"; updateFilter.dispatchEvent(new Event("input"));`]
+      ]) {
+        await app.evaluate(prepare);
+        for (const [variant, choice] of variants) {
+          await app.evaluate(`setAppearance(${JSON.stringify(choice)})`);
+          assert.equal(await app.evaluate(`
+            document.documentElement.scrollWidth <= innerWidth &&
+            [...document.querySelectorAll(".page-header button, .nav-item, #update-actions .primary, #review-queue-batch, #reset-update-filters")].every(button => {
+              const bounds = button.getBoundingClientRect();
+              return bounds.right <= innerWidth && bounds.bottom <= innerHeight;
+            })
+          `), true, `The ${state} state overflows at ${width} px in ${variant}`);
+          if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
+            const { data } = await app.command("Page.captureScreenshot", { format: "png" });
+            await writeFile(join(work, `updates-${state}-${variant}-${width}.png`), data, "base64");
+          }
+        }
+      }
+      await app.evaluate("window.updatesWs.show()");
+    }
+  } finally {
+    await app.evaluate('setAppearance({ theme: "light", transparency: 45 })');
+    await app.command("Emulation.clearDeviceMetricsOverride", {});
+    await app.evaluate("window.updatesWs.cleanup()");
+  }
+}
 async function testWebview() {
   const writer = launch();
   const first = await attach();
@@ -1863,7 +2282,7 @@ async function testWebview() {
     const panel = byId("update-details");
     const target = byId("queue-target");
     const add = [...byId("update-actions").querySelectorAll("button")].find(button => button.textContent === "В очередь");
-    const evidence = () => panel.querySelector(".update-evidence").textContent;
+    const evidence = () => panel.querySelector(".version-compare").textContent + " " + panel.querySelector(".update-evidence").textContent;
     const exact = target.options.length === 3 && evidence().includes("Точное совпадение") &&
       evidence().includes(device.driverVersion) && evidence().includes("2.0.0.0") && !add.hidden;
     target.selectedIndex = 2;
@@ -2213,6 +2632,7 @@ async function testWebview() {
   await testAppearance(first);
   await testBackupLibraryDelete(first);
   await testQueueIntakeAndPackageSelection(first);
+  await testUpdatesWorkspace(first);
   await first.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: false });
   try {
     await first.evaluate(`(() => {

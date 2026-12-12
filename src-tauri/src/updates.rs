@@ -4,7 +4,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    DISP_E_MEMBERNOTFOUND, DISP_E_UNKNOWNNAME, E_NOINTERFACE, E_NOTIMPL, SYSTEMTIME, VARIANT_FALSE,
+    DECIMAL, DISP_E_MEMBERNOTFOUND, DISP_E_UNKNOWNNAME, E_NOINTERFACE, E_NOTIMPL, SYSTEMTIME,
+    VARIANT_FALSE,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -41,12 +42,17 @@ pub struct DriverCandidate {
     pub provider: Option<String>,
     pub version: Option<String>,
     pub date: Option<String>,
+    /// Display only: Windows Update's download size in bytes, unknown unless 1..=`MAX_UPDATE_SIZE`.
+    pub size: Option<u64>,
     pub driver_class: Option<String>,
     pub is_optional: Option<bool>,
     pub auto_selection: Option<UpdateSelection>,
     pub security_severity: Option<&'static str>,
     pub matches: Vec<DriverCandidateMatch>,
 }
+
+/// The largest size shown for an update (and accepted from the display cache).
+pub(crate) const MAX_UPDATE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -406,6 +412,12 @@ fn read_update(
             // Windows Update reports the date, while the numeric version comes from the INF.
             version: None,
             date: optional(driver.DriverVerDate())?.and_then(update_date),
+            // shortcut: the size is WUA's MaxDownloadSize for the whole update (largest possible download, all files), not the one CAB the app fetches; measure the chosen file (HEAD) if the owner wants it exact.
+            size: update
+                .MaxDownloadSize()
+                .ok()
+                .as_ref()
+                .and_then(download_size),
             driver_class,
             is_optional,
             auto_selection: automatic,
@@ -488,6 +500,20 @@ fn optional_text(value: windows::core::Result<BSTR>) -> windows::core::Result<Op
     Ok(optional(value)?
         .map(|text| text.to_string())
         .filter(|text| !text.trim().is_empty()))
+}
+
+/// WUA's MaxDownloadSize as bytes: only a positive whole number up to `MAX_UPDATE_SIZE`; anything else is unknown.
+fn download_size(value: &DECIMAL) -> Option<u64> {
+    // SAFETY: both unions are plain integers of the same size, every bit pattern is valid.
+    let (sign, scale, low) = unsafe {
+        (
+            value.Anonymous1.Anonymous.sign,
+            value.Anonymous1.Anonymous.scale,
+            value.Anonymous2.Lo64,
+        )
+    };
+    (sign == 0 && scale == 0 && value.Hi32 == 0 && (1..=MAX_UPDATE_SIZE).contains(&low))
+        .then_some(low)
 }
 
 fn update_date(value: f64) -> Option<String> {
@@ -588,6 +614,42 @@ pub fn find_match(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_size_reads_only_positive_whole_bytes() {
+        let decimal = |low: u64, scale: u8, sign: u8, hi: u32, reserved: u16| {
+            let mut value = DECIMAL {
+                wReserved: reserved,
+                ..Default::default()
+            };
+            value.Anonymous1.Anonymous.scale = scale;
+            value.Anonymous1.Anonymous.sign = sign;
+            value.Hi32 = hi;
+            value.Anonymous2.Lo64 = low;
+            value
+        };
+        assert_eq!(
+            download_size(&decimal(40_265_318, 0, 0, 0, 0)),
+            Some(40_265_318)
+        );
+        assert_eq!(
+            download_size(&decimal(MAX_UPDATE_SIZE, 0, 0, 0, 0)),
+            Some(MAX_UPDATE_SIZE)
+        );
+        // A DECIMAL carried by a VARIANT holds VT_DECIMAL (14) in wReserved; the field is ignored.
+        assert_eq!(
+            download_size(&decimal(40_265_318, 0, 0, 0, 14)),
+            Some(40_265_318)
+        );
+        assert_eq!(download_size(&decimal(0, 0, 0, 0, 0)), None);
+        assert_eq!(
+            download_size(&decimal(MAX_UPDATE_SIZE + 1, 0, 0, 0, 0)),
+            None
+        );
+        assert_eq!(download_size(&decimal(1, 0, 0x80, 0, 0)), None);
+        assert_eq!(download_size(&decimal(1, 1, 0, 0, 0)), None);
+        assert_eq!(download_size(&decimal(1, 0, 0, 1, 0)), None);
+    }
 
     #[test]
     fn policy_note_names_the_strongest_blocking_policy() {

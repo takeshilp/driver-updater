@@ -34,6 +34,9 @@ let packageReport = null;
 let packageSource = null;
 let planControls = null;
 let busy = false;
+// The update on the details panel, and a hook that redraws its «В очередь» state when the queue changes.
+let shownUpdate = null;
+let refreshShownUpdate = null;
 let windowsCandidates = null;
 // Last saved Windows Update result: display only, never used for the queue, packages or update rules.
 let cachedUpdates = null;
@@ -115,7 +118,8 @@ window.__TAURI__?.event?.listen("app-update-download-failed", event => {
 const iconByClass = {
   DISPLAY: "\uE7F4", MONITOR: "\uE7F4", NET: "\uE968", MEDIA: "\uE8D6",
   AUDIOENDPOINT: "\uE8D6", DISKDRIVE: "\uEDA2", VOLUME: "\uEDA2",
-  KEYBOARD: "\uE765", MOUSE: "\uE962", BLUETOOTH: "\uE702", USB: "\uE88E", USBDEVICE: "\uE88E"
+  KEYBOARD: "\uE765", MOUSE: "\uE962", BLUETOOTH: "\uE702", USB: "\uE88E", USBDEVICE: "\uE88E",
+  CAMERA: "\uE722", IMAGE: "\uE722", PRINTER: "\uE749", PRINTQUEUE: "\uE749", SYSTEM: "\uE7F8"
 };
 const driverTypes = {
   __proto__: null,
@@ -226,10 +230,12 @@ function commonDeviceName(names) {
 
 function updateLabel(candidate) {
   const source = shortName(candidate.title);
-  const [publisher, category, suffix] = source.split(/\s+[-–—]\s+/u);
+  const segments = source.split(/\s+[-–—]\s+/u);
+  const [publisher, category] = segments;
   const listedType = driverTypes[keyOf(category)];
   const type = driverTypes[keyOf(candidate.driverClass)] ?? listedType;
-  const listedVersion = /^\d+(?:\.\d+){2,3}$/.test(suffix ?? "") ? suffix : "";
+  // Windows Update titles may carry a date before the version ("Intel - System - 7/18/1968 12:00:00 AM - 10.1.1.44").
+  const listedVersion = segments.slice(2).reverse().find(part => /^\d+(?:\.\d+){2,3}$/.test(part)) ?? "";
   return {
     title: commonDeviceName((candidate.matches ?? []).map(match => match.deviceName)) || type
       || (listedVersion ? category : source) || "Драйвер устройства",
@@ -444,6 +450,18 @@ function resultList(prefix, describe, show, cacheRows = false) {
           body.append(element("strong", "", data.title), element("span", "label", data.subtitle));
           button.append(body);
           if (data.badge) button.append(element("span", data.warning ? "badge warning" : "badge", data.badge));
+          if (data.trailing) button.append(element("span", "trailing", data.trailing));
+          // checked: true/false draws a checkbox glyph and aria-checked; null (not eligible) and undefined draw none.
+          if (data.checked != null) {
+            button.setAttribute("aria-checked", String(data.checked));
+            const check = element("span", "row-check", data.checked ? "\uE73A" : "\uE739");
+            check.setAttribute("aria-hidden", "true");
+            button.append(check);
+          } else if (data.mark === "chevron") {
+            const chevron = element("span", "row-mark", "\uE76C");
+            chevron.setAttribute("aria-hidden", "true");
+            button.append(chevron);
+          }
           cachedRows.set(item, button);
           fragment.append(button);
         }
@@ -1092,14 +1110,67 @@ const securitySeverityLabels = {
   low: "Низкая"
 };
 
-const updateResults = resultList("update", candidate => ({
-  ...updateLabel(candidate),
-  badge: cachedCandidates.has(candidate) ? "Из прошлой проверки"
-    : updateRules.has(candidate.key) ? "Скрыто"
-    : candidate.securitySeverity === "critical" ? "Критическое"
-    : candidate.isOptional ? "Необязательное" : "",
-  warning: !updateRules.has(candidate.key) && candidate.securitySeverity === "critical"
-}), candidate => {
+function updateClassLabel(candidate, label) {
+  const type = driverTypes[keyOf(candidate.driverClass)] ?? candidate.driverClass ?? "";
+  return type && type !== label.title ? type : shortName(candidate.provider);
+}
+
+// The same condition the «Выбрать несколько» button uses: a package and an exact present device.
+function batchEligible(candidate) {
+  return Boolean(candidate.key && candidate.packages?.length && !updateRules.has(candidate.key) &&
+    updateTargets(candidate).some(isQueueBatchMatch));
+}
+
+const batchChecked = candidate => [...queueBatch.pairs.values()].some(pair => pair.candidate === candidate);
+
+// Versions wrap between components only (a <wbr> after each dot); textContent stays the plain version.
+function setVersion(node, text) {
+  const pieces = text.split(".");
+  node.replaceChildren(...pieces.flatMap((piece, index) => index < pieces.length - 1
+    ? [piece + ".", document.createElement("wbr")] : [piece]));
+}
+
+function installedVersion(candidate, match) {
+  const version = target => devicesById.get(target.instanceId?.toUpperCase())?.driverVersion;
+  if (match) return version(match) || "Неизвестно";
+  const versions = new Set(updateTargets(candidate).map(version).filter(Boolean));
+  return versions.size > 1 ? "Разные на устройствах" : versions.size === 1 ? [...versions][0] : "Неизвестно";
+}
+
+function linkButton(id, text, icon) {
+  const button = element("button", "link-button", text);
+  button.type = "button";
+  button.id = id;
+  button.dataset.icon = icon;
+  button.setAttribute("aria-expanded", "false");
+  return button;
+}
+
+function bindRegion(button, region, onOpen) {
+  button.setAttribute("aria-controls", region.id);
+  button.addEventListener("click", () => {
+    region.hidden = !region.hidden;
+    button.setAttribute("aria-expanded", String(!region.hidden));
+    if (!region.hidden) onOpen?.();
+  });
+}
+
+const updateResults = resultList("update", candidate => {
+  const label = updateLabel(candidate);
+  return {
+    ...label,
+    subtitle: updateClassLabel(candidate, label),
+    trailing: candidate.version || label.listedVersion,
+    badge: cachedCandidates.has(candidate) ? "Из прошлой проверки"
+      : updateRules.has(candidate.key) ? "Скрыто"
+      : candidate.securitySeverity === "critical" ? "Критическое"
+      : candidate.isOptional ? "Необязательное" : "",
+    warning: !updateRules.has(candidate.key) && candidate.securitySeverity === "critical",
+    ...(queueBatch ? { checked: batchEligible(candidate) ? batchChecked(candidate) : null } : { mark: "chevron" })
+  };
+}, candidate => {
+  shownUpdate = candidate;
+  refreshShownUpdate = null;
   const details = byId("update-details");
   const actionBar = byId("update-actions");
   actionBar.replaceChildren();
@@ -1111,39 +1182,90 @@ const updateResults = resultList("update", candidate => ({
     return;
   }
   const label = updateLabel(candidate);
-  details.append(element("h3", "detail-title", label.title));
+  const hero = element("div", "detail-hero");
+  const tile = element("span", "tile", label.icon);
+  tile.setAttribute("aria-hidden", "true");
+  const heading = element("div", "");
+  heading.append(element("h3", "detail-title", label.title), element("p", "label", updateClassLabel(candidate, label)));
+  hero.append(tile, heading);
+  const compare = element("div", "version-compare");
+  compare.setAttribute("role", "group");
+  compare.setAttribute("aria-label", "Версии драйвера");
+  const installed = element("strong", "version-installed");
+  const available = element("strong", "version-available");
+  setVersion(available, candidate.version || label.listedVersion || "Неизвестно");
+  const installedBox = element("div", "");
+  installedBox.append(element("span", "label", "Установлена"), installed);
+  const availableBox = element("div", "");
+  availableBox.append(element("span", "label", "Доступна"), available);
+  // Windows Update gives no version of its own; the one in the title is a hint, said so.
+  if (!candidate.version && label.listedVersion) availableBox.append(element("span", "label version-source", "по названию в Windows Update"));
+  const arrow = element("span", "version-arrow", "");
+  arrow.setAttribute("aria-hidden", "true");
+  compare.append(installedBox, arrow, availableBox);
+  const showInstalled = match => setVersion(installed, installedVersion(candidate, match));
+  showInstalled(undefined);
+  const facts = element("section", "update-facts");
+  appendFields(facts, [["Поставщик", candidate.provider || "Неизвестно"],
+    ["Размер пакета", validSize(candidate.size) ? formatSize(candidate.size) : "Неизвестно"],
+    ["Дата драйвера", dateOnly(candidate.date) || "Неизвестно"]]);
+  details.append(hero, compare, facts);
+
   const rule = updateRules.get(candidate.key);
-  if (cachedCandidates.has(candidate)) {
+  const cached = cachedCandidates.has(candidate);
+  let catalog;
+  if (cached) {
     details.append(element("p", "status", "Это результат прошлой проверки. Проверить пакет, добавить его в очередь или скрыть обновление можно после новой проверки Windows Update."));
   } else if (rule) {
     const description = rule.until ? "Отложено до " + backupDate(rule.until) : "Обновление скрыто";
     details.append(element("p", "status", description));
     appendUpdateRuleActions(details, candidate);
   } else {
-    appendUpdatePackage(details, actionBar, candidate, label);
-    if (!queueBatch) appendUpdateRuleActions(details, candidate);
+    catalog = appendUpdatePackage(details, actionBar, candidate, label, showInstalled);
   }
-  const technical = element("details", "detail-group update-technical");
-  technical.append(element("summary", "", "Технические сведения"));
-  const fields = [
-    ["Источник", "Windows Update"],
-    ["Поставщик", candidate.provider],
-    [candidate.version ? "Версия" : "Версия в названии", candidate.version || label.listedVersion],
-    ["Дата", dateOnly(candidate.date)], ["Класс", candidate.driverClass],
-    ["Название в Windows Update", candidate.title !== label.title ? candidate.title : ""]
-  ].filter(([, value]) => value);
-  if (typeof candidate.isOptional === "boolean") fields.push(["Необязательное обновление", candidate.isOptional ? "Да" : "Нет"]);
-  const autoSelection = updateAutoSelectionLabels[candidate.autoSelection];
-  if (autoSelection) fields.push(["Выбор в Windows Update", autoSelection]);
-  const severity = securitySeverityLabels[candidate.securitySeverity];
-  if (severity) fields.push(["Важность для безопасности", severity]);
-  technical.addEventListener("toggle", () => {
-    if (!technical.open || technical.querySelector("dl")) return;
+  const links = element("div", "detail-links");
+  const hideable = !cached && !rule && !queueBatch && candidate.key;
+  const ruleToggle = hideable ? linkButton("update-rule-toggle", "Скрыть или отложить", "") : null;
+  if (ruleToggle) {
+    ruleToggle.dataset.updateAction = "";
+    ruleToggle.disabled = busy;
+  }
+  const technicalToggle = linkButton("update-technical-toggle", "Сведения", "");
+  links.append(...[ruleToggle, technicalToggle].filter(Boolean));
+  details.append(links);
+  if (ruleToggle) bindRegion(ruleToggle, appendUpdateRuleActions(details, candidate, true));
+  const technical = element("section", "detail-group update-technical");
+  technical.id = "update-technical";
+  technical.hidden = true;
+  details.append(technical);
+  bindRegion(technicalToggle, technical, () => {
+    if (technical.querySelector("dl")) return;
+    const fields = [
+      ["Источник", "Windows Update"],
+      ["Поставщик", candidate.provider],
+      [candidate.version ? "Версия" : "Версия в названии", candidate.version || label.listedVersion],
+      ["Дата", dateOnly(candidate.date)], ["Класс", candidate.driverClass],
+      ["Название в Windows Update", candidate.title !== label.title ? candidate.title : ""]
+    ].filter(([, value]) => value);
+    if (typeof candidate.isOptional === "boolean") fields.push(["Необязательное обновление", candidate.isOptional ? "Да" : "Нет"]);
+    const autoSelection = updateAutoSelectionLabels[candidate.autoSelection];
+    if (autoSelection) fields.push(["Выбор в Windows Update", autoSelection]);
+    const severity = securitySeverityLabels[candidate.securitySeverity];
+    if (severity) fields.push(["Важность для безопасности", severity]);
+    if (candidate.packages?.length) {
+      fields.push(["Файлы пакета", candidate.packages.map((_, index) => updatePackageName(candidate, index)).join("\n")]);
+    }
     appendFields(technical, fields);
     if (candidate.matches?.length) appendMatches(technical, candidate.matches);
+    if (catalog) {
+      catalog.disabled = busy;
+      technical.append(catalog);
+    }
   });
-  details.append(technical);
 });
+
+// Display only: an unusable size is shown as unknown, never guessed.
+const validSize = size => Number.isSafeInteger(size) && size > 0;
 
 function displayUpdateResults(preferredKey) {
   let batchNeedsFocus = false;
@@ -1179,16 +1301,20 @@ function displayUpdateResults(preferredKey) {
   const matching = query ? byProvider.filter(candidate =>
     [updateLabel(candidate).title, candidate.title, candidate.provider, candidate.driverClass].some(matchesQuery)
     || candidate.matches?.some(match => [match.deviceName, match.hardwareIdentifier, match.instanceId].some(matchesQuery))) : byProvider;
-  // shortcut: no package-size sort yet; WUA's MaxDownloadSize arrives with the updates workspace (slice 3).
   const byName = (a, b) => ru.compare(updateLabel(a).title, updateLabel(b).title);
   const driverDate = candidate => Date.parse(candidate.date) || -Infinity;
   const visible = updateSort.value === "name" ? [...matching].sort(byName)
     : updateSort.value === "date" ? [...matching].sort((a, b) => driverDate(b) - driverDate(a) || byName(a, b))
+    : updateSort.value === "size" ? [...matching].sort((a, b) => (b.size ?? -1) - (a.size ?? -1) || byName(a, b))
     : matching;
+  const resetFilters = byId("reset-update-filters");
+  const focusedReset = resetFilters === document.activeElement;
+  resetFilters.hidden = !query && !updateProvider.value;
+  if (focusedReset && resetFilters.hidden) updateFilter.focus();
   byId("update-count").textContent = showHiddenUpdates || shown
     ? numberFormat.format(visible.length) + (visible.length < eligible.length ? " из " + numberFormat.format(eligible.length) : "")
     : "";
-  const message = eligible.length && !visible.length ? "По этому запросу обновлений нет."
+  const message = eligible.length && !visible.length ? "Ничего не найдено по выбранным условиям"
     : showHiddenUpdates ? "Скрытых обновлений нет."
     : updateDevice ? "Для выбранного устройства нет видимых обновлений."
     : !shown ? "Нажмите «Проверить обновления»"
@@ -1259,11 +1385,13 @@ function toggleHiddenUpdates() {
     parts(" ", "Не удалось открыть скрытые обновления.", errorDetails(error)), "error"));
 }
 
-function appendUpdateRuleActions(parent, candidate) {
-  if (!candidate.key) return;
+function appendUpdateRuleActions(parent, candidate, hidden = false) {
+  if (!candidate.key) return null;
   const rule = updateRules.get(candidate.key);
   const actions = element("div", "tools");
   actions.classList.add("update-rule-actions");
+  actions.id = "update-rule-actions";
+  actions.hidden = hidden;
   parent.append(actions);
   const buttons = rule
     ? [[null, "Вернуть в список"]]
@@ -1291,9 +1419,12 @@ function appendUpdateRuleActions(parent, candidate) {
     }, error => setStatus("update-status",
       parts(" ", "Не удалось изменить правило обновления.", errorDetails(error)), "error")));
   }
+  return actions;
 }
 
-function appendUpdatePackage(parent, actionBar, candidate, label) {
+// Builds the target/file choice, the match statement and the action bar; returns the «Открыть в каталоге Microsoft» button
+// when the candidate has a package (the caller puts it under «Сведения»), otherwise null (the button then sits in the bar).
+function appendUpdatePackage(parent, actionBar, candidate, label, showInstalled) {
   const section = element("section", "detail-group update-package");
   parent.append(section);
   const batch = queueBatch;
@@ -1303,7 +1434,7 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
     targets = targets.filter(isQueueBatchMatch);
     if (!targets.length || !candidate.key || !candidate.packages?.length) {
       section.append(element("p", "label", "Для набора нужен файл пакета и точное совпадение с подключённым устройством."));
-      return;
+      return null;
     }
   }
   let choice = choices.get(candidate);
@@ -1317,6 +1448,7 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
   section.append(form);
   let target;
   if (targets.length > 1) {
+    if (!batch) form.append(element("p", "label", `Подходит нескольким устройствам: ${numberFormat.format(targets.length)}. Выберите нужное.`));
     const targetLabel = element("label", "", "Устройство");
     targetLabel.htmlFor = "queue-target";
     target = element("select", "plan-device");
@@ -1349,9 +1481,8 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
   const evidence = element("div", "update-evidence");
   evidence.setAttribute("role", "status");
   const matchLabel = element("strong", "");
-  const version = element("span", "label");
   const note = element("span", "label");
-  evidence.append(matchLabel, version, note);
+  evidence.append(matchLabel, note);
   form.append(evidence);
   const actionableMatch = () => targets[target ? Number.parseInt(target.value, 10) : 0];
   let add;
@@ -1360,22 +1491,29 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
   function showEvidence() {
     const match = actionableMatch();
     const exact = isExactUpdateMatch(match);
-    const device = match && devicesById.get(match.instanceId.toUpperCase());
+    showInstalled(match);
     const name = targets.length === 1 ? deviceName(match?.deviceName) : "";
-    matchLabel.textContent = parts(" · ", name && (batch || name !== label.title) ? name : "", exact ? "Точное совпадение по ИД"
+    matchLabel.textContent = parts(" · ", name && (batch || name !== label.title) ? name : "", exact ? "Точное совпадение по ИД оборудования"
       : batch ? "Выберите устройство для этого пакета."
       : match ? "Совпадение по совместимому ИД" : "Windows Update не указал устройство");
-    const proposed = candidate.version || label.listedVersion;
-    version.textContent = proposed
-      ? parts(" · ", device?.driverVersion ? `Установлен ${device.driverVersion}` : "",
-        `${candidate.version ? "Предложен" : "Версия в названии"} ${proposed}`)
-      : device?.driverVersion ? `Установлен ${device.driverVersion}` : "";
+    if (exact) evidence.dataset.tone = "ok";
+    else if (batch && !match) delete evidence.dataset.tone;
+    else evidence.dataset.tone = "warning";
     note.textContent = exact ? "Подпись и файлы проверяются при подготовке пакета."
       : match ? "Совпадение по совместимому ИД требует ручной проверки пакета." : "";
     if (add) {
       add.hidden = !exact;
-      const existing = activeQueueItem(match?.instanceId.toUpperCase());
-      add.textContent = canReplaceQueuedPackage(existing, candidate) ? "Заменить файл в очереди" : "В очередь";
+      const existing = exact ? activeQueueItem(match.instanceId.toUpperCase()) : null;
+      const replaceable = canReplaceQueuedPackage(existing, candidate);
+      // A queued driver for this device blocks «В очередь»; the reason is the note below the statement, not only a tooltip.
+      const unavailable = Boolean(existing && !replaceable);
+      add.textContent = replaceable ? "Заменить файл в очереди" : unavailable && existing.key === candidate.key ? "В очереди" : "В очередь";
+      add.toggleAttribute("data-unavailable", unavailable);
+      add.disabled = busy || !queueWritable || unavailable;
+      if (unavailable) {
+        note.textContent = existing.key === candidate.key ? "Этот драйвер уже в очереди для выбранного устройства."
+          : "Для этого устройства уже есть драйвер в очереди.";
+      }
     }
     if (batchPair) {
       const id = match?.instanceId.toUpperCase();
@@ -1388,7 +1526,7 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
       if (existing) note.textContent = "Для этого устройства уже есть драйвер в очереди.";
       else if (previous && !selected) note.textContent = "Сейчас в наборе: " + queueBatchPackageLabel(previous);
       if (exact && candidate.packages[index]?.name) {
-        version.textContent = parts(" · ", version.textContent, updatePackageName(candidate, index));
+        note.textContent = parts(" · ", note.textContent, "Файл: " + updatePackageName(candidate, index));
       }
     }
   }
@@ -1443,15 +1581,18 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
         showEvidence();
       });
       form.addEventListener("submit", event => event.preventDefault());
-      actionBar.append(batchPair);
+      batchPair.dataset.icon = "\uE73E";
+      actionBar.append(element("p", "consequence label batch-note", "Выбранные пакеты будут ждать проверки в очереди."), batchPair);
       actionBar.hidden = false;
       showEvidence();
-      return;
+      return null;
     }
+    actionBar.append(element("p", "consequence label", "Сначала скачаем пакет и проверим подпись. Перед установкой запросим подтверждение."));
     const prepare = element("button", "button primary", "Проверить пакет");
     prepare.type = "submit";
     prepare.setAttribute("form", form.id);
     prepare.dataset.updateAction = "";
+    prepare.dataset.icon = "\uE73E";
     prepare.disabled = busy;
     actionBar.append(prepare);
     if (targets.some(isExactUpdateMatch)) {
@@ -1459,6 +1600,7 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
       add.type = "button";
       add.dataset.updateAction = "";
       add.dataset.queueWrite = "";
+      add.dataset.icon = "\uE710";
       add.disabled = busy || !queueWritable;
       actionBar.append(add);
       add.addEventListener("click", () => {
@@ -1484,8 +1626,12 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
     form.addEventListener("submit", event => event.preventDefault());
   }
   showEvidence();
+  // Every change of the queue (this panel, the queue tab, another window) redraws «В очередь» at once.
+  refreshShownUpdate = () => {
+    if (section.isConnected) showEvidence();
+  };
 
-  if (!candidate.key) return;
+  if (!candidate.key) return null;
   const catalog = element("button", canDownload ? "button secondary" : "button primary", "Открыть в каталоге Microsoft");
   catalog.type = "button";
   catalog.dataset.updateAction = "";
@@ -1494,9 +1640,9 @@ function appendUpdatePackage(parent, actionBar, candidate, label) {
     () => invoke("open_update_catalog", { key: candidate.key }),
     error => setStatus("update-status", parts(" ", "Не удалось открыть каталог Microsoft.", errorDetails(error)), "error")
   ));
-  if (canDownload) section.append(catalog);
-  else actionBar.append(catalog);
+  if (!canDownload) actionBar.append(catalog);
   actionBar.hidden = false;
+  return canDownload ? catalog : null;
 }
 
 function loadDriverQueue(recoverInterrupted = true) {
@@ -1635,6 +1781,13 @@ function updateQueueBatchControls() {
   byId("queue-batch-tools").hidden = !queueBatch;
   const count = queueBatch?.pairs.size ?? 0;
   byId("queue-batch-count").textContent = queueBatch ? `Выбрано устройств · ${numberFormat.format(count)}` : "";
+  const summary = byId("queue-batch-pairs");
+  summary.replaceChildren(...[...(queueBatch?.pairs.values() ?? [])].map(pair => {
+    const row = element("li", "");
+    row.append(element("strong", "", pair.item.device), element("span", "label", " " + queueBatchPackageLabel(pair)));
+    return row;
+  }));
+  summary.hidden = !count;
   byId("review-queue-batch").disabled = busy || !queueWritable || !count;
   byId("confirm-queue-batch").disabled = busy || !queueWritable || !count;
 }
@@ -1655,6 +1808,38 @@ function focusQueueBatchReturn() {
 function queueBatchPackageLabel({ candidate, item }) {
   return parts(" · ", candidate.title, candidate.version || updateLabel(candidate).listedVersion,
     updatePackageName(candidate, item.packageIndex));
+}
+
+// The row checkbox: adds or removes the candidate's pair in the in-memory batch through the same queueUpdateItem as «Выбрать пару».
+// Only an unambiguous candidate (one eligible device, one file) is toggled here; otherwise the choice is made on the panel.
+function toggleBatchCandidate(candidate) {
+  if (busy || !queueWritable || !queueBatch || !queueBatchIsCurrent() || !candidate) return;
+  const own = [...queueBatch.pairs].filter(([, pair]) => pair.candidate === candidate);
+  if (own.length) {
+    for (const [id] of own) queueBatch.pairs.delete(id);
+  } else {
+    const targets = updateTargets(candidate).filter(isQueueBatchMatch);
+    if (targets.length !== 1 || candidate.packages?.length !== 1 || updateRules.has(candidate.key)) {
+      setStatus("queue-batch-status", "Выберите устройство и файл пакета на панели справа.");
+      const choice = [byId("queue-target"), byId("update-package")].find(select => select?.value === "") ?? byId("queue-batch-pair");
+      choice.focus();
+      return;
+    }
+    const item = queueUpdateItem(candidate, 0, targets[0]);
+    if (!item) return;
+    const id = item.instanceId.toUpperCase();
+    if (activeQueueItem(id)) {
+      setStatus("queue-batch-status", "Для этого устройства уже есть драйвер в очереди.", "warning");
+      return;
+    }
+    if (queueBatch.pairs.has(id)) {
+      setStatus("queue-batch-status", "Для этого устройства в наборе уже выбран другой пакет.", "warning");
+      return;
+    }
+    queueBatch.pairs.set(id, { candidate, item });
+  }
+  setStatus("queue-batch-status", "");
+  displayUpdateResults(candidate.key);
 }
 
 function renderQueueBatchReview() {
@@ -2158,6 +2343,7 @@ function renderQueue() {
   list.replaceChildren(fragment);
   list.scrollTop = scrollTop;
   updateQueueActions();
+  refreshShownUpdate?.();
 }
 
 async function prepareNextInQueue() {
@@ -2848,7 +3034,7 @@ function updateActions() {
   updateQueueBatchControls();
   updateQueueActions();
   updateFilter.disabled = busy || (!windowsCandidates && !cachedUpdates && !showHiddenUpdates);
-  updateProvider.disabled = updateSort.disabled = updateFilter.disabled;
+  updateProvider.disabled = updateSort.disabled = byId("reset-update-filters").disabled = updateFilter.disabled;
   for (const id of ["export-report", "manage-catalog", "open-catalog", "show-hidden-updates", "open-package", "download-package", "retry-package"]) {
     byId(id).disabled = busy || !inventory;
   }
@@ -2857,7 +3043,7 @@ function updateActions() {
     button.disabled = busy || button.hasAttribute("data-too-large");
   }
   for (const control of document.querySelectorAll("#update-details [data-update-action], #update-actions [data-update-action]")) {
-    control.disabled = busy || (control.hasAttribute("data-queue-write") && !queueWritable);
+    control.disabled = busy || (control.hasAttribute("data-queue-write") && !queueWritable) || control.hasAttribute("data-unavailable");
   }
   for (const button of byId("package-details").querySelectorAll("[data-bundle-action]")) {
     button.disabled = busy;
@@ -3543,6 +3729,23 @@ byId("return-from-recovery").addEventListener("click", () => restoreRecoveryLoca
 updateFilter.addEventListener("input", () => displayUpdateResults());
 updateProvider.addEventListener("change", () => displayUpdateResults());
 updateSort.addEventListener("change", () => displayUpdateResults());
+byId("reset-update-filters").addEventListener("click", () => {
+  updateFilter.value = "";
+  updateProvider.value = "";
+  displayUpdateResults();
+  updateFilter.focus();
+});
+// Registered after updateResults, so the clicked row is already the selected one (shownUpdate).
+byId("update-list").addEventListener("click", event => {
+  if (queueBatch && event.target.closest(".row-check")) toggleBatchCandidate(shownUpdate);
+});
+// Space on the focused row toggles it in batch mode; preventDefault on keydown stops the button's own click on keyup.
+byId("update-list").addEventListener("keydown", event => {
+  if (!queueBatch || event.key !== " " || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
+      event.target.getAttribute?.("aria-selected") !== "true") return;
+  event.preventDefault();
+  toggleBatchCandidate(shownUpdate);
+});
 byId("start-queue-batch").addEventListener("click", () => {
   if (busy || !queueWritable || queueBatch || showHiddenUpdates || !windowsCandidates) return;
   queueBatch = { results: windowsCandidates, devices: devicesById, pairs: new Map(), choices: new WeakMap() };

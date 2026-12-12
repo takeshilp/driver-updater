@@ -121,6 +121,8 @@ that each keep `tests/queue-webview.mjs` green (update its selectors with the la
    installed → available comparison, provider/size/date rows, the match statement (exact hardware id only when verified), «Скрыть или
    отложить», «Сведения», the consequence line, «Проверить пакет» and «В очередь». «Выбрать несколько» switches rows to checkboxes and
    reuses the existing batch intake. Sort by name, package size, driver date; selection and scroll survive changes.
+   **Done 2026-12-12 (slice 3, not released).** Windows Update gives no version, so the cached `version` field planned in the critique was not
+   added; the version in the panel is parsed from the title and says so. `size` (WUA `MaxDownloadSize`) is the only new stored field.
 3. **The other sections in the new shell** (dev). Устройства, Пакеты, Очередь, Восстановление (Резервные копии, Журнал операций) and the
    verification → plan → confirmation → execution → result steps as the spec's table describes; the empty, filtered-empty and failure
    states with their own wording and «Сбросить фильтры» / «Повторить поиск».
