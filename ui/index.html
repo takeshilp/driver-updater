@@ -5,17 +5,41 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Драйверы Windows</title>
   <link rel="stylesheet" href="styles.css">
+  <script src="theme.js"></script>
   <script src="app.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content">К содержимому</a>
   <header class="window-bar" data-tauri-drag-region="deep">
+    <button type="button" id="appearance-button" class="appearance-button" popovertarget="appearance" aria-label="Оформление" title="Оформление"><span aria-hidden="true">&#xE790;</span></button>
+    <span class="window-divider" aria-hidden="true"></span>
     <div class="window-controls" role="group" aria-label="Управление окном">
       <button type="button" id="window-minimize" aria-label="Свернуть" title="Свернуть"><span aria-hidden="true">&#xE921;</span></button>
       <button type="button" id="window-maximize" aria-label="Развернуть" title="Развернуть"><span id="maximize-icon" aria-hidden="true">&#xE922;</span></button>
       <button type="button" id="window-close" aria-label="Закрыть" title="Закрыть"><span aria-hidden="true">&#xE8BB;</span></button>
     </div>
   </header>
+  <div id="appearance" class="appearance" popover role="dialog" aria-labelledby="appearance-title" data-tauri-drag-region="false">
+    <div class="appearance-head">
+      <h2 id="appearance-title">Оформление</h2>
+      <button type="button" class="appearance-close" popovertarget="appearance" popovertargetaction="hide" aria-label="Закрыть" title="Закрыть"><span aria-hidden="true">&#xE711;</span></button>
+    </div>
+    <fieldset class="theme-options"><legend class="sr-only">Тема</legend>
+      <label class="theme-option"><input type="radio" name="theme" value="light" class="sr-only">
+        <span class="theme-thumb" data-theme="light" aria-hidden="true"><i></i><i></i><i></i><span class="theme-check">&#xE73E;</span></span>
+        <span>Светлая</span></label>
+      <label class="theme-option"><input type="radio" name="theme" value="dark" class="sr-only">
+        <span class="theme-thumb" data-theme="dark" aria-hidden="true"><i></i><i></i><i></i><span class="theme-check">&#xE73E;</span></span>
+        <span>Тёмная</span></label>
+      <label class="theme-option"><input type="radio" name="theme" value="transparent" class="sr-only">
+        <span class="theme-thumb" data-theme="transparent" aria-hidden="true"><i></i><i></i><i></i><span class="theme-check">&#xE73E;</span></span>
+        <span>Прозрачная</span></label>
+    </fieldset>
+    <div id="transparency-field" class="transparency-field" hidden>
+      <label for="transparency">Прозрачность фона</label><output id="transparency-value" for="transparency">45&nbsp;%</output>
+      <input type="range" id="transparency" min="10" max="65" step="5" value="45">
+    </div>
+  </div>
   <nav class="sidebar" aria-label="Навигация">
     <div class="sidebar-brand" data-tauri-drag-region="deep">
       <span class="brand-icon" aria-hidden="true">&#xE950;</span>

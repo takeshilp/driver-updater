@@ -15,7 +15,7 @@
 |---|---|---|
 | Unit | `.\dev.ps1 Test` | ~1 min cold; 106 pass, 9 ignored (2026-12-12) |
 | Lint | `.\dev.ps1 Clippy` | `-D warnings`, also in CI |
-| UI | build with `--features tauri/custom-protocol`, then `node tests/queue-webview.mjs` | Launches the debug exe hidden with a CDP port, fakes Tauri calls for destructive paths, ~5 s. Leaves `.local/queue-webview-*`. `DRIVERUPDATER_UI_SCREENSHOTS=1` also writes `updates-/devices-<width>.png` (1180x756, 780x576) and `recovery.png` into that folder; page capture works on the hidden window (measured 2026-12-12) |
+| UI | build with `--features tauri/custom-protocol`, then `node tests/queue-webview.mjs` | Launches the debug exe hidden with a CDP port, fakes Tauri calls for destructive paths, ~5 s. Leaves `.local/queue-webview-*`. `DRIVERUPDATER_UI_SCREENSHOTS=1` also writes `updates-<light|dark|transparent10|transparent65>-<width>.png`, `devices-<width>.png` (1180x756, 780x576), `appearance-1180.png` (popover open) and `recovery.png` into that folder; page capture works on the hidden window (measured 2026-12-12) |
 | Driver install/rollback | `.\dev.ps1 TestBinding [-OemFixture <dir> -UpdateFixture <cab/zip>] [-IncludeFixture <dir>]` | Windows Sandbox only, synthetic device; leaves `.local/sandbox-binding-*`. With `-OemFixture` it also makes a real restore point (`docs/restore-point.md`); host timeout 300 s. With `-IncludeFixture` it also runs `restores_an_include_package_bound_by_a_compatible_id` (log `include.log`); timeout 480 s |
 | Restart recovery | `.\dev.ps1 TestRestart` | Windows Sandbox |
 | Portable self-update | `.\dev.ps1 Publish`, then `TestPortable` / `TestLocalUpgrade -FromVersion x.y.z` / `TestUpgrade` | Needs signed release assets in `.local/release/<version>` |
@@ -61,11 +61,15 @@ dialog): `cargo test --manifest-path src-tauri/Cargo.toml live_catalog -- --igno
   Include/compatible-id drivers; TestUpgrade from 0.2.0, 0.7.0, 0.8.1 and 1.3.0 passed.
 
 ## CI
-`.github/workflows/windows.yml`: `node --check ui/app.js`, `dev.ps1 Test`, `dev.ps1 Clippy`, custom-protocol build, `node tests/queue-webview.mjs`.
+`.github/workflows/windows.yml`: `node --check ui/app.js`, `node --check ui/theme.js`, `dev.ps1 Test`, `dev.ps1 Clippy`, custom-protocol build, `node tests/queue-webview.mjs`.
 Then `cargo fmt --check`. Every step passes since run 48834639423 (the UI test's WebView fix is in `bugs.md`).
 
 ## Conventions
 - One feature per commit, Codex style: "<What changed> in X.Y.Z" when the version is bumped.
+- Colours only through theme tokens (`ui/styles.css`, three blocks: light, dark, transparent). A new colour role is defined in all three blocks and added to
+  `contrastReport` in `tests/queue-webview.mjs` (token list and pairs) in the same commit; the check fails on a token missing from a block. Overlays
+  (dialogs, popovers) use `--overlay`. A popover or any non-clickable element must stay outside `data-tauri-drag-region="deep"` (Tauri's drag.js
+  drags the window from it). New motion only inside `@media (prefers-reduced-motion: no-preference)`.
 - `.local/` (ignored) holds caches, test leftovers and the signing key. It had grown to 33 GB (26 GB `rust-target`); cleaned to 2.7 GB on 2026-12-11.
   Test leftovers (`queue-webview-*`, `sandbox-*`, `*-smoke*`, `vm-*`) and `rust-target` can go any time. Keep `signing/` (the key), `release/`
   (signed releases for upgrade tests), `update-oem-fixture/` (the OEM package for `TestBinding`), `cargo/` (offline builds).

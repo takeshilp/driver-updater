@@ -21,6 +21,8 @@ jobs:
         run: |
           node --check ui/app.js
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check ui/theme.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./dev.ps1 Test
           ./dev.ps1 Clippy
           cargo fmt --manifest-path src-tauri/Cargo.toml --check

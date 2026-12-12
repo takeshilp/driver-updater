@@ -1,30 +1,111 @@
+/* Layout and type live in :root; colours live in the three theme blocks below. Every colour token is defined in every block
+   (custom properties inherit, so a token missing from one block would silently take the page theme's value inside a thumbnail);
+   the contrast check in tests/queue-webview.mjs fails on a missing one. */
 :root {
-  color-scheme: dark;
-  --bg: #111619;
-  --surface: #181f23;
-  --raised: #222c31;
-  --hover: #2a373d;
-  --line: #303c42;
-  --control-line: #687d87;
-  --text: #edf3f5;
-  --muted: #a9bac2;
-  --accent: #83dcc6;
-  --accent-soft: #223b37;
-  --primary-hover: #d3e2e7;
-  --warning: #f4ce81;
-  --warning-soft: #392f20;
-  --error: #ffaba7;
+  --transparency: 45;
   --titlebar-height: 38px;
   --sidebar-width: 240px;
-  --sidebar: var(--surface);
   font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
 }
+:root, [data-theme="light"] {
+  color-scheme: light;
+  --bg: #FFFDFB;
+  --bg-opaque: #FFFDFB;
+  --glow: #FFD6BF73;
+  --backdrop-cream: var(--bg-opaque);
+  --backdrop-peach: var(--bg-opaque);
+  --backdrop-apricot: var(--bg-opaque);
+  --backdrop-rose: var(--bg-opaque);
+  --backdrop: none;
+  --sidebar: #FCF1EB;
+  --surface: #FCF5F0;
+  --raised: #FFFEFD;
+  --overlay: #FFFDFB;
+  --hover: #F8E9E0;
+  --line: #EBDDD5;
+  --control-line: #9A7E73;
+  --text: #302623;
+  --muted: #675751;
+  --accent: #8D4127;
+  --accent-soft: #FFE1CE;
+  --primary: #FFC4A5;
+  --primary-start: #FFD6BF;
+  --primary-label: #4A281E;
+  --error: #A22834;
+  --success: #276247;
+  --warning: #7A4E00;
+  --warning-soft: #FFF0D6;
+}
+[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #211E1D;
+  --bg-opaque: #211E1D;
+  --glow: transparent;
+  --backdrop-cream: var(--bg-opaque);
+  --backdrop-peach: var(--bg-opaque);
+  --backdrop-apricot: var(--bg-opaque);
+  --backdrop-rose: var(--bg-opaque);
+  --backdrop: none;
+  --sidebar: #292422;
+  --surface: #2D2826;
+  --raised: #302B29;
+  --overlay: #2D2826;
+  --hover: #3A3330;
+  --line: #3D3532;
+  --control-line: #8A7A73;
+  --text: #FFF8F4;
+  --muted: #D0C2BA;
+  --accent: #FFC8AC;
+  --accent-soft: #51392F;
+  --primary: #FFC2A3;
+  --primary-start: #FFD6BF;
+  --primary-label: #43251A;
+  --error: #FFACAC;
+  --success: #A8E0B9;
+  --warning: #F2CC85;
+  --warning-soft: #3D3022;
+}
+/* shortcut: «Прозрачная» paints a simulated backdrop (apricot/cream/dusty-rose gradients under the ivory layer), not the desktop behind the window; real acrylic needs transparent(true) at window creation plus set_effects(Acrylic), and its contrast over unknown content cannot be checked — upgrade only if the owner accepts a minimum opacity. */
+[data-theme="transparent"] {
+  color-scheme: light;
+  --bg: rgb(255 251 246 / calc(1 - var(--transparency) / 100));
+  --bg-opaque: #FFFBF6;
+  --glow: transparent;
+  --backdrop-cream: #FFF4EA;
+  --backdrop-peach: #FFD2B8;
+  --backdrop-apricot: #F9C3A2;
+  --backdrop-rose: #EEBDC0;
+  --backdrop: radial-gradient(60% 55% at 100% 0, var(--backdrop-peach), transparent),
+    radial-gradient(55% 50% at 0 100%, var(--backdrop-apricot), transparent),
+    radial-gradient(55% 50% at 100% 100%, var(--backdrop-rose), transparent),
+    linear-gradient(var(--backdrop-cream), var(--backdrop-cream));
+  --sidebar: #FFF5EF66;
+  --surface: #FFFDFA8A;
+  --raised: #FFFEFAAD;
+  --overlay: #FFFDFA;
+  --hover: #FFE9DC99;
+  --line: #8F6B5C33;
+  --control-line: #86695F;
+  --text: #2E211E;
+  --muted: #57443D;
+  --accent: #773319;
+  --accent-soft: #FFDAC1ED;
+  --primary: #FFC4A5;
+  --primary-start: #FFD6BF;
+  --primary-label: #4A281E;
+  --error: #A22834;
+  --success: #276247;
+  --warning: #6E4600;
+  --warning-soft: #FFF0D6CC;
+}
+html { background: var(--bg-opaque); }
+html[data-theme="transparent"] { background: var(--backdrop); background-attachment: fixed; }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
 body {
   color: var(--text);
   margin: 0;
-  background: var(--bg);
+  background: radial-gradient(60rem 30rem at 100% 0, var(--glow), transparent 70%), var(--bg);
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
   grid-template-rows: var(--titlebar-height) minmax(0, 1fr);
@@ -38,7 +119,7 @@ button:is(:disabled, [aria-disabled="true"]) { opacity: .45; cursor: default; }
   position: absolute;
   z-index: 1;
   inset: 5px auto auto 12px;
-  color: var(--bg);
+  color: var(--bg-opaque);
   background: var(--text);
   border-radius: 8px;
   padding: 6px 12px;
@@ -65,8 +146,8 @@ h3 { font-size: 15px; }
   width: 32px;
   height: 32px;
   border-radius: 9px;
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--primary);
+  color: var(--primary-label);
   font: 16px "Segoe Fluent Icons", "Segoe MDL2 Assets";
 }
 .window-controls { align-self: stretch; display: flex; }
@@ -81,6 +162,89 @@ h3 { font-size: 15px; }
 .window-controls button:focus-visible { outline-offset: -2px; }
 .window-controls button:hover { color: var(--text); background: var(--hover); }
 .window-controls #window-close:hover { color: #fff; background: #c9091d; }
+.appearance-button {
+  display: grid;
+  place-items: center;
+  align-self: center;
+  width: 36px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: 18px "Segoe Fluent Icons", "Segoe MDL2 Assets";
+}
+.appearance-button:hover { color: var(--text); background: var(--hover); }
+.window-divider { width: 1px; height: 16px; margin-inline: 4px; background: var(--line); }
+/* shortcut: the right offset assumes three 46 px window controls and a 9 px divider; switch to CSS anchor positioning if the title bar changes. */
+.appearance {
+  position: fixed;
+  margin: 0;
+  top: calc(var(--titlebar-height) + 4px);
+  left: auto;
+  bottom: auto;
+  width: min(380px, 100% - 16px);
+  right: min(147px, 100% - 8px - min(380px, 100% - 16px));
+  padding: 16px 18px 18px;
+  border: 1px solid var(--line);
+  border-radius: 17px;
+  background: var(--overlay);
+  color: var(--text);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 18%);
+}
+.appearance:popover-open { display: grid; gap: 14px; }
+.appearance-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.appearance-close {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font: 12px "Segoe Fluent Icons", "Segoe MDL2 Assets";
+}
+.appearance-close:hover { color: var(--text); background: var(--hover); }
+.theme-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; border: 0; padding: 0; margin: 0; min-width: 0; }
+.theme-option { display: grid; justify-items: center; align-content: start; gap: 8px; font-size: 13px; text-align: center; cursor: pointer; }
+.theme-option:has(:checked) { color: var(--accent); font-weight: 600; }
+.theme-thumb {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: radial-gradient(60% 50% at 100% 0, var(--glow), transparent 70%), var(--bg);
+  forced-color-adjust: none;
+}
+.theme-thumb[data-theme="transparent"] { background: linear-gradient(var(--bg), var(--bg)), var(--backdrop); }
+.theme-thumb i { position: absolute; display: block; }
+.theme-thumb i:nth-child(1) { inset: 0 auto 0 0; width: 26%; background: var(--sidebar); border-right: 1px solid var(--line); }
+.theme-thumb i:nth-child(2) { inset: 22% auto auto 34%; width: 52%; height: 14%; border-radius: 3px; background: var(--accent-soft); }
+.theme-thumb i:nth-child(3) { inset: 62% auto auto 34%; width: 30%; height: 16%; border-radius: 4px; background: var(--primary); }
+.theme-check {
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  display: none;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--bg-opaque);
+  font: 10px "Segoe Fluent Icons", "Segoe MDL2 Assets";
+}
+.theme-option:has(:checked) .theme-thumb { border: 2px solid var(--accent); outline: 1px solid var(--accent); outline-offset: 2px; }
+.theme-option:has(:checked) .theme-check { display: grid; }
+.theme-option:has(:focus-visible) .theme-thumb { outline: 2px solid var(--accent); outline-offset: 4px; }
+.transparency-field { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 13px; }
+.transparency-field input { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); }
 .app {
   grid-column: 2;
   grid-row: 2;
@@ -130,7 +294,7 @@ h3 { font-size: 15px; }
   text-align: left;
 }
 .nav-item:not(:disabled):hover { background: var(--hover); color: var(--text); }
-.nav-item[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.nav-item[aria-selected="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); font-weight: 600; }
 /* shortcut: icons are Segoe Fluent Icons glyphs (Segoe MDL2 Assets on Windows 10), not the mockup's SVG set; switch to inline SVG if the owner wants the exact shapes. */
 .nav-icon { flex: 0 0 20px; width: 20px; text-align: center; font: 18px/1 "Segoe Fluent Icons", "Segoe MDL2 Assets"; }
 .nav-count { margin-inline-start: auto; font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -146,7 +310,7 @@ h3 { font-size: 15px; }
   width: 16rem;
   padding: 12px;
   gap: 6px;
-  background: var(--raised);
+  background: var(--overlay);
   color: var(--text);
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -174,16 +338,16 @@ h3 { font-size: 15px; }
   align-items: center;
   justify-content: center;
   min-height: 40px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-line);
   border-radius: 11px;
   background: var(--raised);
   padding: 7px 14px;
   font-weight: 600;
 }
 .button:not(:disabled, [aria-disabled="true"]):hover { background: var(--hover); }
-.button.secondary { background: transparent; border-color: var(--control-line); }
-.button.primary { color: var(--bg); background: var(--text); border-color: transparent; }
-.button.primary:not(:disabled):hover { background: var(--primary-hover); }
+.button.secondary { background: transparent; }
+.button.primary { color: var(--primary-label); background: linear-gradient(145deg, var(--primary-start), var(--primary) 78%); border-color: transparent; }
+.button.primary:not(:disabled):hover { background: var(--primary); }
 .catalog-button { align-self: flex-start; min-height: 34px; }
 .card { border: 1px solid var(--line); border-radius: 17px; background: var(--surface); min-width: 0; }
 .tile, .icon { font: 18px "Segoe Fluent Icons", "Segoe MDL2 Assets"; }
@@ -256,7 +420,7 @@ input[type="search"] { padding-left: 38px; }
   text-align: left;
 }
 .row:hover { background: var(--hover); }
-.row[aria-selected="true"] { background: var(--accent-soft); }
+.row[aria-selected="true"] { background: var(--accent-soft); border-color: var(--accent); }
 .row:focus-visible { outline-offset: -2px; }
 .row .tile { width: 34px; height: 34px; flex: 0 0 34px; font-size: 15px; color: var(--muted); }
 .row[aria-selected="true"] .tile { color: var(--accent); }
@@ -295,6 +459,7 @@ input[type="search"] { padding-left: 38px; }
 #queue-batch-tools .button { min-height: 34px; padding: 5px 10px; }
 .queue-batch-dialog {
   color: var(--text);
+  background: var(--overlay);
   width: min(36rem, calc(100% - 24px));
   max-height: calc(100% - 24px);
   padding: 16px;
@@ -357,7 +522,8 @@ input[type="search"] { padding-left: 38px; }
 .queue-list > li > .status, .queue-list > li > .plan-blockers { margin: 4px 0 0 16px; }
 .queue-list .button { min-height: 32px; }
 .status:empty { display: none; }
-.status[data-tone="ok"], .status[data-tone="busy"] { color: var(--accent); }
+.status[data-tone="ok"] { color: var(--success); }
+.status[data-tone="busy"] { color: var(--accent); }
 .status[data-tone="warning"] { color: var(--warning); }
 .status[data-tone="error"] { color: var(--error); }
 .footer { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; color: var(--muted); font-size: 13px; min-height: 20px; }
@@ -400,7 +566,7 @@ input[type="search"] { padding-left: 38px; }
 @media (max-width: 650px) {
   body { height: auto; min-height: 100dvh; }
   .sidebar { position: sticky; top: 0; height: 100dvh; align-self: start; }
-  .window-bar { position: sticky; top: 0; z-index: 1; background: var(--bg); }
+  .window-bar { position: sticky; top: 0; z-index: 1; background: var(--bg-opaque); }
   .app { height: auto; }
   .split { grid-template-columns: minmax(0, 1fr); }
   .list-card { min-height: 250px; }
@@ -411,5 +577,6 @@ input[type="search"] { padding-left: 38px; }
 @media (forced-colors: active) {
   .queue-list > li[aria-current="step"] { border-inline-start-color: Highlight; }
   .nav-item[aria-selected="true"], .row[aria-selected="true"] { border-color: Highlight; }
+  .theme-option:has(:checked) .theme-thumb { outline-color: Highlight; border-color: Highlight; }
   :focus-visible { outline-color: Highlight; }
 }

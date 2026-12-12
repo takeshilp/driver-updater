@@ -47,7 +47,7 @@
   (0.8.1+ also check the signed manifest the installer writes). 0.1.0 (.NET) needs `DriverUpdater.App.*` and rejects such a release before
   activation (before `versions/<v>` and `active-version.txt`) with an update error. `root()` still accepts a 0.1.0 root.
 
-UI: `ui/index.html`, `ui/styles.css`, `ui/app.js` (one file, ~3700 lines; Russian strings inline). Tests: `tests/queue-webview.mjs`, sandbox scripts.
+UI: `ui/index.html`, `ui/styles.css`, `ui/theme.js` (appearance, a `<head>` script without `defer` so the saved theme is on `<html>` before the first paint), `ui/app.js` (one file, ~3700 lines; Russian strings inline). Tests: `tests/queue-webview.mjs`, sandbox scripts.
 
 UI shell (redesign slice 1, `docs/design/redesign.md`): a body grid of title bar (workspace column only: window controls) + full-height
 `nav.sidebar` + `main.app`. The sidebar holds the brand (a drag region), the five sections as a vertical `role=tablist` of `.nav-item[role=tab]`
@@ -58,8 +58,15 @@ app-update status stays in the workspace footer). Below 1000 px the sidebar is a
 `section.page` starts with a static `header.page-header` (h1 = the tab label, `.count`, `.page-meta` line, `.actions`) followed by a `.toolbar`;
 no control moves between panels at run time, so card-local lookups still work. Updates has provider and sort selects (display only, in
 `displayUpdateResults`) and `#updates-meta` (source and `lastUpdateCheck` or the cache time; cleared with the results in `resetChecks`).
-Escape leaves the recovery history view only when no dialog or popover is open, nothing is `busy` and the target is not a field. Styles keep
-the old dark palette; the themes come in slice 2.
+Escape leaves the recovery history view only when no dialog or popover is open, nothing is `busy` and the target is not a field. 
+Appearance (slice 2): colours are CSS tokens defined in three blocks, `:root, [data-theme="light"]`, `[data-theme="dark"]`, `[data-theme="transparent"]`
+(attribute blocks usable on any element, so the popover's thumbnails paint themselves with the real tokens; every token is defined in every block).
+`ui/theme.js` sets `html[data-theme]` and `--transparency` (10-65 step 5, default 45) from `localStorage["driver-appearance-v1"]`
+(`{"theme","transparency"}`, validated per field, never written on read, a write changes only the touched field); the palette button
+`#appearance-button` in the title bar opens the native popover `#appearance` (body level, outside the drag region: Tauri's drag.js would drag the
+window from a popover inside `header.window-bar`). «Прозрачная» is a gradient backdrop on `<html>` plus a translucent `--bg` on `body`, not
+real window blur. A theme switch touches only `<html>` attributes and the popover, never the app's DOM. Overlays use `--overlay`, cards
+`--surface`, fields and non-primary buttons `--raised` with a 3:1 `--control-line` outline, selection `--accent-soft` plus a 1 px `--accent` border.
 
 ## Binding chain
 Every destructive call is bound to what the user saw: an inspection id (random, per inspection) and `Arc` identity of the package report, the
@@ -68,7 +75,7 @@ current driver (INF and version) is checked again against a fresh scan. One chan
 
 ## Data (`<portable root>/.data` or `DRIVERUPDATER_RUST_WORKDIR`)
 `packages/` (downloads and extractions), `backups/` (current driver copies with `manifest.json` and `manifest.sha256`), `history/` (journal),
-`update-rules`, `updates-cache.json` (display only), `webview/` (WebView2 profile). History events may carry `restorePoint` (display only).
+`update-rules`, `updates-cache.json` (display only), `webview/` (WebView2 profile; its local storage holds the queue, the restore-point box and `driver-appearance-v1` = `{"theme":"light"|"dark"|"transparent","transparency":10..65}`; an unknown value reads as Светлая / 45 and is never rewritten on read). History events may carry `restorePoint` (display only).
 Backup folders: `backups/backup-<alnum>/` (listed), `backups/.pending-<rand>` (a copy being written; renamed to `backup-<rand>` as the last step),
 `backups/.deleting-<id>` (a copy being deleted).
 Backup `manifest.json` (schema 2, hash in `manifest.sha256`) carries `matchingDeviceId` since 1.4.0: the ID Windows matched for the driver

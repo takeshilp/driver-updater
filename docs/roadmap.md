@@ -127,8 +127,7 @@ that each keep `tests/queue-webview.mjs` green (update its selectors with the la
 4. **Appearance** (dev; storedFormat: a new preference). The palette button in the title bar and the «Оформление» popover; themes
    Светлая (default), Тёмная, Прозрачная as CSS variables from the spec's colour table; «Прозрачность фона» 10–65 % in steps of 5, default
    45 %, kept when leaving the theme; saved in the app's own preferences (`localStorage`, as the queue and the restore point choice are).
-   Open question for the planner: a real transparent window (Tauri `transparent` + Windows backdrop effects) or the spec's gradient fallback
-   only — measure on this PC and pick, with a `// shortcut:` for the other.
+   Decided: the spec's gradient imitation (a `// shortcut:` names real Mica/Acrylic as the upgrade); stored as `driver-appearance-v1` in `localStorage`.
 5. **Sizes, contrast, accessibility** (dev). 1180 × 800 default and 780 × 560 minimum (compact navigation, details as a focused view with
    «Назад»), 100–200 % scaling, 4.5:1 text and 3:1 control contrast in all three themes (both transparency limits), 2 px focus outline,
    Windows contrast themes, reduced motion. Verify with screenshots from the WebView test harness on fixtures (stale results, ambiguous

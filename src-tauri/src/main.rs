@@ -1700,7 +1700,8 @@ fn main() {
                     .title("Драйверы Windows")
                     .inner_size(1180.0, 800.0)
                     .min_inner_size(780.0, 560.0)
-                    .background_color(tauri::window::Color(17, 22, 25, 255))
+                    // shortcut: the native background is light, so a saved dark theme can flash light for one frame at start; set it from the theme via setBackgroundColor (needs the capability) if anyone sees it.
+                    .background_color(tauri::window::Color(255, 253, 251, 255))
                     .decorations(false)
                     .data_directory(webview_data)
                     .center();

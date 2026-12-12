@@ -543,6 +543,19 @@ async function testQueueIntakeAndPackageSelection(app) {
     const selection = { explicit: true, targets: ["BATCH-A", "BATCH-B"], count: "Выбрано устройств · 2", open: true,
       review: [["BATCH-A", true], ["BATCH-B", true]] };
     assert.deepEqual(await app.evaluate(choosePairs), selection);
+    // A theme switch with the batch dialog open keeps the batch and its review rows.
+    assert.deepEqual(await app.evaluate(`(() => {
+      const batch = queueBatch;
+      const rows = [...byId("queue-batch-list").children];
+      for (const theme of ["dark", "light"]) {
+        const radio = document.querySelector('input[name="theme"][value="' + theme + '"]');
+        radio.checked = true;
+        radio.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      const after = [...byId("queue-batch-list").children];
+      return { same: queueBatch === batch, pairs: queueBatch.pairs.size, count: byId("queue-batch-count").textContent,
+        open: byId("queue-batch-dialog").open, rows: after.length === rows.length && after.every((row, index) => row === rows[index]) };
+    })()`), { same: true, pairs: 2, count: "Выбрано устройств · 2", open: true, rows: true });
     assert.equal(await app.evaluate(`(() => {
       byId("back-queue-batch").click();
       byId("cancel-queue-batch").click();
@@ -1436,6 +1449,303 @@ async function testShell(app) {
   await app.evaluate('selectTab(byId("devices-tab"), true)');
   await until("Shell test left the app busy", () => app.evaluate("!busy"));
 }
+// Runs in the page (stringified by testAppearance): every colour token of every theme against its worst-case surfaces.
+function contrastReport() {
+  const SENTINEL = "rgb(1, 2, 3)";
+  const tokens = ["--bg", "--bg-opaque", "--glow", "--backdrop-cream", "--backdrop-peach", "--backdrop-apricot", "--backdrop-rose",
+    "--sidebar", "--surface", "--raised", "--overlay", "--hover", "--line", "--control-line", "--text", "--muted", "--accent",
+    "--accent-soft", "--primary", "--primary-start", "--primary-label", "--error", "--success", "--warning", "--warning-soft"];
+  const parse = color => {
+    const match = /^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/.exec(color);
+    if (!match) throw Error("Unparsed colour " + color);
+    return [Number(match[1]), Number(match[2]), Number(match[3]), match[4] === undefined ? 1 : Number(match[4])];
+  };
+  const over = (top, bottom) => {
+    const alpha = top[3] + bottom[3] * (1 - top[3]);
+    return [0, 1, 2].map(i => (top[i] * top[3] + bottom[i] * bottom[3] * (1 - top[3])) / alpha).concat(alpha);
+  };
+  const minChannels = colors => [0, 1, 2].map(i => Math.min(...colors.map(color => color[i]))).concat(1);
+  const luminance = ([r, g, b]) => [r, g, b].map(value => {
+    const channel = value / 255;
+    return channel <= 0.03928 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  }).reduce((sum, channel, i) => sum + channel * [0.2126, 0.7152, 0.0722][i], 0);
+  const ratio = (a, b) => {
+    const [high, low] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (high + 0.05) / (low + 0.05);
+  };
+  if (Math.round(ratio([0, 0, 0], [255, 255, 255])) !== 21 || ratio([0x76, 0x76, 0x76], [255, 255, 255]).toFixed(2) !== "4.54") {
+    throw Error("The contrast helpers are wrong");
+  }
+  const parent = document.createElement("div");
+  parent.hidden = true;
+  parent.style.setProperty("color", SENTINEL);
+  for (const token of tokens) parent.style.setProperty(token, SENTINEL);
+  document.body.append(parent);
+  const failures = [];
+  let checked = 0;
+  const variants = [["light"], ["dark"], ["transparent", 10], ["transparent", 65]];
+  try {
+    for (const [theme, transparency] of variants) {
+      const variant = transparency ? `${theme} ${transparency}` : theme;
+      const scope = document.createElement("div");
+      scope.dataset.theme = theme;
+      if (transparency) scope.style.setProperty("--transparency", String(transparency));
+      parent.append(scope);
+      const value = {};
+      let unresolved = false;
+      for (const token of tokens) {
+        const probe = document.createElement("span");
+        probe.style.color = `var(${token})`;
+        scope.append(probe);
+        const computed = getComputedStyle(probe).color;
+        if (computed === SENTINEL) {
+          failures.push({ variant, fg: token, layers: [], ratio: 0, min: 0, problem: "unresolved" });
+          unresolved = true;
+        } else value[token] = parse(computed);
+      }
+      if (unresolved) continue;
+      // Every backdrop pixel is a convex mix of the stops and luminance rises with each channel, so the channel-wise minimum
+      // of the stops is the darkest backdrop possible.
+      // shortcut: contrast is computed from the tokens with a per-channel worst case of the backdrop, not sampled from pixels; sample screenshots if a surface ever gets an image or a blur.
+      const backdrop = minChannels(["--backdrop-cream", "--backdrop-peach", "--backdrop-apricot", "--backdrop-rose"].map(name => value[name]));
+      const workspace = over(value["--bg"], backdrop);
+      const base = minChannels([workspace, over(value["--glow"], workspace)]);
+      const check = (fg, layers, min) => {
+        const background = layers.reduce((below, layer) => over(value[layer], below), base);
+        const result = ratio(over(value[fg], background), background);
+        checked++;
+        if (result < min) failures.push({ variant, fg, layers, ratio: Math.round(result * 100) / 100, min });
+      };
+      const surfaces = [[], ["--sidebar"], ["--surface"], ["--raised"], ["--hover"], ["--accent-soft"], ["--overlay"]];
+      for (const fg of ["--text", "--muted", "--accent", "--success", "--warning", "--error"]) {
+        for (const layers of surfaces) check(fg, layers, 4.5);
+      }
+      check("--primary-label", ["--primary"], 4.5);
+      check("--primary-label", ["--primary-start"], 4.5);
+      check("--warning", ["--warning-soft"], 4.5);
+      // Rows and fields sit on the detail card, not on the bare workspace.
+      for (const fg of ["--text", "--muted", "--accent"]) {
+        for (const top of ["--accent-soft", "--hover", "--raised"]) check(fg, ["--surface", top], 4.5);
+      }
+      check("--accent", ["--surface", "--accent-soft"], 3);
+      check("--control-line", ["--surface", "--raised"], 3);
+      for (const layers of [[], ["--sidebar"], ["--surface"], ["--raised"], ["--overlay"]]) check("--control-line", layers, 3);
+      for (const layers of [[], ["--sidebar"], ["--surface"], ["--raised"], ["--accent-soft"], ["--overlay"]]) check("--accent", layers, 3);
+      scope.remove();
+    }
+  } finally {
+    parent.remove();
+  }
+  return { failures, checked };
+}
+
+const trustedEscape = async app => {
+  const escape = { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 };
+  await app.command("Input.dispatchKeyEvent", { type: "keyDown", ...escape });
+  await app.command("Input.dispatchKeyEvent", { type: "keyUp", ...escape });
+};
+async function testAppearance(app) {
+  await until("Appearance test needs an idle app", () => app.evaluate("!busy"));
+  const popoverOpen = 'byId("appearance").matches(":popover-open")';
+  const popoverBounds = `(() => {
+    const popover = byId("appearance").getBoundingClientRect();
+    const button = byId("appearance-button").getBoundingClientRect();
+    return { top: popover.top, left: popover.left, right: popover.right, width: popover.width, buttonRight: button.right,
+      viewport: document.documentElement.clientWidth };
+  })()`;
+  await app.evaluate(`window.appearanceTestStored = localStorage.getItem(appearanceStorage)`);
+  try {
+    // 1. Markup: the palette button sits in the draggable bar, the popover outside every drag region, theme.js loads first.
+    assert.deepEqual(await app.evaluate(`(() => {
+      const button = byId("appearance-button");
+      const bounds = button.getBoundingClientRect();
+      const scripts = [...document.head.querySelectorAll("script")];
+      return { inBar: !!button.closest("header.window-bar") && !button.closest(".window-controls"),
+        size: [bounds.width, bounds.height], label: button.getAttribute("aria-label"), title: button.title,
+        target: button.getAttribute("popovertarget"), drag: byId("appearance").parentElement.closest(
+          '[data-tauri-drag-region]:not([data-tauri-drag-region="false"])'),
+        scripts: scripts.map(script => [script.getAttribute("src"), script.defer, script.async]) };
+    })()`), { inBar: true, size: [36, 32], label: "Оформление", title: "Оформление", target: "appearance", drag: null,
+      scripts: [["theme.js", false, false], ["app.js", true, false]] });
+    // 2. Reading: bad or foreign values fall back field by field and a read never writes.
+    const reads = await app.evaluate(`(() => {
+      const read = stored => {
+        if (stored === undefined) localStorage.removeItem(appearanceStorage);
+        else localStorage.setItem(appearanceStorage, stored);
+        const value = readAppearance();
+        return [value.theme, value.transparency, localStorage.getItem(appearanceStorage) === (stored ?? null)];
+      };
+      const cases = [undefined, "{", "null", "[]", "5", '{"theme":"system","transparency":40}', '{"theme":"dark","transparency":12}',
+        '{"theme":"dark","transparency":70}', '{"theme":"dark","transparency":"45"}',
+        '{"theme":"transparent","transparency":65,"extra":1}'].map(read);
+      const getItem = Storage.prototype.getItem;
+      let throwing;
+      try {
+        Storage.prototype.getItem = () => { throw new DOMException("blocked", "SecurityError"); };
+        throwing = readAppearance();
+      } finally {
+        Storage.prototype.getItem = getItem;
+      }
+      return { cases, throwing };
+    })()`);
+    assert.deepEqual(reads, { cases: [["light", 45, true], ["light", 45, true], ["light", 45, true], ["light", 45, true],
+      ["light", 45, true], ["light", 40, true], ["dark", 45, true], ["dark", 45, true], ["dark", 45, true], ["transparent", 65, true]],
+      throwing: { theme: "light", transparency: 45 } });
+    // 3. Writing: only the touched field changes; a failing write still applies the theme.
+    const writes = await app.evaluate(`(() => {
+      localStorage.setItem(appearanceStorage, '{"theme":"system","accent":"x","transparency":40}');
+      saveAppearanceField("transparency", 50);
+      const merged = JSON.parse(localStorage.getItem(appearanceStorage));
+      const setItem = Storage.prototype.setItem;
+      let failed;
+      try {
+        setAppearance({ theme: "light", transparency: 45 });
+        Storage.prototype.setItem = function() { throw new DOMException("full", "QuotaExceededError"); };
+        const radio = document.querySelector('input[name="theme"][value="dark"]');
+        radio.checked = true;
+        radio.dispatchEvent(new Event("change", { bubbles: true }));
+        failed = document.documentElement.dataset.theme;
+      } finally {
+        Storage.prototype.setItem = setItem;
+      }
+      return { merged, failed };
+    })()`);
+    assert.deepEqual(writes, { merged: { theme: "system", accent: "x", transparency: 50 }, failed: "dark" });
+    await app.evaluate('localStorage.removeItem(appearanceStorage); setAppearance({ theme: "light", transparency: 45 })');
+    // 4. Popover: position, focus, Escape, the close button, an outside click and the version panel.
+    await app.command("Emulation.setDeviceMetricsOverride", { width: 1180, height: 800, deviceScaleFactor: 1, mobile: false });
+    await app.evaluate('byId("appearance-button").focus(); byId("appearance-button").click()');
+    await until("The appearance popover did not open", () => app.evaluate(popoverOpen));
+    const placed = await app.evaluate(popoverBounds);
+    assert(placed.top >= 38, `The popover starts over the title bar: ${placed.top}`);
+    assert(Math.abs(placed.right - placed.buttonRight) <= 1, `The popover is not aligned to the palette: ${JSON.stringify(placed)}`);
+    assert.equal(placed.width, 380);
+    await until("Opening the popover did not focus the checked theme", () => app.evaluate(
+      'document.activeElement === document.querySelector(\'#appearance input[name="theme"]:checked\')'));
+    if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
+      const { data } = await app.command("Page.captureScreenshot", { format: "png" });
+      await writeFile(join(work, "appearance-1180.png"), data, "base64");
+    }
+    await trustedEscape(app);
+    await until("Escape did not close the appearance popover", () => app.evaluate(`!${popoverOpen}`));
+    assert.equal(await app.evaluate("document.activeElement.id"), "appearance-button");
+    await app.evaluate('byId("appearance-button").focus(); byId("appearance-button").click()');
+    await until("The appearance popover did not reopen", () => app.evaluate(popoverOpen));
+    await app.evaluate('document.querySelector(".appearance-close").click()');
+    await until("The close button did not close the popover", () => app.evaluate(`!${popoverOpen}`));
+    assert.equal(await app.evaluate("document.activeElement.id"), "appearance-button");
+    await app.evaluate('byId("appearance-button").focus(); byId("appearance-button").click()');
+    await until("The appearance popover did not open again", () => app.evaluate(popoverOpen));
+    const outside = await app.evaluate(`(() => {
+      const heading = [...document.querySelectorAll("#main-content h1")].find(item => item.getClientRects().length).getBoundingClientRect();
+      return { x: heading.left + 4, y: heading.top + heading.height / 2 };
+    })()`);
+    await app.command("Input.dispatchMouseEvent", { type: "mousePressed", button: "left", clickCount: 1, ...outside });
+    await app.command("Input.dispatchMouseEvent", { type: "mouseReleased", button: "left", clickCount: 1, ...outside });
+    await until("An outside click did not close the popover", () => app.evaluate(`!${popoverOpen}`));
+    await app.evaluate('byId("appearance-button").click(); byId("app-version-button").click()');
+    assert.deepEqual(await app.evaluate(`[${popoverOpen}, byId("app-version-panel").matches(":popover-open")]`), [false, true]);
+    await app.evaluate('byId("app-version-button").click(); byId("appearance-button").click()');
+    assert.deepEqual(await app.evaluate(`[${popoverOpen}, byId("app-version-panel").matches(":popover-open")]`), [true, false]);
+    await app.evaluate('byId("appearance").hidePopover()');
+    for (const [width, height] of [[390, 720], [520, 384]]) {
+      await app.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+      await app.evaluate('byId("appearance").showPopover()');
+      const narrow = await app.evaluate(popoverBounds);
+      assert(narrow.left >= 8 && narrow.right <= narrow.viewport - 8, `The popover leaves the ${width} px window: ${JSON.stringify(narrow)}`);
+      await app.evaluate('byId("appearance").hidePopover()');
+    }
+    await app.command("Emulation.clearDeviceMetricsOverride", {});
+    // 5. A theme switch keeps selection, scroll and the DOM: no mutation, no animation.
+    const kept = await app.evaluate(`(async () => {
+      const saved = { windowsCandidates, lastUpdateCheck, windowsSearchPartial };
+      try {
+        selectTab(byId("updates-tab"), true);
+        windowsCandidates = Array.from({ length: 30 }, (_, index) => ({ key: "appearance-" + index, title: "Appearance driver " + index,
+          provider: "Provider", date: "2025-01-01T00:00:00Z", matches: [] }));
+        lastUpdateCheck = new Date();
+        windowsSearchPartial = false;
+        updateActions();
+        displayUpdateResults();
+        const list = byId("update-list");
+        const scrolls = list.scrollHeight > list.clientHeight;
+        const row = list.children[20];
+        row.click();
+        list.scrollTop = 400;
+        const selected = list.querySelector('[aria-selected="true"]');
+        const top = list.scrollTop;
+        const observer = new MutationObserver(() => {});
+        for (const target of [byId("main-content"), document.querySelector("nav.sidebar")]) {
+          observer.observe(target, { childList: true, subtree: true, attributes: true, characterData: true });
+        }
+        const themes = [];
+        for (const theme of ["dark", "transparent", "light"]) {
+          const radio = document.querySelector('input[name="theme"][value="' + theme + '"]');
+          radio.checked = true;
+          radio.dispatchEvent(new Event("change", { bubbles: true }));
+          themes.push(document.documentElement.dataset.theme);
+        }
+        const records = observer.takeRecords().length;
+        observer.disconnect();
+        return { scrolls, top, themes, records, sameNode: list.querySelector('[aria-selected="true"]') === selected,
+          sameScroll: list.scrollTop === top, filter: byId("update-filter").value, animations: document.getAnimations().length };
+      } finally {
+        ({ windowsCandidates, lastUpdateCheck, windowsSearchPartial } = saved);
+        displayUpdateResults();
+        selectTab(byId("devices-tab"), true);
+      }
+    })()`, true);
+    assert.equal(kept.scrolls, true, "The 30-row fixture does not scroll");
+    assert(kept.top >= 400, `The fixture scrolled only to ${kept.top}`);
+    assert.deepEqual({ ...kept, top: 0 }, { scrolls: true, top: 0, themes: ["dark", "transparent", "light"], records: 0, sameNode: true,
+      sameScroll: true, filter: "", animations: 0 });
+    // 6. The slider exists for «Прозрачная» only, applies live through the CSSOM and saves on commit.
+    const slider = await app.evaluate(`(() => {
+      const field = byId("transparency-field");
+      const choose = theme => {
+        const radio = document.querySelector('input[name="theme"][value="' + theme + '"]');
+        radio.checked = true;
+        radio.dispatchEvent(new Event("change", { bubbles: true }));
+      };
+      const out = { hiddenLight: field.hidden };
+      choose("transparent");
+      out.shown = !field.hidden;
+      const range = byId("transparency");
+      range.value = "20";
+      range.dispatchEvent(new Event("input", { bubbles: true }));
+      out.live = [getComputedStyle(document.documentElement).getPropertyValue("--transparency").trim(),
+        getComputedStyle(document.body).backgroundColor.match(/[\\d.]+/g).slice(3).join(""), byId("transparency-value").textContent,
+        range.getAttribute("aria-valuetext")];
+      out.beforeCommit = JSON.parse(localStorage.getItem(appearanceStorage)).transparency ?? null;
+      range.dispatchEvent(new Event("change", { bubbles: true }));
+      out.saved = JSON.parse(localStorage.getItem(appearanceStorage));
+      choose("dark");
+      out.hiddenDark = field.hidden;
+      out.keptDark = JSON.parse(localStorage.getItem(appearanceStorage)).transparency;
+      choose("transparent");
+      out.back = range.value;
+      setAppearance(readAppearance());
+      out.restored = [document.querySelector('input[name="theme"]:checked').value, range.value, byId("transparency-value").textContent];
+      return out;
+    })()`);
+    assert.deepEqual(slider, { hiddenLight: true, shown: true, live: ["20", "0.8", "20 %", "20 %"], beforeCommit: null,
+      saved: { theme: "transparent", transparency: 20 }, hiddenDark: true, keptDark: 20, back: "20",
+      restored: ["transparent", "20", "20 %"] });
+    // 7. Contrast of every token pair in every theme, both transparency limits included.
+    const contrast = await app.evaluate(`(${contrastReport})()`);
+    assert.deepEqual(contrast.failures, []);
+    assert(contrast.checked >= 260, `The contrast check ran only ${contrast.checked} pairs`);
+  } finally {
+    await app.command("Emulation.clearDeviceMetricsOverride", {});
+    await app.evaluate(`(() => {
+      const stored = window.appearanceTestStored;
+      if (stored === null) localStorage.removeItem(appearanceStorage);
+      else localStorage.setItem(appearanceStorage, stored);
+      if (byId("appearance").matches(":popover-open")) byId("appearance").hidePopover();
+      setAppearance(readAppearance());
+    })()`);
+  }
+}
 async function testWebview() {
   const writer = launch();
   const first = await attach();
@@ -1675,24 +1985,32 @@ async function testWebview() {
     return { fallback, canRetry };
   })()`);
   assert.deepEqual(catalog, { fallback: "Открыть в каталоге Microsoft", canRetry: true });
+  const appearanceVariants = [["light", { theme: "light", transparency: 45 }], ["dark", { theme: "dark", transparency: 45 }],
+    ["transparent10", { theme: "transparent", transparency: 10 }], ["transparent65", { theme: "transparent", transparency: 65 }]];
   for (const [width, height] of [[1180, 756], [780, 576]]) {
     await first.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
-    assert.equal(await first.evaluate(`
-      document.documentElement.scrollWidth <= innerWidth &&
-      [...document.querySelectorAll(".page-header button, .nav-item, #update-actions .primary")].every(button => {
-        const bounds = button.getBoundingClientRect();
-        return bounds.right <= innerWidth && bounds.bottom <= innerHeight;
-      })
-    `), true, `Header overflow at ${width}px`);
-    if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
-      const { data } = await first.command("Page.captureScreenshot", { format: "png" });
-      await writeFile(join(work, `updates-${width}.png`), data, "base64");
-      await first.evaluate('selectTab(byId("devices-tab"), true)');
-      const devices = await first.command("Page.captureScreenshot", { format: "png" });
-      await writeFile(join(work, `devices-${width}.png`), devices.data, "base64");
-      await first.evaluate('selectTab(byId("updates-tab"), true)');
+    for (const [variant, appearanceChoice] of appearanceVariants) {
+      await first.evaluate(`setAppearance(${JSON.stringify(appearanceChoice)})`);
+      assert.equal(await first.evaluate(`
+        document.documentElement.scrollWidth <= innerWidth &&
+        [...document.querySelectorAll(".page-header button, .nav-item, #update-actions .primary")].every(button => {
+          const bounds = button.getBoundingClientRect();
+          return bounds.right <= innerWidth && bounds.bottom <= innerHeight;
+        })
+      `), true, `Header overflow at ${width}px in ${variant}`);
+      if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") {
+        const { data } = await first.command("Page.captureScreenshot", { format: "png" });
+        await writeFile(join(work, `updates-${variant}-${width}.png`), data, "base64");
+        if (variant === "light") {
+          await first.evaluate('selectTab(byId("devices-tab"), true)');
+          const devices = await first.command("Page.captureScreenshot", { format: "png" });
+          await writeFile(join(work, `devices-${width}.png`), devices.data, "base64");
+          await first.evaluate('selectTab(byId("updates-tab"), true)');
+        }
+      }
     }
   }
+  await first.evaluate('setAppearance({ theme: "light", transparency: 45 })');
   await first.command("Emulation.setDeviceMetricsOverride", { width: 520, height: 384, deviceScaleFactor: 1, mobile: false });
   await first.command("Emulation.setEmulatedMedia", { features: [{ name: "forced-colors", value: "active" }] });
   const narrow = await first.evaluate(`(() => {
@@ -1706,6 +2024,21 @@ async function testWebview() {
     };
   })()`);
   assert.deepEqual(narrow, { reflow: true, contrast: true, hasAction: true });
+  const forcedPopover = await first.evaluate(`(() => {
+    const popover = byId("appearance");
+    popover.showPopover();
+    try {
+      const bounds = popover.getBoundingClientRect();
+      const thumb = popover.querySelector(".theme-option:has(:checked) .theme-thumb");
+      const style = getComputedStyle(thumb);
+      return { fits: bounds.left >= 8 && bounds.right <= document.documentElement.clientWidth - 8,
+        thumbOutline: style.outlineStyle, thumbBorder: parseFloat(style.borderTopWidth) >= 2,
+        popoverBorder: parseFloat(getComputedStyle(popover).borderTopWidth) >= 1 };
+    } finally {
+      popover.hidePopover();
+    }
+  })()`);
+  assert.deepEqual(forcedPopover, { fits: true, thumbOutline: "solid", thumbBorder: true, popoverBorder: true });
   await first.command("Emulation.setEmulatedMedia", { features: [] });
   await first.command("Emulation.clearDeviceMetricsOverride", {});
   if (process.env.DRIVERUPDATER_UI_SCREENSHOTS === "1") console.log(work);
@@ -1877,6 +2210,7 @@ async function testWebview() {
   await testCatalogSearch(first);
   await testBackupAll(first);
   await testShell(first);
+  await testAppearance(first);
   await testBackupLibraryDelete(first);
   await testQueueIntakeAndPackageSelection(first);
   await first.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: false });
@@ -2460,12 +2794,24 @@ async function testWebview() {
   assert.deepEqual(await first.evaluate("window.unavailableRecoveryActions"), []);
   await first.evaluate("window.finishRecoveryTest()");
   const resultBeforeReload = await first.evaluate('byId("driver-result").textContent');
+  await first.evaluate(`(() => {
+    const radio = document.querySelector('input[name="theme"][value="dark"]');
+    radio.checked = true;
+    radio.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
   await first.command("Page.reload", {});
   await until("Reload did not restore the driver result",
     () => first.evaluate(`performance.getEntriesByType("navigation")[0]?.type === "reload" &&
       typeof inventory !== "undefined" && !!inventory && !busy && !byId("driver-result").hidden`));
   assert.equal(await first.evaluate('byId("driver-result").textContent'), resultBeforeReload);
   assert.equal(await first.evaluate("!packageReport && !planControls && !preparedQueueItem"), true);
+  assert.deepEqual(await first.evaluate(`[document.documentElement.dataset.theme, document.querySelector('input[name="theme"]:checked').value,
+    byId("transparency-field").hidden]`), ["dark", "dark", true], "The saved theme did not survive a reload");
+  await first.evaluate(`(() => {
+    const radio = document.querySelector('input[name="theme"][value="light"]');
+    radio.checked = true;
+    radio.dispatchEvent(new Event("change", { bubbles: true }));
+  })()`);
   launch();
   const second = await attach(first.id);
   assert.equal(await second.evaluate("queueWritable"), false);
