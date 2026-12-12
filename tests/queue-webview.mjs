@@ -2553,7 +2553,7 @@ async function testSections(app) {
 // The states the spec lists for sign-off, built from fixtures and looked at in light and dark at both sizes. Each key element has to be rendered
 // and inside (in its details view below 900 px); the pictures are written only on request. Nothing here sends a command or changes a driver:
 // the state is set in the page and put back. Runs inside the screenshot fixtures of testWebview.
-async function stateShots(app, name, { key, results }) {
+async function stateShots(app, name, { key, results, list }) {
   const saved = await app.evaluate("readAppearance()");
   try {
     for (const [width, height] of [[1180, 756], [780, 560]]) {
@@ -2561,6 +2561,8 @@ async function stateShots(app, name, { key, results }) {
       for (const [variant, choice] of [["light", { theme: "light", transparency: 45 }], ["dark", { theme: "dark", transparency: 45 }]]) {
         await app.evaluate(`setAppearance(${JSON.stringify(choice)})`);
         if (results && width <= 900) await app.evaluate(`${results}.showDetails()`);
+        // A list state must not depend on the side an earlier step left open below 900 px.
+        if (list && width <= 900) await app.evaluate(`${list}.showList(false)`);
         assert.deepEqual(await app.evaluate(`(() => {
           ${visibleInsideSource}
           const node = document.querySelector(${JSON.stringify(key)});
@@ -2595,7 +2597,7 @@ async function testStateShots(app) {
     displayUpdateResults();
     updateActions();
   })()`);
-  await stateShots(app, "stale", { key: "#update-list .badge" });
+  await stateShots(app, "stale", { key: "#update-list .badge", list: "updateResults" });
   await app.evaluate(`(() => {
     const target = key => ({ instanceId: "AMB-" + key, kind: "HardwareId", deviceName: "Ambiguous adapter", hardwareIdentifier: "PCI_AMB" + key });
     windowsCandidates = [{ key: "amb", title: "Realtek - Net - 10.1.1.44", version: "10.1.1.44", provider: "Realtek", driverClass: "Net",
