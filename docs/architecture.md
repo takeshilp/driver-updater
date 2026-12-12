@@ -47,7 +47,19 @@
   (0.8.1+ also check the signed manifest the installer writes). 0.1.0 (.NET) needs `DriverUpdater.App.*` and rejects such a release before
   activation (before `versions/<v>` and `active-version.txt`) with an update error. `root()` still accepts a 0.1.0 root.
 
-UI: `ui/index.html`, `ui/styles.css`, `ui/app.js` (one file, ~3100 lines; Russian strings inline). Tests: `tests/queue-webview.mjs`, sandbox scripts.
+UI: `ui/index.html`, `ui/styles.css`, `ui/app.js` (one file, ~3700 lines; Russian strings inline). Tests: `tests/queue-webview.mjs`, sandbox scripts.
+
+UI shell (redesign slice 1, `docs/design/redesign.md`): a body grid of title bar (workspace column only: window controls) + full-height
+`nav.sidebar` + `main.app`. The sidebar holds the brand (a drag region), the five sections as a vertical `role=tablist` of `.nav-item[role=tab]`
+(ids `devices-tab` ... `backups-tab`, `.nav-count` badge on the queue tab; `selectTab` and the tab keys, ArrowUp/Down too, are unchanged), the
+«Управление» group (`#scan`, `#export-report`, `#manage-catalog`, which only selects the devices tab and clicks `#open-catalog`), the
+computer/system profile and `#app-version-button` with a native popover `#app-version-panel` (`#app-version`, `#check-app-update`; the
+app-update status stays in the workspace footer). Below 1000 px the sidebar is a 64 px icon rail (labels stay for screen readers). Every
+`section.page` starts with a static `header.page-header` (h1 = the tab label, `.count`, `.page-meta` line, `.actions`) followed by a `.toolbar`;
+no control moves between panels at run time, so card-local lookups still work. Updates has provider and sort selects (display only, in
+`displayUpdateResults`) and `#updates-meta` (source and `lastUpdateCheck` or the cache time; cleared with the results in `resetChecks`).
+Escape leaves the recovery history view only when no dialog or popover is open, nothing is `busy` and the target is not a field. Styles keep
+the old dark palette; the themes come in slice 2.
 
 ## Binding chain
 Every destructive call is bound to what the user saw: an inspection id (random, per inspection) and `Arc` identity of the package report, the

@@ -7,11 +7,14 @@ const invoke = (command, args) => {
 
 const ru = new Intl.Collator("ru", { sensitivity: "base", numeric: true });
 const timeFormat = new Intl.DateTimeFormat("ru", { dateStyle: "short", timeStyle: "short" });
+const clockFormat = new Intl.DateTimeFormat("ru", { hour: "2-digit", minute: "2-digit" });
 const numberFormat = new Intl.NumberFormat("ru");
 const packageSizeFormat = new Intl.NumberFormat("ru", { maximumFractionDigits: 1 });
 const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
 const deviceFilter = byId("filter");
 const updateFilter = byId("update-filter");
+const updateProvider = byId("update-provider");
+const updateSort = byId("update-sort");
 const backupFilter = byId("backup-filter");
 const deviceState = byId("device-state");
 const resetDeviceFilters = byId("reset-device-filters");
@@ -34,6 +37,8 @@ let busy = false;
 let windowsCandidates = null;
 // Last saved Windows Update result: display only, never used for the queue, packages or update rules.
 let cachedUpdates = null;
+// When the Windows Update list on screen was fetched; null while it is cleared (a rescan, or nothing searched yet).
+let lastUpdateCheck = null;
 const cachedCandidates = new WeakSet();
 // Microsoft Update Catalog results by device instance id: successful searches only, cleared on every rescan.
 const catalogResults = new Map();
@@ -459,7 +464,9 @@ function resultList(prefix, describe, show, cacheRows = false) {
       empty.textContent = message;
       choose(Math.max(0, Math.min(selection, items.length - 1)), hadFocus);
       if (hadFocus && !items.length) {
-        const filter = list.parentElement.querySelector('input[type="search"]:enabled');
+        // A card-local lookup is not enough: the search field now sits in the toolbar of the same panel, and a hidden section can hold an enabled one.
+        const filter = [...list.closest('[role="tabpanel"]').querySelectorAll('input[type="search"]:enabled')]
+          .find(input => !input.closest("[hidden]"));
         if (filter) filter.focus();
         else {
           empty.tabIndex = -1;
@@ -1023,6 +1030,15 @@ function backupDate(value) {
   return Number.isNaN(date.getTime()) ? null : timeFormat.format(date);
 }
 
+// "сегодня в 14:32", "вчера в 09:05", else the short date and time. Calendar days are compared in local time.
+// shortcut: "сегодня"/"вчера" are computed when the line is rendered and go stale across midnight until the next render; re-render on a timer if anyone notices.
+function checkTime(date, now = new Date()) {
+  const day = value => new Date(value.getFullYear(), value.getMonth(), value.getDate());
+  const days = Math.round((day(now) - day(date)) / 864e5);
+  return days === 0 ? "сегодня в " + clockFormat.format(date)
+    : days === 1 ? "вчера в " + clockFormat.format(date) : timeFormat.format(date);
+}
+
 function setBackupStatus(node, text, tone = "") {
   node.textContent = text;
   node.dataset.tone = tone;
@@ -1147,11 +1163,28 @@ function displayUpdateResults(preferredKey) {
     eligible = items.filter(candidate => !updateRules.has(candidate.key)
       && (!updateDevice || matchesDevice(candidate, updateDevice.instanceId)));
   }
+  const providers = [...new Set(eligible.map(candidate => candidate.provider).filter(Boolean))].sort(ru.compare);
+  if (providers.join("\n") !== [...updateProvider.options].slice(1).map(option => option.value).join("\n")) {
+    const selectedProvider = updateProvider.value;
+    updateProvider.replaceChildren(updateProvider.options[0], ...providers.map(provider => {
+      const option = element("option", "", provider);
+      option.value = provider;
+      return option;
+    }));
+    updateProvider.value = providers.includes(selectedProvider) ? selectedProvider : "";
+  }
+  const byProvider = updateProvider.value ? eligible.filter(candidate => candidate.provider === updateProvider.value) : eligible;
   const query = updateFilter.value.trim().toLocaleLowerCase("ru");
   const matchesQuery = value => value?.toLocaleLowerCase("ru").includes(query);
-  const visible = query ? eligible.filter(candidate =>
+  const matching = query ? byProvider.filter(candidate =>
     [updateLabel(candidate).title, candidate.title, candidate.provider, candidate.driverClass].some(matchesQuery)
-    || candidate.matches?.some(match => [match.deviceName, match.hardwareIdentifier, match.instanceId].some(matchesQuery))) : eligible;
+    || candidate.matches?.some(match => [match.deviceName, match.hardwareIdentifier, match.instanceId].some(matchesQuery))) : byProvider;
+  // shortcut: no package-size sort yet; WUA's MaxDownloadSize arrives with the updates workspace (slice 3).
+  const byName = (a, b) => ru.compare(updateLabel(a).title, updateLabel(b).title);
+  const driverDate = candidate => Date.parse(candidate.date) || -Infinity;
+  const visible = updateSort.value === "name" ? [...matching].sort(byName)
+    : updateSort.value === "date" ? [...matching].sort((a, b) => driverDate(b) - driverDate(a) || byName(a, b))
+    : matching;
   byId("update-count").textContent = showHiddenUpdates || shown
     ? numberFormat.format(visible.length) + (visible.length < eligible.length ? " из " + numberFormat.format(eligible.length) : "")
     : "";
@@ -1169,8 +1202,22 @@ function displayUpdateResults(preferredKey) {
   byId("update-device-context").hidden = !updateDevice;
   byId("update-device-name").textContent = deviceName(updateDevice?.name);
   updateDeviceAction();
+  byId("updates-meta").textContent = updatesMeta();
   updateResults.set(visible, message, preferredKey ? visible.findIndex(candidate => candidate.key === preferredKey) : undefined);
   if (batchNeedsFocus) focusQueueBatchReturn();
+}
+
+// The time describes only the list on screen: it goes with the list on every rescan (resetChecks).
+function updatesMeta() {
+  if (windowsCandidates && lastUpdateCheck) {
+    return parts(" · ", "Windows Update", "Последняя проверка " + checkTime(lastUpdateCheck),
+      windowsSearchPartial ? "частичный список" : "");
+  }
+  const cachedAt = !windowsCandidates && cachedUpdates ? new Date(cachedUpdates.checkedAt) : null;
+  if (cachedAt && !Number.isNaN(cachedAt.getTime())) {
+    return "Windows Update · Последняя проверка " + checkTime(cachedAt) + " · сохранённый список";
+  }
+  return "Windows Update · Проверка ещё не выполнялась";
 }
 
 function matchesDevice(candidate, instanceId) {
@@ -2035,7 +2082,7 @@ function renderQueue() {
   const installed = driverQueue.filter(item => item.state === "installed").length;
   byId("queue-count").textContent = driverQueue.length
     ? `Установлено ${numberFormat.format(installed)} из ${numberFormat.format(driverQueue.length)}` : "";
-  byId("queue-tab").textContent = driverQueue.length ? "Очередь · " + driverQueue.length : "Очередь";
+  byId("queue-tab").querySelector(".nav-count").textContent = driverQueue.length ? numberFormat.format(driverQueue.length) : "";
   for (const [position, item] of driverQueue.entries()) {
     const row = element("li", "");
     const header = element("div", "queue-row-heading");
@@ -2801,7 +2848,8 @@ function updateActions() {
   updateQueueBatchControls();
   updateQueueActions();
   updateFilter.disabled = busy || (!windowsCandidates && !cachedUpdates && !showHiddenUpdates);
-  for (const id of ["export-report", "open-catalog", "show-hidden-updates", "open-package", "download-package", "retry-package"]) {
+  updateProvider.disabled = updateSort.disabled = updateFilter.disabled;
+  for (const id of ["export-report", "manage-catalog", "open-catalog", "show-hidden-updates", "open-package", "download-package", "retry-package"]) {
     byId(id).disabled = busy || !inventory;
   }
   packageAddress.readOnly = busy;
@@ -2868,6 +2916,7 @@ function resetChecks() {
   clearPackagePreview();
   queuePlans.clear();
   windowsCandidates = null;
+  lastUpdateCheck = null;
   queueCandidateSource = null;
   queueCandidatesByKey.clear();
   windowsSearchPartial = false;
@@ -2895,7 +2944,7 @@ async function refreshInventory(message = "Сканирование заверш
   const time = byId("scan-time");
   if (!Number.isNaN(date.getTime())) {
     time.dateTime = date.toISOString();
-    time.textContent = "Сканирование " + timeFormat.format(date);
+    time.textContent = "Сканирование " + checkTime(date);
   }
   deviceListDirty = true;
   if (!byId("devices").hidden && !recoveryReturn) filterDevices();
@@ -3048,6 +3097,7 @@ function searchUpdates(fromQueue = false) {
       setSearchCancel(true, false);
     }
     windowsCandidates = result.candidates ?? [];
+    lastUpdateCheck = new Date();
     cachedUpdates = null;
     windowsSearchPartial = result.isPartial;
     const summary = searchSummary(result);
@@ -3417,8 +3467,10 @@ function bindWindowControls() {
 for (const [index, tab] of tabs.entries()) {
   tab.addEventListener("click", () => selectTab(tab));
   tab.addEventListener("keydown", event => {
-    const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length,
-      ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+    const previous = (index + tabs.length - 1) % tabs.length;
+    const following = (index + 1) % tabs.length;
+    const next = { ArrowLeft: previous, ArrowUp: previous, ArrowRight: following, ArrowDown: following,
+      Home: 0, End: tabs.length - 1 }[event.key];
     if (next == null) return;
     event.preventDefault();
     selectTab(tabs[next], true);
@@ -3431,6 +3483,18 @@ byId("export-report").addEventListener("click", saveReport);
 byId("open-catalog").addEventListener("click", () => {
   const device = selectedDeviceId && devicesById.get(selectedDeviceId.toUpperCase());
   if (device) searchCatalog(device);
+});
+// One path with the device button: «Каталог Microsoft» only moves to the devices tab and clicks #open-catalog, which already requires a selected device with a hardware id.
+byId("manage-catalog").addEventListener("click", () => {
+  if (!deviceHistoryView.hidden) restoreRecoveryLocation(false);
+  selectTab(byId("devices-tab"));
+  const catalog = byId("open-catalog");
+  if (!catalog.hidden) {
+    catalog.click();
+    return;
+  }
+  deviceFilter.focus();
+  setStatus("inventory-status", "Выберите устройство с ИД оборудования и снова нажмите «Каталог Microsoft». Для другого ПК откройте «Пакеты» → «Поиск по профилю устройства».", "warning");
 });
 byId("open-device-updates").addEventListener("click", openDeviceUpdates);
 byId("clear-update-device").addEventListener("click", () => {
@@ -3477,6 +3541,8 @@ byId("driver-result-recovery").addEventListener("click", event => {
 });
 byId("return-from-recovery").addEventListener("click", () => restoreRecoveryLocation(true));
 updateFilter.addEventListener("input", () => displayUpdateResults());
+updateProvider.addEventListener("change", () => displayUpdateResults());
+updateSort.addEventListener("change", () => displayUpdateResults());
 byId("start-queue-batch").addEventListener("click", () => {
   if (busy || !queueWritable || queueBatch || showHiddenUpdates || !windowsCandidates) return;
   queueBatch = { results: windowsCandidates, devices: devicesById, pairs: new Map(), choices: new WeakMap() };
@@ -3572,6 +3638,13 @@ document.addEventListener("keydown", event => {
   } else if (event.ctrlKey && event.shiftKey && !event.altKey && (key === "s" || event.code === "KeyS")) {
     event.preventDefault();
     saveReport();
+  } else if (key === "escape" && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey && !busy &&
+    !document.querySelector("dialog[open], :popover-open") && !event.target.closest?.("input, select, textarea") &&
+    !byId("return-from-recovery").hidden) {
+    // The only Escape layer of the shell: dialogs, popovers and search fields handle Escape themselves, and during a
+    // long operation Escape reads as "cancel", so it must not silently leave the page.
+    event.preventDefault();
+    restoreRecoveryLocation(true);
   }
 });
 

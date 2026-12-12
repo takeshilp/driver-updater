@@ -10,42 +10,43 @@
 <body>
   <a class="skip-link" href="#main-content">К содержимому</a>
   <header class="window-bar" data-tauri-drag-region="deep">
-    <div class="window-brand">
-      <span class="brand-icon" aria-hidden="true">&#xE950;</span>
-      <span>Драйверы Windows</span>
-    </div>
     <div class="window-controls" role="group" aria-label="Управление окном">
       <button type="button" id="window-minimize" aria-label="Свернуть" title="Свернуть"><span aria-hidden="true">&#xE921;</span></button>
       <button type="button" id="window-maximize" aria-label="Развернуть" title="Развернуть"><span id="maximize-icon" aria-hidden="true">&#xE922;</span></button>
       <button type="button" id="window-close" aria-label="Закрыть" title="Закрыть"><span aria-hidden="true">&#xE8BB;</span></button>
     </div>
   </header>
-  <main id="main-content" class="app" tabindex="-1">
-    <section class="overview card" aria-labelledby="page-title">
-      <header class="header">
-        <h1 id="page-title">Драйверы Windows</h1>
-        <div class="actions">
-          <button id="search-updates" class="button primary" type="button">Проверить обновления</button>
-          <button id="scan" class="button secondary" type="button" aria-keyshortcuts="F5" title="Обновить список устройств (F5)">Обновить устройства</button>
-          <button id="export-report" class="button secondary" type="button" disabled aria-keyshortcuts="Control+Shift+S" title="Сохранить отчёт в JSON (Ctrl+Shift+S)">Экспорт отчёта</button>
-        </div>
-      </header>
-
-      <div class="computer" role="group" aria-label="Компьютер и система">
-        <span class="tile" aria-hidden="true">&#xE7F4;</span>
-        <div><span class="label">Компьютер</span><strong id="computer">Определение модели…</strong></div>
-        <div><span class="label">Система</span><strong id="system">Определение версии…</strong></div>
-      </div>
-    </section>
-
-    <div class="tabs" role="tablist" aria-label="Разделы">
-      <button type="button" id="devices-tab" role="tab" aria-controls="devices" aria-selected="true">Устройства</button>
-      <button type="button" id="updates-tab" role="tab" aria-controls="updates" aria-selected="false" tabindex="-1">Обновления</button>
-      <button type="button" id="packages-tab" role="tab" aria-controls="packages" aria-selected="false" tabindex="-1">Пакеты</button>
-      <button type="button" id="queue-tab" role="tab" aria-controls="queue" aria-selected="false" tabindex="-1">Очередь</button>
-      <button type="button" id="backups-tab" role="tab" aria-controls="backups" aria-selected="false" tabindex="-1">Восстановление</button>
+  <nav class="sidebar" aria-label="Навигация">
+    <div class="sidebar-brand" data-tauri-drag-region="deep">
+      <span class="brand-icon" aria-hidden="true">&#xE950;</span>
+      <span class="nav-label">Драйверы Windows</span>
     </div>
-
+    <div class="nav-list" role="tablist" aria-orientation="vertical" aria-label="Разделы">
+      <button type="button" id="devices-tab" class="nav-item" role="tab" aria-controls="devices" aria-selected="true" title="Устройства"><span class="nav-icon" aria-hidden="true">&#xE7F4;</span><span class="nav-label">Устройства</span></button>
+      <button type="button" id="updates-tab" class="nav-item" role="tab" aria-controls="updates" aria-selected="false" tabindex="-1" title="Обновления"><span class="nav-icon" aria-hidden="true">&#xE896;</span><span class="nav-label">Обновления</span></button>
+      <button type="button" id="packages-tab" class="nav-item" role="tab" aria-controls="packages" aria-selected="false" tabindex="-1" title="Пакеты"><span class="nav-icon" aria-hidden="true">&#xE7B8;</span><span class="nav-label">Пакеты</span></button>
+      <button type="button" id="queue-tab" class="nav-item" role="tab" aria-controls="queue" aria-selected="false" tabindex="-1" title="Очередь"><span class="nav-icon" aria-hidden="true">&#xE8FD;</span><span class="nav-label">Очередь</span><span class="nav-count"></span></button>
+      <button type="button" id="backups-tab" class="nav-item" role="tab" aria-controls="backups" aria-selected="false" tabindex="-1" title="Восстановление"><span class="nav-icon" aria-hidden="true">&#xE777;</span><span class="nav-label">Восстановление</span></button>
+    </div>
+    <section class="nav-group" aria-labelledby="manage-title">
+      <h2 id="manage-title" class="nav-group-title">Управление</h2>
+      <button type="button" id="scan" class="nav-item" aria-keyshortcuts="F5" title="Обновить список устройств (F5)"><span class="nav-icon" aria-hidden="true">&#xE72C;</span><span class="nav-label">Обновить устройства</span></button>
+      <button type="button" id="export-report" class="nav-item" disabled aria-keyshortcuts="Control+Shift+S" title="Сохранить отчёт в JSON (Ctrl+Shift+S)"><span class="nav-icon" aria-hidden="true">&#xE74E;</span><span class="nav-label">Сохранить отчёт</span></button>
+      <button type="button" id="manage-catalog" class="nav-item" disabled title="Найти драйвер выбранного устройства в каталоге Microsoft. ИД оборудования отправляется на сайт Microsoft."><span class="nav-icon" aria-hidden="true">&#xE721;</span><span class="nav-label">Каталог Microsoft</span></button>
+    </section>
+    <div class="sidebar-footer">
+      <div class="profile" role="group" aria-label="Компьютер и система">
+        <span class="nav-icon" aria-hidden="true">&#xE7F8;</span>
+        <span class="nav-label"><strong id="computer">Определение модели…</strong><span id="system" class="label">Определение версии…</span></span>
+      </div>
+      <button type="button" id="app-version-button" class="nav-item" popovertarget="app-version-panel" title="Версия приложения"><span class="nav-icon" aria-hidden="true">&#xE946;</span><span class="nav-label">Версия приложения</span></button>
+      <div id="app-version-panel" class="app-version" popover>
+        <span id="app-version" hidden></span>
+        <button id="check-app-update" class="button app-update-button" type="button" hidden>Проверить версию приложения</button>
+      </div>
+    </div>
+  </nav>
+  <main id="main-content" class="app" tabindex="-1">
     <section id="driver-result" class="driver-result card tools" aria-labelledby="driver-result-message" hidden>
       <div role="status" class="driver-result-summary">
         <h2 id="driver-result-message" class="status" tabindex="-1"></h2>
@@ -55,49 +56,78 @@
     </section>
 
     <section id="devices" class="page" role="tabpanel" aria-labelledby="devices-tab">
+      <header class="page-header">
+        <div class="page-title">
+          <h1>Устройства</h1><span id="device-count" class="count"></span>
+          <p class="page-meta label"><time id="scan-time"></time></p>
+        </div>
+      </header>
       <button id="return-from-recovery" class="button secondary" type="button" hidden>Назад</button>
       <section id="device-history-view" class="card detail-card" aria-labelledby="missing-device-title" hidden>
         <div id="missing-device-details" class="details"></div>
       </section>
-      <div id="device-inventory" class="split">
-        <section class="card list-card" aria-labelledby="devices-title">
-          <div class="card-header"><h2 id="devices-title">Устройства</h2><span id="device-count" class="label"></span></div>
+      <div id="device-inventory" class="page-body">
+        <div class="toolbar">
           <label class="search">
             <span class="icon" aria-hidden="true">&#xE721;</span>
             <input type="search" id="filter" aria-label="Поиск устройств" aria-keyshortcuts="Control+F" placeholder="Имя, класс, версия или идентификатор" autocomplete="off" spellcheck="false">
           </label>
-          <div class="device-filters">
-            <label for="device-state" class="sr-only">Состояние устройств</label>
-            <select id="device-state" class="plan-device">
-              <option value="all">Все устройства</option>
-              <option value="connected">Подключённые</option>
-              <option value="problems">С проблемами</option>
-              <option value="disconnected">Не подключены</option>
-            </select>
-            <button type="button" class="button secondary" id="reset-device-filters" hidden>Сбросить фильтры</button>
-          </div>
-          <div id="device-list" role="listbox" aria-labelledby="devices-title" class="result-list" hidden></div>
-          <p id="device-empty" class="empty">Ожидание сканирования…</p>
-        </section>
-        <section class="card detail-card" aria-labelledby="device-details-title">
-          <h2 id="device-details-title">Сведения об устройстве</h2>
-          <div id="device-tools" class="tools" hidden>
-            <button id="open-device-updates" class="button catalog-button" type="button" hidden>Обновления для устройства</button>
-            <button id="open-catalog" class="button catalog-button" type="button" hidden>Найти в каталоге Microsoft</button>
-          </div>
-          <div id="device-details" class="details" tabindex="0"></div>
-        </section>
+          <label for="device-state" class="sr-only">Состояние устройств</label>
+          <select id="device-state" class="plan-device">
+            <option value="all">Все устройства</option>
+            <option value="connected">Подключённые</option>
+            <option value="problems">С проблемами</option>
+            <option value="disconnected">Не подключены</option>
+          </select>
+          <button type="button" class="button secondary" id="reset-device-filters" hidden>Сбросить фильтры</button>
+        </div>
+        <div class="split">
+          <section class="card list-card" aria-labelledby="devices-title">
+            <h2 id="devices-title" class="sr-only">Устройства</h2>
+            <div id="device-list" role="listbox" aria-labelledby="devices-title" class="result-list" hidden></div>
+            <p id="device-empty" class="empty">Ожидание сканирования…</p>
+          </section>
+          <section class="card detail-card" aria-labelledby="device-details-title">
+            <h2 id="device-details-title">Сведения об устройстве</h2>
+            <div id="device-tools" class="tools" hidden>
+              <button id="open-device-updates" class="button catalog-button" type="button" hidden>Обновления для устройства</button>
+              <button id="open-catalog" class="button catalog-button" type="button" hidden>Найти в каталоге Microsoft</button>
+            </div>
+            <div id="device-details" class="details" tabindex="0"></div>
+          </section>
+        </div>
       </div>
     </section>
 
     <section id="updates" role="tabpanel" aria-labelledby="updates-tab" class="page" hidden>
-      <div class="tools">
-        <button id="cancel-search" class="button" type="button" hidden>Отменить поиск</button>
+      <header class="page-header">
+        <div class="page-title">
+          <h1>Обновления</h1><span id="update-count" class="count"></span>
+          <p id="updates-meta" class="page-meta label"></p>
+        </div>
+        <div class="actions">
+          <button id="start-queue-batch" class="button" type="button" hidden>Выбрать несколько</button>
+          <button id="cancel-search" class="button" type="button" hidden>Отменить поиск</button>
+          <button id="retry-update-search" class="button secondary" type="button" hidden>Повторить поиск</button>
+          <button id="search-updates" class="button primary" type="button">Проверить обновления</button>
+        </div>
+      </header>
+      <div class="toolbar">
+        <label class="search">
+          <span class="icon" aria-hidden="true">&#xE721;</span>
+          <input type="search" id="update-filter" aria-label="Поиск по результатам проверки" aria-keyshortcuts="Control+F" placeholder="Найти драйвер или устройство" autocomplete="off" spellcheck="false" disabled>
+        </label>
+        <select id="update-provider" class="plan-device" aria-label="Поставщик" title="Поставщик">
+          <option value="">Все поставщики</option>
+        </select>
         <button id="show-hidden-updates" class="button" type="button" aria-pressed="false" disabled>Показать скрытые</button>
-        <button id="retry-update-search" class="button secondary" type="button" hidden>Повторить поиск</button>
-        <button id="start-queue-batch" class="button" type="button" hidden>Выбрать несколько</button>
-        <p id="update-status" class="status" role="status">Ожидание списка устройств…</p>
+        <select id="update-sort" class="plan-device" aria-label="Сортировка" title="Сортировка">
+          <option value="">Как в Windows Update</option>
+          <option value="name">По имени</option>
+          <option value="date">По дате драйвера</option>
+        </select>
       </div>
+      <p id="update-status" class="status" role="status">Ожидание списка устройств…</p>
       <div id="queue-batch-tools" class="tools" hidden>
         <button id="review-queue-batch" class="button primary" type="button" disabled>Просмотреть набор</button>
         <button id="cancel-queue-batch" class="button" type="button">Отменить выбор</button>
@@ -110,11 +140,7 @@
       </div>
       <div class="split">
         <section class="card list-card" aria-labelledby="update-list-title">
-          <div class="card-header"><h2 id="update-list-title">Результаты проверки</h2><span id="update-count" class="label"></span></div>
-          <label class="search">
-            <span class="icon" aria-hidden="true">&#xE721;</span>
-            <input type="search" id="update-filter" aria-label="Поиск по результатам проверки" aria-keyshortcuts="Control+F" placeholder="Устройство, драйвер или поставщик" autocomplete="off" spellcheck="false" disabled>
-          </label>
+          <h2 id="update-list-title" class="sr-only">Результаты проверки</h2>
           <div id="update-list" role="listbox" aria-labelledby="update-list-title" class="result-list" hidden></div>
           <p id="update-empty" class="empty">Нажмите «Проверить обновления»</p>
         </section>
@@ -137,8 +163,17 @@
     </section>
 
     <section id="packages" role="tabpanel" aria-labelledby="packages-tab" class="page" hidden>
+      <header class="page-header">
+        <div class="page-title">
+          <h1>Пакеты</h1>
+          <p class="page-meta label">INF, CAB и ZIP с диска или по прямой HTTPS-ссылке</p>
+        </div>
+        <div class="actions">
+          <button id="open-package" class="button" type="button" disabled>Открыть INF, ZIP или CAB</button>
+          <button id="open-device-profile" class="button" type="button">Поиск по профилю устройства</button>
+        </div>
+      </header>
       <div class="tools package-tools">
-        <button id="open-package" class="button" type="button" disabled>Открыть INF, ZIP или CAB</button>
         <form id="package-form">
           <label for="package-url" class="sr-only">Прямая HTTPS-ссылка на пакет</label>
           <input type="url" id="package-url" placeholder="Прямая HTTPS-ссылка на пакет" spellcheck="false" autocomplete="off" maxlength="4096" required>
@@ -175,7 +210,6 @@
         <p id="package-status" class="status" role="status">Ожидание списка устройств…</p>
         <button id="cancel-package" class="button" type="button" hidden>Отменить подготовку</button>
         <button id="retry-package" class="button secondary" type="button" hidden>Повторить проверку</button>
-        <button id="open-device-profile" class="button" type="button">Поиск по профилю устройства</button>
         <button id="return-to-queue" class="button" type="button" hidden>К очереди</button>
       </div>
       <div id="package-progress" hidden>
@@ -196,17 +230,25 @@
     </section>
 
     <section id="queue" class="page" role="tabpanel" aria-labelledby="queue-tab" hidden>
+      <header class="page-header">
+        <div class="page-title">
+          <h1>Очередь</h1><span id="queue-count" class="count"></span>
+          <p class="page-meta label">Драйверы устанавливаются по одному, после проверки и подтверждения</p>
+        </div>
+        <div class="actions">
+          <button id="queue-next" class="button primary" type="button" aria-describedby="queue-next-device queue-next-reason" disabled>Подготовить следующий</button>
+          <button id="queue-check" class="button" type="button" disabled>Проверить очередь</button>
+          <button id="queue-plan" class="button" type="button" disabled>Составить план установки</button>
+          <button id="queue-cancel-plan" class="button" type="button" hidden>Остановить проверку</button>
+          <button id="queue-cancel-search" class="button" type="button" hidden>Отменить поиск</button>
+        </div>
+      </header>
       <div class="tools">
-        <button id="queue-next" class="button primary" type="button" aria-describedby="queue-next-device queue-next-reason" disabled>Подготовить следующий</button>
-        <button id="queue-check" class="button" type="button" disabled>Проверить очередь</button>
-        <button id="queue-plan" class="button" type="button" disabled>Составить план установки</button>
-        <button id="queue-cancel-plan" class="button" type="button" hidden>Остановить проверку</button>
-        <button id="queue-cancel-search" class="button" type="button" hidden>Отменить поиск</button>
         <p id="queue-status" class="status" role="status"></p>
       </div>
       <p id="queue-storage-warning" class="status" role="status"></p>
       <section class="card list-card queue-card" aria-labelledby="queue-title">
-        <div class="card-header"><h2 id="queue-title">План обновления</h2><span id="queue-count" class="label"></span></div>
+        <h2 id="queue-title" class="sr-only">План обновления</h2>
         <div id="queue-next-context" class="queue-next-context" hidden>
           <strong id="queue-next-device"></strong>
           <p id="queue-next-reason" class="label"></p>
@@ -217,6 +259,12 @@
     </section>
 
     <section id="backups" class="page" role="tabpanel" aria-labelledby="backups-tab" hidden>
+      <header class="page-header">
+        <div class="page-title">
+          <h1>Восстановление</h1>
+          <p class="page-meta label">Резервные копии и журнал операций</p>
+        </div>
+      </header>
       <div class="tools">
         <button id="show-backup-library" class="button" type="button" aria-pressed="true" aria-controls="backup-library">Резервные копии</button>
         <button id="show-recent-changes" class="button" type="button" aria-pressed="false" aria-controls="recent-driver-changes">Журнал операций</button>
@@ -270,11 +318,6 @@
 
     <footer class="footer">
       <span id="inventory-status" class="status" role="status">Подготовка к сканированию…</span>
-      <div class="tools">
-        <time id="scan-time"></time>
-        <span id="app-version" hidden></span>
-        <button id="check-app-update" class="button app-update-button" type="button" hidden>Проверить версию приложения</button>
-      </div>
       <span id="app-update-status" class="status" role="status"></span>
     </footer>
   </main>

@@ -15,7 +15,7 @@
 |---|---|---|
 | Unit | `.\dev.ps1 Test` | ~1 min cold; 106 pass, 9 ignored (2026-12-12) |
 | Lint | `.\dev.ps1 Clippy` | `-D warnings`, also in CI |
-| UI | build with `--features tauri/custom-protocol`, then `node tests/queue-webview.mjs` | Launches the debug exe hidden with a CDP port, fakes Tauri calls for destructive paths, ~5 s. Leaves `.local/queue-webview-*` |
+| UI | build with `--features tauri/custom-protocol`, then `node tests/queue-webview.mjs` | Launches the debug exe hidden with a CDP port, fakes Tauri calls for destructive paths, ~5 s. Leaves `.local/queue-webview-*`. `DRIVERUPDATER_UI_SCREENSHOTS=1` also writes `updates-/devices-<width>.png` (1180x756, 780x576) and `recovery.png` into that folder; page capture works on the hidden window (measured 2026-12-12) |
 | Driver install/rollback | `.\dev.ps1 TestBinding [-OemFixture <dir> -UpdateFixture <cab/zip>] [-IncludeFixture <dir>]` | Windows Sandbox only, synthetic device; leaves `.local/sandbox-binding-*`. With `-OemFixture` it also makes a real restore point (`docs/restore-point.md`); host timeout 300 s. With `-IncludeFixture` it also runs `restores_an_include_package_bound_by_a_compatible_id` (log `include.log`); timeout 480 s |
 | Restart recovery | `.\dev.ps1 TestRestart` | Windows Sandbox |
 | Portable self-update | `.\dev.ps1 Publish`, then `TestPortable` / `TestLocalUpgrade -FromVersion x.y.z` / `TestUpgrade` | Needs signed release assets in `.local/release/<version>` |

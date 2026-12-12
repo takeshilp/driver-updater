@@ -684,7 +684,7 @@ async function testCachedUpdates(app) {
       rows[0].click();
       const display = {
         rows: rows.length, badges: rows.every(row => row.textContent.includes("Из прошлой проверки")),
-        status: text("update-status"), details: text("update-details"),
+        status: text("update-status"), meta: text("updates-meta"), details: text("update-details"),
         actionControls: byId("update-details").querySelectorAll("[data-update-action]").length,
         actionBarHidden: byId("update-actions").hidden,
         images: byId("update-list").querySelectorAll("img").length + byId("update-details").querySelectorAll("img").length,
@@ -705,7 +705,9 @@ async function testCachedUpdates(app) {
         windowsCandidates: windowsCandidates === null
       };
       await refreshInventory();
-      const rescan = { cache: cachedUpdates === null, empty: text("update-empty"), rows: byId("update-list").children.length };
+      const rescan = {
+        cache: cachedUpdates === null, empty: text("update-empty"), rows: byId("update-list").children.length, meta: text("updates-meta")
+      };
       await loadCachedUpdates();
       const reloaded = cachedUpdates !== null;
       await searchUpdates();
@@ -713,7 +715,7 @@ async function testCachedUpdates(app) {
       const search = {
         reloaded, cache: cachedUpdates === null, rows: [...byId("update-list").children].map(row => row.textContent),
         prepare: [...byId("update-actions").querySelectorAll("button")].some(button => button.textContent === "Проверить пакет"),
-        details: text("update-details"), status: text("update-status")
+        details: text("update-details"), status: text("update-status"), meta: text("updates-meta")
       };
       return { display, refused, controls, rescan, search, calls };
     } finally {
@@ -729,6 +731,7 @@ async function testCachedUpdates(app) {
   assert.equal(display.badges, true);
   assert.match(display.status, /проверено 5 минут назад/);
   assert.match(display.status, /Проверить обновления/);
+  assert.match(display.meta, /^Windows Update · Последняя проверка (сегодня|вчера) в \d\d:\d\d · сохранённый список$/);
   assert.match(display.details, /результат прошлой проверки/);
   assert.equal(display.actionControls, 0);
   assert.equal(display.actionBarHidden, true);
@@ -737,7 +740,10 @@ async function testCachedUpdates(app) {
   assert.equal(display.searchedAtLoad, false);
   assert.deepEqual(refused, Array(2).fill("Запустите поиск Windows Update повторно."));
   assert.deepEqual(controls, { reason: "Нужна новая проверка Windows Update.", batchHidden: true, deviceActionHidden: true, windowsCandidates: true });
-  assert.deepEqual(rescan, { cache: true, empty: "Нажмите «Проверить обновления»", rows: 0 });
+  assert.deepEqual(rescan, {
+    cache: true, empty: "Нажмите «Проверить обновления»", rows: 0, meta: "Windows Update · Проверка ещё не выполнялась"
+  });
+  assert.match(search.meta, /^Windows Update · Последняя проверка (сегодня|вчера) в \d\d:\d\d$/);
   assert.equal(search.reloaded, true);
   assert.equal(search.cache, true);
   assert.equal(search.rows.length, 1);
@@ -1231,6 +1237,205 @@ async function testBackupLibraryDelete(app) {
   assert.equal(result.xss, undefined);
   assert.equal(result.busyAtEnd, false);
 }
+async function testShell(app) {
+  await until("Shell test needs an idle app", () => app.evaluate("!busy"));
+  const result = await app.evaluate(`(async () => {
+    const core = window.__TAURI__.core;
+    const saved = { driverQueue, windowsCandidates, lastUpdateCheck, windowsSearchPartial, devices, selectedDeviceId, backupLibrary,
+      filter: deviceFilter.value, backupFilter: backupFilter.value };
+    const calls = [];
+    window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      calls.push({ name, args });
+      if (name === "search_catalog") return { queries: [], entries: [] };
+      if (name === "open_catalog") return null;
+      return core.invoke(name, args);
+    } };
+    const wait = () => new Promise(resolve => setTimeout(resolve, 0));
+    const idle = async () => {
+      await wait();
+      while (busy) await new Promise(resolve => setTimeout(resolve, 20));
+      await wait();
+    };
+    const state = id => id + ":" + byId(id).getAttribute("aria-selected");
+    const press = (id, key) => {
+      byId(id).focus();
+      byId(id).dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+      return document.activeElement.id + ":" + document.activeElement.getAttribute("aria-selected");
+    };
+    const visibleHeadings = () => [...document.querySelectorAll("h1")].filter(heading => heading.getClientRects().length)
+      .map(heading => heading.textContent);
+    const out = {};
+    try {
+      // 1. Vertical tablist keyboard model.
+      selectTab(byId("devices-tab"), true);
+      out.keys = {
+        orientation: document.querySelector('[role="tablist"]').getAttribute("aria-orientation"),
+        down: press("devices-tab", "ArrowDown"), end: press("updates-tab", "End"),
+        home: press("backups-tab", "Home"), wrap: press("devices-tab", "ArrowUp"), up: press("backups-tab", "ArrowUp")
+      };
+      // 2. Management actions live in the sidebar, outside the tablist; one h1 per section, named like its tab.
+      const sidebar = document.querySelector("nav.sidebar");
+      out.managed = ["scan", "export-report", "manage-catalog"].every(id =>
+        sidebar.contains(byId(id)) && !byId(id).closest('[role="tablist"]'));
+      out.headings = [];
+      for (const tab of tabs) {
+        selectTab(tab);
+        out.headings.push([visibleHeadings(), tab.querySelector(".nav-label").textContent]);
+      }
+      selectTab(byId("devices-tab"), true);
+      // 2a. The queue count must not overwrite the tab (icon and label survive).
+      const tab = byId("queue-tab");
+      driverQueue = ["A", "B"].map(key => ({ key, instanceId: key, device: "Test " + key, title: "Test driver",
+        packageName: "test.cab", packageIndex: 0, state: "pending" }));
+      renderQueue();
+      out.queueTab = { icon: !!tab.querySelector(".nav-icon"), label: tab.querySelector(".nav-label").textContent,
+        count: tab.querySelector(".nav-count").textContent };
+      driverQueue = [];
+      renderQueue();
+      out.queueTabEmpty = { label: tab.querySelector(".nav-label").textContent, count: tab.querySelector(".nav-count").textContent };
+      // 2b. A focused list that empties hands focus to the visible search field of its own panel.
+      const row = byId("device-list").querySelector(".row:not([hidden])");
+      row.focus();
+      deviceFilter.value = "no-such-device-" + Date.now();
+      filterDevices();
+      out.deviceFocus = document.activeElement.id;
+      deviceFilter.value = saved.filter;
+      filterDevices();
+      selectTab(byId("backups-tab"), true);
+      await idle();
+      setRecoveryView(false);
+      backupLibrary = [{ instanceId: "ROOT-SHELL-A", directory: "backup-shell", publishedInf: "oem1.inf", driverVersion: "1.0.0.0",
+        sha256: null, fileCount: 1, inbox: false, createdAt: "2026-02-01T00:00:00Z", sizeBytes: 10 }];
+      updateActions();
+      backupFilter.value = "";
+      filterBackupLibrary();
+      byId("backup-list").querySelector(".row").focus();
+      backupFilter.value = "no-such-backup";
+      filterBackupLibrary();
+      out.backupFocus = [document.activeElement.id, byId("recent-change-filter").closest("[hidden]") !== null];
+      backupFilter.value = saved.backupFilter;
+      backupLibrary = saved.backupLibrary;
+      updateActions();
+      filterBackupLibrary();
+      // 3. «Каталог Microsoft» goes through the device button.
+      const withIds = devices.find(device => device.isPresent && device.hardwareIds?.some(id => id?.trim()));
+      selectTab(byId("devices-tab"), true);
+      deviceFilter.value = withIds.instanceId;
+      filterDevices();
+      byId("device-list").querySelector(".row:not([hidden])").click();
+      const selectedFirst = selectedDeviceId === withIds.instanceId;
+      selectTab(byId("updates-tab"), true);
+      calls.length = 0;
+      byId("manage-catalog").click();
+      await idle();
+      out.catalog = { selectedFirst, tab: state("devices-tab"), calls: calls.filter(call => call.name.includes("catalog"))
+        .map(call => [call.name, call.args.instanceId]), expected: withIds.instanceId, title: byId("manage-catalog").title,
+        enabled: !byId("manage-catalog").disabled };
+      const template = devices[0];
+      devices = [{ ...template, instanceId: "SHELL-NOHW", name: "Shell fixture", isPresent: true, problemCode: 0, hardwareIds: [] }];
+      deviceFilter.value = "";
+      filterDevices();
+      byId("device-list").querySelector(".row:not([hidden])").click();
+      selectTab(byId("updates-tab"), true);
+      calls.length = 0;
+      byId("manage-catalog").click();
+      await idle();
+      out.noIds = { open: !byId("open-catalog").hidden, calls: calls.length, tab: state("devices-tab"), focus: document.activeElement.id,
+        text: byId("inventory-status").textContent, tone: byId("inventory-status").dataset.tone };
+      devices = saved.devices;
+      selectedDeviceId = saved.selectedDeviceId;
+      deviceFilter.value = saved.filter;
+      filterDevices();
+      // 4. Check times.
+      const now = new Date(2026, 11, 12, 15, 0);
+      out.times = [checkTime(new Date(2026, 11, 12, 14, 32), now), checkTime(new Date(2026, 11, 11, 9, 5), now),
+        checkTime(new Date(2026, 11, 11, 23, 59), new Date(2026, 11, 12, 0, 1)),
+        checkTime(new Date(2026, 11, 10, 9, 5), now) === timeFormat.format(new Date(2026, 11, 10, 9, 5)),
+        checkTime(new Date(2026, 11, 13, 9, 5), now) === timeFormat.format(new Date(2026, 11, 13, 9, 5))];
+      // 5. Provider filter and sort keep the selected row.
+      selectTab(byId("updates-tab"), true);
+      windowsCandidates = [
+        { key: "shell-a", title: "Zeta driver", provider: "Provider A", date: "2024-01-10T00:00:00Z", matches: [] },
+        { key: "shell-b", title: "Alpha driver", provider: "Provider B", date: "2025-03-01T00:00:00Z", matches: [] },
+        { key: "shell-n", title: "Mid driver", matches: [] }
+      ];
+      lastUpdateCheck = new Date();
+      windowsSearchPartial = false;
+      updateActions();
+      displayUpdateResults();
+      const titles = () => [...byId("update-list").children].filter(item => !item.hidden)
+        .map(item => item.querySelector("strong").textContent);
+      const selectedTitle = () => byId("update-list").querySelector('[aria-selected="true"] strong')?.textContent;
+      const choose = (select, value) => {
+        select.value = value;
+        select.dispatchEvent(new Event("change"));
+      };
+      [...byId("update-list").children].find(item => item.textContent.includes("Alpha")).click();
+      out.providers = { options: [...updateProvider.options].map(option => option.textContent + "=" + option.value),
+        enabled: !updateProvider.disabled && !updateSort.disabled };
+      choose(updateProvider, "Provider B");
+      out.byProvider = { titles: titles(), count: byId("update-count").textContent, selected: selectedTitle() };
+      choose(updateProvider, "");
+      choose(updateSort, "date");
+      out.byDate = { titles: titles(), selected: selectedTitle() };
+      choose(updateSort, "name");
+      out.byName = { titles: titles(), selected: selectedTitle() };
+      choose(updateSort, "");
+      out.asListed = titles();
+      windowsSearchPartial = true;
+      displayUpdateResults();
+      out.partialMeta = byId("updates-meta").textContent;
+      // 6. The version panel is a native popover.
+      byId("app-version-button").focus();
+      byId("app-version-button").click();
+      out.versionOpen = { open: byId("app-version-panel").matches(":popover-open"),
+        shown: byId("app-version").getClientRects().length > 0, text: byId("app-version").textContent };
+    } finally {
+      window.__TAURI__.core = core;
+      ({ driverQueue, windowsCandidates, lastUpdateCheck, windowsSearchPartial } = saved);
+      updateProvider.value = "";
+      updateSort.value = "";
+      displayUpdateResults();
+      renderQueue();
+    }
+    return out;
+  })()`, true);
+  assert.deepEqual(result.keys, { orientation: "vertical", down: "updates-tab:true", end: "backups-tab:true",
+    home: "devices-tab:true", wrap: "backups-tab:true", up: "queue-tab:true" });
+  assert.equal(result.managed, true);
+  for (const [headings, label] of result.headings) assert.deepEqual(headings, [label]);
+  assert.deepEqual(result.queueTab, { icon: true, label: "Очередь", count: "2" });
+  assert.deepEqual(result.queueTabEmpty, { label: "Очередь", count: "" });
+  assert.equal(result.deviceFocus, "filter");
+  assert.deepEqual(result.backupFocus, ["backup-filter", true]);
+  assert.equal(result.catalog.selectedFirst, true);
+  assert.equal(result.catalog.enabled, true);
+  assert.equal(result.catalog.tab, "devices-tab:true");
+  assert.deepEqual(result.catalog.calls[0], ["search_catalog", result.catalog.expected]);
+  assert.match(result.catalog.title, /отправляется на сайт Microsoft/);
+  assert.deepEqual(result.noIds, {
+    open: false, calls: 0, tab: "devices-tab:true", focus: "filter", tone: "warning",
+    text: "Выберите устройство с ИД оборудования и снова нажмите «Каталог Microsoft». Для другого ПК откройте «Пакеты» → «Поиск по профилю устройства»."
+  });
+  assert.deepEqual(result.times, ["сегодня в 14:32", "вчера в 09:05", "вчера в 23:59", true, true]);
+  assert.deepEqual(result.providers, { options: ["Все поставщики=", "Provider A=Provider A", "Provider B=Provider B"], enabled: true });
+  assert.deepEqual(result.byProvider, { titles: ["Alpha driver"], count: "1 из 3", selected: "Alpha driver" });
+  assert.deepEqual(result.byDate, { titles: ["Alpha driver", "Zeta driver", "Mid driver"], selected: "Alpha driver" });
+  assert.deepEqual(result.byName, { titles: ["Alpha driver", "Mid driver", "Zeta driver"], selected: "Alpha driver" });
+  assert.deepEqual(result.asListed, ["Zeta driver", "Alpha driver", "Mid driver"]);
+  assert.match(result.partialMeta, /^Windows Update · Последняя проверка (сегодня|вчера) в \d\d:\d\d · частичный список$/);
+  assert.equal(result.versionOpen.open, true);
+  assert.equal(result.versionOpen.shown, true);
+  assert.match(result.versionOpen.text, /^Версия \d/);
+  // A trusted Escape closes the popover natively, and the document handler must stay out of its way.
+  const escape = { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 };
+  await app.command("Input.dispatchKeyEvent", { type: "keyDown", ...escape });
+  await app.command("Input.dispatchKeyEvent", { type: "keyUp", ...escape });
+  await until("Escape did not close the version panel", () => app.evaluate('!byId("app-version-panel").matches(":popover-open")'));
+  assert.equal(await app.evaluate('document.activeElement.id'), "app-version-button");
+  await app.evaluate('selectTab(byId("devices-tab"), true)');
+  await until("Shell test left the app busy", () => app.evaluate("!busy"));
+}
 async function testWebview() {
   const writer = launch();
   const first = await attach();
@@ -1474,7 +1679,7 @@ async function testWebview() {
     await first.command("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
     assert.equal(await first.evaluate(`
       document.documentElement.scrollWidth <= innerWidth &&
-      [...document.querySelectorAll(".header button, #update-actions .primary")].every(button => {
+      [...document.querySelectorAll(".page-header button, .nav-item, #update-actions .primary")].every(button => {
         const bounds = button.getBoundingClientRect();
         return bounds.right <= innerWidth && bounds.bottom <= innerHeight;
       })
@@ -1671,6 +1876,7 @@ async function testWebview() {
   await testCachedUpdates(first);
   await testCatalogSearch(first);
   await testBackupAll(first);
+  await testShell(first);
   await testBackupLibraryDelete(first);
   await testQueueIntakeAndPackageSelection(first);
   await first.command("Emulation.setDeviceMetricsOverride", { width: 390, height: 720, deviceScaleFactor: 1, mobile: false });
@@ -2052,8 +2258,10 @@ async function testWebview() {
     assert.equal(await first.evaluate(`!byId("devices").hidden && !byId("return-from-recovery").hidden &&
       document.activeElement === byId("${id}")`), true);
   };
-  const backFromHistory = async (trigger, origin) => {
-    await first.evaluate('byId("return-from-recovery").click()');
+  const backFromHistory = async (trigger, origin, via = "button") => {
+    await first.evaluate(via === "escape"
+      ? 'document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))'
+      : 'byId("return-from-recovery").click()');
     assert.equal(await first.evaluate(`!byId("${origin}").hidden && byId("return-from-recovery").hidden &&
       ${filtersRestored} && document.activeElement === ${trigger}`), true);
   };
@@ -2061,7 +2269,19 @@ async function testWebview() {
   await backFromHistory(resultRecovery, "packages");
   await first.evaluate("window.showRecoveryQueue()");
   await openHistory(queueRecovery, "device-history");
-  await backFromHistory(queueRecovery, "queue");
+  // Escape is not «Назад» while a long operation runs or a dialog is open.
+  assert.equal(await first.evaluate(`(() => {
+    const press = () => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    const stays = () => !byId("return-from-recovery").hidden;
+    const dialog = byId("queue-batch-dialog");
+    busy = true;
+    try { press(); } finally { busy = false; }
+    const whileBusy = stays();
+    dialog.show();
+    try { press(); } finally { dialog.close(); }
+    return whileBusy && stays();
+  })()`), true);
+  await backFromHistory(queueRecovery, "queue", "escape");
   await first.evaluate('byId("backups-tab").click()');
   await until("Recovery library did not finish loading", () => first.evaluate("!busy"));
   await first.evaluate('byId("show-recent-changes").click()');
@@ -2181,6 +2401,31 @@ async function testWebview() {
   await expectMissingHistory();
   await expectReadOnlyBackup("missing-device-recovery");
   await backFromHistory(resultRecovery, "packages");
+  // «Каталог Microsoft» with the missing-device history open closes it first; it searches only for a device shown in the restored inventory.
+  await first.evaluate('byId("packages-tab").click()');
+  await openHistory(resultRecovery, missingHistory);
+  await expectMissingHistory();
+  assert.deepEqual(await first.evaluate(`(async () => {
+    const core = window.__TAURI__.core;
+    const calls = [];
+    window.__TAURI__.core = { ...core, invoke: async (name, args) => {
+      if (name === "search_catalog" || name === "open_catalog") {
+        calls.push([name, args.instanceId]);
+        return name === "search_catalog" ? { queries: [], entries: [] } : null;
+      }
+      return core.invoke(name, args);
+    } };
+    try {
+      byId("manage-catalog").click();
+      while (busy) await new Promise(resolve => setTimeout(resolve, 20));
+      const catalog = !byId("open-catalog").hidden;
+      return { closed: byId("device-history-view").hidden && !byId("device-inventory").hidden && byId("return-from-recovery").hidden &&
+        byId("devices-tab").getAttribute("aria-selected") === "true",
+        searched: calls.length === 0 ? "none" : catalog && calls[0][1] === selectedDeviceId ? "selected" : "stale" };
+    } finally {
+      window.__TAURI__.core = core;
+    }
+  })()`, true).then(result => ({ closed: result.closed, searchedOk: result.searched !== "stale" })), { closed: true, searchedOk: true });
   await first.evaluate('byId("queue-tab").click()');
   await openHistory(queueRecovery, missingHistory);
   await expectMissingHistory();
